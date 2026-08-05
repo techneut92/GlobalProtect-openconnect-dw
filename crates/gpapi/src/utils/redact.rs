@@ -16,10 +16,18 @@ impl Default for Redaction {
 
 impl Redaction {
   pub fn new() -> Self {
-    let redact_engine = RedactEngine::custom("[**********]").add_pattern(Pattern {
-      test: Regex::new("(((25[0-5]|(2[0-4]|1\\d|[1-9]|)\\d)\\.?\\b){4})").unwrap(),
-      group: 1,
-    });
+    let redact_engine = RedactEngine::custom("[**********]")
+      .add_pattern(Pattern {
+        test: Regex::new("(((25[0-5]|(2[0-4]|1\\d|[1-9]|)\\d)\\.?\\b){4})").unwrap(),
+        group: 1,
+      })
+      // A pkcs11: URI may carry the smart-card PIN as `pin-value=`; anything
+      // that echoes such a URI (libopenconnect logs it verbatim on every
+      // connect) must never write the PIN to the journal (GPS-22).
+      .add_pattern(Pattern {
+        test: Regex::new(r#"pin-value=([^&;'"\s]+)"#).unwrap(),
+        group: 1,
+      });
 
     Self {
       redact_engine: RwLock::new(Some(redact_engine)),
@@ -83,6 +91,30 @@ pub fn redact_value(text: &str) -> String {
   redacted.push_str(&text[text.len() - 1..]);
 
   redacted
+}
+
+/// Redact the PIN carried by a `pin-value=` parameter in a `pkcs11:` URI.
+///
+/// For strings that leave the process outside the redacting logger — error
+/// messages surfaced to the GUI over D-Bus, or binaries whose logger has no
+/// `Redaction` engine (gpclient, gpauth). The parameter name is kept so it
+/// stays visible that a PIN was supplied; only the secret is replaced.
+pub fn redact_pkcs11_pin(text: &str) -> String {
+  const NEEDLE: &str = "pin-value=";
+  let mut out = String::with_capacity(text.len());
+  let mut rest = text;
+  while let Some(pos) = rest.find(NEEDLE) {
+    let value_start = pos + NEEDLE.len();
+    out.push_str(&rest[..value_start]);
+    out.push_str("[**********]");
+    let tail = &rest[value_start..];
+    let value_len = tail
+      .find(|c: char| matches!(c, '&' | ';' | '\'' | '"' | ')') || c.is_whitespace())
+      .unwrap_or(tail.len());
+    rest = &tail[value_len..];
+  }
+  out.push_str(rest);
+  out
 }
 
 pub fn redact_uri(uri: &str) -> String {
@@ -173,6 +205,41 @@ mod tests {
       redaction.redact_str("hello, foo, bar"),
       "hello, [**********], [**********]"
     );
+  }
+
+  #[test]
+  fn it_should_redact_pin_value_via_engine() {
+    let redaction = Redaction::new();
+
+    // The exact shape libopenconnect logs on every connect (openssl.c/gnutls.c).
+    let line = "Using client certificate 'pkcs11:token=PIV;id=%03?pin-value=123456'";
+    let redacted = redaction.redact_str(line);
+    assert!(!redacted.contains("123456"), "PIN leaked: {redacted}");
+    assert!(redacted.contains("pin-value=[**********]'"));
+  }
+
+  #[test]
+  fn it_should_redact_pkcs11_pin() {
+    // Value runs to the end of the string.
+    assert_eq!(
+      redact_pkcs11_pin("Setting client certificate: pkcs11:id=%03?pin-value=123456"),
+      "Setting client certificate: pkcs11:id=%03?pin-value=[**********]"
+    );
+    // Value terminated by a following query parameter.
+    assert_eq!(
+      redact_pkcs11_pin("pkcs11:token=PIV?pin-value=9876&module-name=opensc"),
+      "pkcs11:token=PIV?pin-value=[**********]&module-name=opensc"
+    );
+    // Multiple occurrences.
+    assert_eq!(
+      redact_pkcs11_pin("a pin-value=1 b pin-value=2"),
+      "a pin-value=[**********] b pin-value=[**********]"
+    );
+    // No PIN present: unchanged.
+    assert_eq!(redact_pkcs11_pin("pkcs11:token=PIV;id=%03"), "pkcs11:token=PIV;id=%03");
+    // The redacted output never contains the secret.
+    let redacted = redact_pkcs11_pin("error for pkcs11:id=%03?pin-value=s3cr3t: no certificate");
+    assert!(!redacted.contains("s3cr3t"));
   }
 
   #[test]

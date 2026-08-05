@@ -47,7 +47,13 @@ static void print_progress(__attribute__((unused)) void *_vpninfo, int level,
 	if (message == NULL) {
 		ERROR("Failed to format log message");
 	} else {
-		LOG(level, message);
+		/* Already formatted — hand it straight to the logger. LOG()
+		 * would run it through vsnprintf a second time, misparsing any
+		 * '%' in the message itself as a conversion (pkcs11: URIs carry
+		 * e.g. id=%03, and server-supplied text lands in these
+		 * messages, making stray conversions attacker-reachable).
+		 * Upstream fix 6f860d3. */
+		vpn_log(level, message);
 		free(message);
 	}
 }
