@@ -6,9 +6,10 @@ use gpapi::{
   logger,
   service::{
     request::{ConnectRequest, UpdateLogLevelRequest, WsRequest},
-    vpn_state::{ConnectedInfo, VpnState},
+    vpn_state::{ConnectedInfo, DisconnectReason, VpnState},
   },
   session::{SessionInfo, SessionWarning},
+  utils::pkcs11::{is_pkcs11_uri, token_present},
 };
 use log::{info, warn};
 use openconnect::Vpn;
@@ -86,7 +87,7 @@ impl VpnTaskContext {
     // this, a picked gateway never connects (the request is dropped and the
     // picker just stays up). Any *other* non-Disconnected state means a tunnel is
     // already active/connecting, so we still ignore the request.
-    if !matches!(vpn_state, VpnState::Disconnected | VpnState::GatewaySelect(_)) {
+    if !matches!(vpn_state, VpnState::Disconnected(_) | VpnState::GatewaySelect(_)) {
       info!("VPN is not disconnected, ignore the request");
       return;
     }
@@ -113,7 +114,7 @@ impl VpnTaskContext {
     let vpn = match build_vpn(&req, &connected_info, &vpn_state_tx) {
       Some(vpn) => vpn,
       None => {
-        vpn_state_tx.send(VpnState::Disconnected).ok();
+        vpn_state_tx.send(VpnState::disconnected()).ok();
         return;
       }
     };
@@ -129,6 +130,11 @@ impl VpnTaskContext {
     // Otherwise, it will block the tokio runtime and cannot send the VPN state to the channel
     thread::spawn(move || {
       let mut attempt = 0u32;
+      // Set once we detect the smart card was pulled, so the terminal
+      // Disconnected carries the reason (GPS-2) and the retry loop stops
+      // immediately instead of burning its whole budget re-failing the
+      // client-cert lookup against an absent token.
+      let mut reason = DisconnectReason::User;
       loop {
         // A disconnect that arrived while we were rebuilding (below) must not
         // resurrect the tunnel to Connected. This top-of-loop check catches a
@@ -195,6 +201,14 @@ impl VpnTaskContext {
         if user_disconnect.load(Ordering::SeqCst) {
           break;
         }
+        // A smart-card tunnel that just dropped won't come back if the card is
+        // gone — the reconnect's client-cert lookup would fail every attempt.
+        // Classify it and stop retrying immediately (GPS-2).
+        if smart_card_lost(&last_request) {
+          warn!("smart-card token no longer present; the card was removed — not retrying");
+          reason = DisconnectReason::SmartCardUnavailable;
+          break;
+        }
         attempt += 1;
         if attempt > MAX_RECONNECT_ATTEMPTS {
           warn!("tunnel did not recover after {} attempts; giving up", MAX_RECONNECT_ATTEMPTS);
@@ -236,7 +250,7 @@ impl VpnTaskContext {
           revert_tun_dns(iface);
         }
       }
-      vpn_state_tx.send(VpnState::Disconnected).ok();
+      vpn_state_tx.send(VpnState::Disconnected(reason)).ok();
       // Remove the VPN handle
       vpn_handle.blocking_write().take();
 
@@ -296,7 +310,7 @@ impl VpnTaskContext {
   /// Return to Disconnected after a failed connect attempt (e.g. the v3
   /// ConnectAuth auth step failed before a tunnel existed).
   pub fn fail_connect(&self) {
-    self.vpn_state_tx.send(VpnState::Disconnected).ok();
+    self.vpn_state_tx.send(VpnState::disconnected()).ok();
   }
 
   pub async fn disconnect(&self) -> bool {
@@ -333,7 +347,7 @@ impl VpnTaskContext {
       // hung openconnect mainloop is reaped when the process exits.
       if tokio::time::timeout(DISCONNECT_TIMEOUT, disconnect_rx).await.is_err() {
         warn!("disconnect timed out after {DISCONNECT_TIMEOUT:?}; logout likely hung, forcing Disconnected");
-        self.vpn_state_tx.send(VpnState::Disconnected).ok();
+        self.vpn_state_tx.send(VpnState::disconnected()).ok();
       } else {
         info!("VPN disconnected");
       }
@@ -341,7 +355,7 @@ impl VpnTaskContext {
       true
     } else {
       info!("VPN is not connected, skip disconnect");
-      self.vpn_state_tx.send(VpnState::Disconnected).ok();
+      self.vpn_state_tx.send(VpnState::disconnected()).ok();
       false
     }
   }
@@ -350,6 +364,20 @@ impl VpnTaskContext {
 /// Build an openconnect `Vpn` from a request and wire its on-reconnected callback
 /// (each internal reconnect flips the state back to Connected with the details
 /// captured at connect time). Returns `None` if the VPN can't be created.
+/// True if the connection used a smart-card (`pkcs11:`) client certificate and
+/// that token is no longer present — i.e. the card was pulled, which is why the
+/// tunnel dropped and won't recover (GPS-2). Reads the stored request so it
+/// works from the detached connection thread. Non-smart-card connections and
+/// connections whose token is still readable return `false`.
+fn smart_card_lost(last_request: &std::sync::Mutex<Option<ConnectRequest>>) -> bool {
+  let cert = last_request
+    .lock()
+    .unwrap()
+    .as_ref()
+    .and_then(|req| req.args().certificate());
+  matches!(cert, Some(uri) if is_pkcs11_uri(&uri) && !token_present(&uri))
+}
+
 fn build_vpn(
   req: &ConnectRequest,
   connected_info: &Arc<std::sync::Mutex<Option<Box<ConnectedInfo>>>>,
