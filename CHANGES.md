@@ -858,6 +858,17 @@ treat it as exposed — rotate the PIN and purge the journal window that contain
 it (e.g. `journalctl --vacuum-time=…`), since a persistent journal keeps the
 plaintext copies across reboots.
 
+## 2026-08-05 — Port: no double-formatting of VPN progress messages
+
+- **`crates/openconnect/src/ffi/vpn.c`:** `print_progress` formatted
+  libopenconnect's message, then passed the result to `LOG()`, which ran it
+  through `vsnprintf` a *second* time — any `%` in the message itself
+  (`pkcs11:` URIs carry `id=%03`; server-supplied text also lands in progress
+  messages, making stray conversions attacker-reachable) was misparsed as a
+  conversion specifier. The formatted message now goes straight to `vpn_log`.
+  Ported from upstream yuezk/GlobalProtect-openconnect commit `6f860d3`
+  (v2.6.5), reviewed under GPS-5.
+
 ### Third-party components
 
 This program is GPL-3.0-or-later, a fork of

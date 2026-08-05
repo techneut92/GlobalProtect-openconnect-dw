@@ -12,6 +12,12 @@
   field instead of `pin-value=`. **If you ever supplied a PIN via `pin-value=`
   on an earlier build, rotate that PIN and purge the journal window that
   contains it** (e.g. `journalctl --vacuum-time=…`).
+- **Tunnel log lines with `%` in them are no longer garbled.** openconnect's
+  progress messages were run through the formatter a second time, so any `%`
+  in the message itself — a `pkcs11:` URI's `id=%03`, percent-encoded URLs,
+  server-supplied text — was misparsed as a conversion specifier. Messages are
+  now handed to the logger already-formatted (ported from upstream 2.6.5,
+  yuezk/GlobalProtect-openconnect `6f860d3`).
 
 ## 1.5.1 - 2026-07-20
 
