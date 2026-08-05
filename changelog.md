@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- **Security: the smart-card PIN can no longer end up in the logs.** A
+  `pkcs11:` URI can carry the PIN as `pin-value=…`; the certificate URI is
+  logged verbatim on every connect (e.g. openconnect's "Using client
+  certificate '…'"), so a PIN supplied that way was written to the system
+  journal in plaintext — no debug flag needed, and reconnects multiplied the
+  copies. The PIN is now redacted at every logging boundary and in error
+  messages, and the "PIN required" hint recommends `--cert-pin` / the GUI PIN
+  field instead of `pin-value=`. **If you ever supplied a PIN via `pin-value=`
+  on an earlier build, rotate that PIN and purge the journal window that
+  contains it** (e.g. `journalctl --vacuum-time=…`).
+
 ## 1.5.1 - 2026-07-20
 
 - **Portal-mode smart-card connect no longer fails on the second sign-in.**

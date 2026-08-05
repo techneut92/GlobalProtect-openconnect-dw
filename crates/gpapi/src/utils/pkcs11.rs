@@ -21,6 +21,8 @@ use cryptoki::{
   types::AuthPin,
 };
 use log::{debug, info, warn};
+
+use super::redact::redact_pkcs11_pin;
 use rustls::{
   client::{
     danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
@@ -96,7 +98,7 @@ fn parse_pkcs11_uri(uri: &str) -> Result<Pkcs11Uri> {
   let body = uri
     .trim_start()
     .strip_prefix("pkcs11:")
-    .ok_or_else(|| anyhow!("not a pkcs11 URI: {uri}"))?;
+    .ok_or_else(|| anyhow!("not a pkcs11 URI: {}", redact_pkcs11_pin(uri)))?;
   let (path_part, query_part) = match body.split_once('?') {
     Some((p, q)) => (p, Some(q)),
     None => (body, None),
@@ -373,7 +375,7 @@ pub fn create_pkcs11_client_config(
     .map(|p| p.to_string())
     .or(cert_u.pin.clone())
     .or(key_u.pin.clone())
-    .ok_or_else(|| anyhow!("a PIN is required for the PKCS#11 token (use --cert-pin or pin-value=… in the URI)"))?;
+    .ok_or_else(|| anyhow!("a PIN is required for the PKCS#11 token (pass it via --cert-pin, or the identity's PIN field in the GUI — avoid pin-value=… in the URI, it can end up in logs)"))?;
 
   let pkcs11 = pkcs11_context()?;
 
@@ -418,7 +420,7 @@ pub fn create_pkcs11_client_config(
     .find_objects(&cert_template)
     .context("failed to search for certificate")?
     .first()
-    .ok_or_else(|| anyhow!("no certificate found on token for {cert_uri}"))?;
+    .ok_or_else(|| anyhow!("no certificate found on token for {}", redact_pkcs11_pin(cert_uri)))?;
   let cert_der = session
     .get_attributes(cert_handle, &[AttributeType::Value])?
     .into_iter()

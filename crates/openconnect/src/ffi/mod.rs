@@ -94,6 +94,35 @@ extern "C" fn vpn_on_reconnected(vpn: *mut c_void) {
   vpn.on_reconnected();
 }
 
+/// Redact the PIN carried by a `pin-value=` parameter in a `pkcs11:` URI.
+///
+/// Both vpn.c ("Setting client certificate: <uri>") and libopenconnect itself
+/// ("Using client certificate '<uri>'", openssl.c/gnutls.c) log the URI
+/// verbatim, and this crate is also used by binaries whose logger has no
+/// redaction layer (gpclient). Every C-side message passes through `vpn_log`,
+/// so the PIN is scrubbed at this single boundary (GPS-22). Returns `None`
+/// when the message carries no PIN, so the hot path stays allocation-free.
+fn redact_pin_value(message: &str) -> Option<String> {
+  const NEEDLE: &str = "pin-value=";
+  if !message.contains(NEEDLE) {
+    return None;
+  }
+  let mut out = String::with_capacity(message.len());
+  let mut rest = message;
+  while let Some(pos) = rest.find(NEEDLE) {
+    let value_start = pos + NEEDLE.len();
+    out.push_str(&rest[..value_start]);
+    out.push_str("[**********]");
+    let tail = &rest[value_start..];
+    let value_len = tail
+      .find(|c: char| matches!(c, '&' | ';' | '\'' | '"' | ')') || c.is_whitespace())
+      .unwrap_or(tail.len());
+    rest = &tail[value_len..];
+  }
+  out.push_str(rest);
+  Some(out)
+}
+
 // Logger used in the C code.
 // level: 0 = error, 1 = info, 2 = debug, 3 = trace
 // map the error level log in openconnect to the warning level
@@ -103,6 +132,14 @@ extern "C" fn vpn_log(level: i32, message: *const c_char) {
   let message = message.to_str().unwrap_or("Invalid log message");
   // Strip the trailing newline
   let message = message.trim_end_matches('\n');
+  let redacted;
+  let message = match redact_pin_value(message) {
+    Some(r) => {
+      redacted = r;
+      redacted.as_str()
+    }
+    None => message,
+  };
 
   if level == 0 {
     warn!("{}", message);
@@ -118,5 +155,43 @@ extern "C" fn vpn_log(level: i32, message: *const c_char) {
       level
     );
     debug!("{}", message);
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::redact_pin_value;
+
+  #[test]
+  fn redacts_libopenconnect_client_cert_line() {
+    // openssl.c:692/847, gnutls.c:1682 — logged at INFO on every connect.
+    let line = "Using client certificate 'pkcs11:token=PIV;id=%03?pin-value=123456'";
+    let redacted = redact_pin_value(line).expect("must redact");
+    assert!(!redacted.contains("123456"), "PIN leaked: {redacted}");
+    assert_eq!(
+      redacted,
+      "Using client certificate 'pkcs11:token=PIV;id=%03?pin-value=[**********]'"
+    );
+  }
+
+  #[test]
+  fn redacts_vpn_c_setting_cert_line() {
+    // vpn.c "Setting client certificate: <uri>" — value runs to end of string.
+    let line = "Setting client certificate: pkcs11:id=%03?pin-value=987654";
+    let redacted = redact_pin_value(line).expect("must redact");
+    assert!(!redacted.contains("987654"), "PIN leaked: {redacted}");
+    assert!(redacted.ends_with("pin-value=[**********]"));
+  }
+
+  #[test]
+  fn redacts_multiple_occurrences() {
+    let redacted = redact_pin_value("cert pin-value=1&x key pin-value=2").expect("must redact");
+    assert_eq!(redacted, "cert pin-value=[**********]&x key pin-value=[**********]");
+  }
+
+  #[test]
+  fn leaves_pinless_messages_alone() {
+    assert!(redact_pin_value("Using client certificate 'pkcs11:token=PIV;id=%03'").is_none());
+    assert!(redact_pin_value("Connected as 10.0.0.1, using SSL").is_none());
   }
 }

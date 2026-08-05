@@ -829,6 +829,35 @@ Two portal-mode connect fixes (gateway mode was unaffected):
   non-Disconnected state (an already-active or connecting tunnel) is still
   ignored.
 
+## 2026-08-05 — Security: smart-card PIN never reaches the logs (GPS-22)
+
+A `pkcs11:` URI can carry the token PIN as a `pin-value=` query parameter.
+Several log sites echoed the URI verbatim — the bundled openconnect prints
+"Using client certificate '<uri>'" at INFO on every connect
+(`openssl.c:692/847`, `gnutls.c:1682`), and `vpn.c` logged "Setting client
+certificate: <uri>" — so a PIN supplied that way landed in the journal in
+plaintext, readable by anyone with journal access and multiplied by every
+reconnect. The PIN is now scrubbed at every boundary:
+
+- **`crates/openconnect/src/ffi/mod.rs`:** every C-side message (libopenconnect
+  progress output and `vpn.c`'s own logging) funnels through `vpn_log`; it now
+  replaces the secret after `pin-value=` with `[**********]` before dispatching
+  to the logger. This also covers `gpclient`, whose plain `env_logger` has no
+  redaction layer.
+- **`crates/gpapi/src/utils/redact.rs`:** the `Redaction` engine that gpservice
+  pipes every log record through gained a `pin-value=` pattern, and a new
+  `redact_pkcs11_pin()` helper redacts strings that leave the process outside
+  the logger (error messages surfaced to the GUI over D-Bus).
+- **`crates/gpapi/src/utils/pkcs11.rs`:** error messages no longer echo the raw
+  URI, and the "a PIN is required" hint now steers to `--cert-pin` / the GUI
+  PIN field instead of suggesting `pin-value=` in the URI.
+- Unit tests assert the exact upstream log-message shapes never leak a PIN.
+
+**If a PIN has ever been supplied via `pin-value=` on an affected build:**
+treat it as exposed — rotate the PIN and purge the journal window that contains
+it (e.g. `journalctl --vacuum-time=…`), since a persistent journal keeps the
+plaintext copies across reboots.
+
 ### Third-party components
 
 This program is GPL-3.0-or-later, a fork of
