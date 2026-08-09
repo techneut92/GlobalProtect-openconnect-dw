@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.6.0 - 2026-08-09
 
 - **A smart card pulled mid-session now says so.** If your smart card / YubiKey
   is removed while the tunnel is up, the session can't be maintained (the portal
