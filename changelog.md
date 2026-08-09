@@ -1,6 +1,14 @@
 # Changelog
 
-## Unreleased
+## 1.6.0 - 2026-08-09
+
+- **A smart card pulled mid-session now says so.** If your smart card / YubiKey
+  is removed while the tunnel is up, the session can't be maintained (the portal
+  logs it out at the next hourly HIP recheck). The backend now detects that the
+  token is gone, stops immediately instead of silently retrying ten times, and
+  reports the reason so the GUI can tell you "Smart card not found — re-insert
+  your card and reconnect" rather than dropping quietly to idle (GPS-2). Needs a
+  matching GUI (wire-protocol v5).
 
 - **Security: the smart-card PIN can no longer end up in the logs.** A
   `pkcs11:` URI can carry the PIN as `pin-value=…`; the certificate URI is

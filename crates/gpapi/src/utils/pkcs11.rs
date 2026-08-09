@@ -164,6 +164,36 @@ fn module_path() -> Result<String> {
   })
 }
 
+/// Is the token addressed by `cert_uri` currently present in a reader?
+///
+/// Used to classify an abnormal disconnect: if a smart-card connection dropped
+/// and the token is no longer there, the card was pulled (GPS-2). Best-effort —
+/// any failure to load the module or read slots is reported as "not present",
+/// since a token we can't see can't sustain the tunnel anyway. Never logs the
+/// URI (it may carry a `pin-value=`).
+pub fn token_present(cert_uri: &str) -> bool {
+  if !is_pkcs11_uri(cert_uri) {
+    return false;
+  }
+  let Ok(parsed) = parse_pkcs11_uri(cert_uri) else {
+    return false;
+  };
+  let Ok(pkcs11) = pkcs11_context() else {
+    return false;
+  };
+  let Ok(slots) = pkcs11.get_slots_with_token() else {
+    return false;
+  };
+  match parsed.token.as_deref() {
+    // A specific token was named: it must be present by that label.
+    Some(label) => slots
+      .into_iter()
+      .any(|s| matches!(pkcs11.get_token_info(s), Ok(info) if info.label().trim() == label)),
+    // No label in the URI: any token in any reader satisfies it.
+    None => !slots.is_empty(),
+  }
+}
+
 /// rustls signing key backed by a PKCS#11 private key handle.
 struct Pkcs11Key {
   session: Arc<Mutex<Session>>,

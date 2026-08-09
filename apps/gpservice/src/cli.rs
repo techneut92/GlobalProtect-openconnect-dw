@@ -47,7 +47,7 @@ impl Cli {
     // Channel for sending requests to the VPN task.
     let (req_tx, req_rx) = mpsc::channel::<WsRequest>(32);
     // Channel for receiving the VPN state from the VPN task.
-    let (vpn_state_tx, vpn_state_rx) = watch::channel(VpnState::Disconnected);
+    let (vpn_state_tx, vpn_state_rx) = watch::channel(VpnState::disconnected());
     // Shared slots for the connect pipeline's interactive prompts, bridged to
     // the D-Bus front-end: the MFA challenge code (submit_mfa / MfaPrompter)
     // and the portal gateway pick (select_gateway / GatewayPrompter).

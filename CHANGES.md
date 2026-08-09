@@ -869,6 +869,33 @@ plaintext copies across reboots.
   Ported from upstream yuezk/GlobalProtect-openconnect commit `6f860d3`
   (v2.6.5), reviewed under GPS-5.
 
+## 2026-08-05 — Report why a smart-card session ended (GPS-2, wire-protocol v5)
+
+When the smart card is pulled while the tunnel is up, the session cannot be
+kept alive — the portal logs it out at the next hourly HIP recheck, whose
+client-certificate lookup fails. Previously the backend just retried the
+reconnect until the budget was exhausted and then returned to
+`VpnState::Disconnected` with no explanation, so the GUI could only guess.
+
+- **`gp-protocol` (owned crate, 1.6.0):** `VpnState::Disconnected` now carries a
+  `DisconnectReason` (`User` for a clean/user-initiated stop, `SmartCardUnavailable`
+  for a removed token). This changes the wire shape of an unconditionally-emitted
+  state, so `PROTOCOL_MAX` bumps 4→5 and `PROTOCOL_MIN` rises 2→5 — a deliberate
+  hard break managed by the `--protocol` handshake and the GUI's "Update GP
+  Client" screen (same rationale as the v2 `Reconnecting` addition).
+- **`crates/gpapi/src/utils/pkcs11.rs`:** new `token_present()` — checks whether
+  the token addressed by a `pkcs11:` URI is still in a reader (best-effort; never
+  logs the URI, which may carry a PIN).
+- **`apps/gpservice/src/vpn_task.rs`:** on an abnormal tunnel exit, if the
+  connection used a smart-card certificate and its token is gone, the reconnect
+  loop stops immediately (instead of burning all `MAX_RECONNECT_ATTEMPTS`
+  re-failing the cert lookup) and the terminal `Disconnected` carries
+  `SmartCardUnavailable`. User-initiated and other exits stay `User`.
+
+The GUI half (rendering the reason, dropping its after-the-fact token scan)
+ships in GP Client 1.6.0. The proactive pcscd watch — warning before the HIP
+recheck loses the session — remains open on GPS-2 for the same cycle.
+
 ### Third-party components
 
 This program is GPL-3.0-or-later, a fork of
