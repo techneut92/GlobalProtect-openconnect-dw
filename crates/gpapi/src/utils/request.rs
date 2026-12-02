@@ -34,20 +34,26 @@ pub fn create_identity(cert: &str, key: Option<&str>, passphrase: Option<&str>) 
     );
   }
 
-  if cert.ends_with(".p12") || cert.ends_with(".pfx") {
-    create_identity_from_pkcs12(cert, passphrase)
+  let cert_data = fs::read(cert).map_err(|err| anyhow::anyhow!("Failed to read certificate file: {}", err))?;
+
+  // Decided by content, not by name: gpservice passes descriptor paths
+  // (/proc/self/fd/N) that carry no extension.
+  if is_pem(&cert_data) {
+    create_identity_from_pem(&cert_data, key, passphrase)
   } else {
-    create_identity_from_pem(cert, key, passphrase)
+    create_identity_from_pkcs12(&cert_data, passphrase)
   }
 }
 
-fn create_identity_from_pem(cert: &str, key: Option<&str>, passphrase: Option<&str>) -> anyhow::Result<Identity> {
-  let cert_pem = fs::read(cert).map_err(|err| anyhow::anyhow!("Failed to read certificate file: {}", err))?;
+fn is_pem(data: &[u8]) -> bool {
+  data.windows(11).any(|window| window == b"-----BEGIN ")
+}
 
+fn create_identity_from_pem(cert_pem: &[u8], key: Option<&str>, passphrase: Option<&str>) -> anyhow::Result<Identity> {
   // Use the certificate as the key if no key is provided
   let key_pem_file = match key {
     Some(key) => Cow::Owned(fs::read(key).map_err(|err| anyhow::anyhow!("Failed to read key file: {}", err))?),
-    None => Cow::Borrowed(&cert_pem),
+    None => Cow::Borrowed(cert_pem),
   };
 
   // Find the private key in the pem file
@@ -73,18 +79,16 @@ fn create_identity_from_pem(cert: &str, key: Option<&str>, passphrase: Option<&s
     pem::encode(&key_pem).into()
   };
 
-  let identity = Identity::from_pkcs8_pem(&cert_pem, &decrypted_key_pem)?;
+  let identity = Identity::from_pkcs8_pem(cert_pem, &decrypted_key_pem)?;
   Ok(identity)
 }
 
-fn create_identity_from_pkcs12(pkcs12: &str, passphrase: Option<&str>) -> anyhow::Result<Identity> {
-  let pkcs12 = fs::read(pkcs12)?;
-
+fn create_identity_from_pkcs12(pkcs12: &[u8], passphrase: Option<&str>) -> anyhow::Result<Identity> {
   let Some(passphrase) = passphrase else {
     bail!(RequestIdentityError::NoPassphrase("PKCS#12"));
   };
 
-  let identity = Identity::from_pkcs12_der(&pkcs12, passphrase)?;
+  let identity = Identity::from_pkcs12_der(pkcs12, passphrase)?;
   Ok(identity)
 }
 
@@ -92,10 +96,43 @@ fn create_identity_from_pkcs12(pkcs12: &str, passphrase: Option<&str>) -> anyhow
 mod tests {
   use super::*;
 
+  fn pkcs12_der(password: &str) -> Vec<u8> {
+    use openssl::{asn1::Asn1Time, hash::MessageDigest, pkcs12::Pkcs12, rsa::Rsa, x509::X509, x509::X509Name};
+
+    let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+    let mut name = X509Name::builder().unwrap();
+    name.append_entry_by_text("CN", "client").unwrap();
+    let name = name.build();
+    let mut cert = X509::builder().unwrap();
+    cert.set_version(2).unwrap();
+    cert.set_subject_name(&name).unwrap();
+    cert.set_issuer_name(&name).unwrap();
+    cert.set_pubkey(&key).unwrap();
+    cert.set_not_before(&Asn1Time::days_from_now(0).unwrap()).unwrap();
+    cert.set_not_after(&Asn1Time::days_from_now(1).unwrap()).unwrap();
+    cert.sign(&key, MessageDigest::sha256()).unwrap();
+    let cert = cert.build();
+
+    let mut builder = Pkcs12::builder();
+    builder.name("client").pkey(&key).cert(&cert);
+    builder.build2(password).unwrap().to_der().unwrap()
+  }
+
+  #[test]
+  fn create_identity_detects_pkcs12_without_an_extension() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    fs::write(file.path(), pkcs12_der("secret")).unwrap();
+    let path = file.path().to_str().unwrap();
+
+    assert!(create_identity(path, None, Some("secret")).is_ok());
+    let err = create_identity(path, None, None).unwrap_err();
+    assert!(err.to_string().contains("No passphrase provided"));
+  }
+
   #[test]
   fn create_identity_from_pem_requires_passphrase() {
     let cert = "tests/files/badssl.com-client.pem";
-    let identity = create_identity_from_pem(cert, None, None);
+    let identity = create_identity(cert, None, None);
 
     assert!(identity.is_err());
     assert!(identity.unwrap_err().to_string().contains("No passphrase provided"));
@@ -106,7 +143,7 @@ mod tests {
     let cert = "tests/files/badssl.com-client.pem";
     let passphrase = "badssl.com";
 
-    let identity = create_identity_from_pem(cert, None, Some(passphrase));
+    let identity = create_identity(cert, None, Some(passphrase));
 
     assert!(identity.is_ok());
   }
@@ -114,7 +151,7 @@ mod tests {
   #[test]
   fn create_identity_from_pem_unencrypted_key() {
     let cert = "tests/files/badssl.com-client-unencrypted.pem";
-    let identity = create_identity_from_pem(cert, None, None);
+    let identity = create_identity(cert, None, None);
     println!("{:?}", identity);
 
     assert!(identity.is_ok());
@@ -126,7 +163,7 @@ mod tests {
     let key = "tests/files/badssl.com-client.pem";
     let passphrase = "badssl.com";
 
-    let identity = create_identity_from_pem(cert, Some(key), Some(passphrase));
+    let identity = create_identity(cert, Some(key), Some(passphrase));
 
     assert!(identity.is_ok());
   }
@@ -136,7 +173,7 @@ mod tests {
     let cert = "tests/files/badssl.com-client.pem";
     let key = "tests/files/badssl.com-client.pem";
 
-    let identity = create_identity_from_pem(cert, Some(key), None);
+    let identity = create_identity(cert, Some(key), None);
 
     assert!(identity.is_err());
     assert!(identity.unwrap_err().to_string().contains("No passphrase provided"));
@@ -147,7 +184,7 @@ mod tests {
     let cert = "tests/files/badssl.com-client.pem";
     let key = "tests/files/badssl.com-client-unencrypted.pem";
 
-    let identity = create_identity_from_pem(cert, Some(key), None);
+    let identity = create_identity(cert, Some(key), None);
 
     assert!(identity.is_ok());
   }

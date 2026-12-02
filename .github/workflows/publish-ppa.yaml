@@ -130,6 +130,7 @@ jobs:
         cp -v packaging/deb/rules.in .build/debian/rules
         cp -v packaging/deb/compat .build/debian/compat
         cp -v packaging/deb/postrm .build/debian/postrm
+        cp -v packaging/deb/postinst .build/debian/postinst
 
         # Update the control file with the correct Rust version
         sed -i "s/@RUST_VERSION@/${{ inputs.rust }}/g" .build/debian/control

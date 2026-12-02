@@ -25,3 +25,9 @@ tar = "0.4"
 # D-Bus system-service front-end (Flatpak transport) + polkit authorization.
 zbus = "5"
 zbus_polkit = "5"
+libc = "0.2"
+thiserror.workspace = true
+uzers.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

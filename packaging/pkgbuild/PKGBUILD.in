@@ -15,6 +15,7 @@ source=("${_pkgname}-${pkgver}.tar.gz")
 sha256sums=('SKIP')
 
 options=('!strip')
+install=gpservice.install
 
 build() {
   cd "$_pkgname-$pkgver"

@@ -1,5 +1,116 @@
 # Changelog
 
+## [Unreleased]
+
+### Security
+
+- **Custom scripts must come from a system directory.** A custom vpnc-script or
+  HIP/CSD wrapper must now be an executable that only root can modify (the file
+  and every directory above it), inside `/etc/vpnc`, `/usr/share/vpnc-scripts`,
+  `/usr/libexec/vpnc-scripts`, `/etc/gpservice/scripts` or
+  `/usr/libexec/gpclient`. The path is looked up with your own rights. Any
+  other path fails the connect with an error that names these directories and
+  repeats only the path you gave. Spaces around the path are ignored. Leaving
+  the field empty keeps the default script.
+- **The HIP/CSD wrapper runs as you.** The backend runs it with the user ID and
+  primary group of the program that asked for the connection, not as root and
+  without root's group. It keeps only the output its report is read from: its
+  input and error output go to `/dev/null`, and none of the backend's other
+  open files or connections stay open. A custom wrapper that needs a log must
+  write its own file, as the bundled one does in `/run/user/<your uid>/`.
+- **The HIP report wrapper gets no session secrets.** The `--cookie` value it
+  is given holds only the portal, user, domain, computer and preferred
+  addresses, without `authcookie` or `persistent-cookie`. Wrappers that read
+  the user, domain or computer from it, such as the bundled one and
+  openconnect's `hipreport.sh`, keep working.
+- **Certificate and key files are read with your own rights.** A client
+  certificate or key file must be a regular file of at most 1 MiB that you can
+  read yourself; symbolic links, special files and paths through `/proc`
+  descriptor links are refused. The backend reads the file once, with your
+  rights, and from then on uses only that copy. Reading one of these files, or
+  looking up a custom script, gives up after 10 seconds (for example on a
+  stalled network mount). Errors repeat only the path you gave, never a PIN.
+  A `pkcs11:` URI may only name a token and an object (the
+  RFC 7512 attributes for those), with `pin-value` as the only attribute after
+  `?`. Any other attribute, such as one that names a module or a PIN source, is
+  refused, so only the PKCS#11 modules registered on the system are loaded.
+- **Probing a server needs the same authorisation as connecting** (the
+  `io.github.techneut92.gpservice.manage` polkit action), and gets the same
+  certificate and key checks. A probe that has not finished after 30 seconds
+  gives up, also when a smart card or its reader stops responding. At most
+  four probes run at once; while four are still running, another one fails
+  with an error.
+- **The backend serves one user at a time.** Reading the status needs the same
+  authorisation as connecting. The status of a connection goes only to the
+  authorised programs of the user who started it, whether they read it or
+  receive its changes; other local users, except root, see no connection. So
+  their programs no longer see the portal, gateways, session details or
+  prompts. While one user's connection is up or starting, another user cannot
+  connect, probe a server, disconnect it or answer its MFA or gateway
+  prompts; root can still disconnect it. While one user's probe runs, another
+  user cannot connect or probe either. Such a request fails with an error and
+  leaves the connection and its status updates alone.
+- **A smart card unlocked for one user stays locked for others.** When the
+  backend finds a smart card or other PKCS#11 token already unlocked, it uses
+  it only for the user who unlocked it, with the same PIN; anyone else gets an
+  error. A connect that fails now also closes its session on the token.
+- **PINs are masked in full in the log.** A PIN in a `pkcs11:` URI is masked up
+  to the next `&` or space, so a PIN that contains `;`, `?`, quotes or brackets
+  no longer shows in part.
+- **The tunnel verifies the gateway's TLS certificate.** A certificate that fails
+  verification is now refused, unless the identity has "ignore TLS errors"
+  enabled; the backend then logs a warning with the reason. When this happens
+  before the tunnel is up, the connect stops with a warning in the log instead
+  of retrying. During a session a refused certificate is retried like any
+  other dropped connection, for example behind a captive portal. The tunnel
+  checks against the system CA store, including its list of distrusted
+  certificates. Add a private CA to that store with `update-ca-trust` (Fedora,
+  Arch) or `update-ca-certificates` (Debian, Ubuntu, Alpine): a CA that is only
+  linked into OpenSSL's certificate directory lets the sign-in succeed, but the
+  tunnel then refuses the gateway and the app only shows that the connection
+  ended. `gpclient --ignore-tls-errors` now covers the tunnel too, and without
+  it `gpclient` exits with an error that suggests the option.
+- **The passwordless pkexec rule for gpservice is gone.** Nothing has used it
+  since the backend became D-Bus-only. Packages no longer ship
+  `49-gpservice.rules`, and `make install` removes a leftover copy.
+- **The NetworkManager resume hook is gone.** `gpclient-nm-hook` has had
+  nothing to do since the backend stopped handling the resume signal. Packages
+  no longer ship it, and `make install` removes a leftover copy.
+- **Upgrades take effect without a reboot.** Installing this version with the
+  deb, Arch or Alpine package, or with `make install`, stops a running backend,
+  of any earlier version, that has no VPN connection up, so the next
+  connection uses the new version. With a connection up, the old version keeps
+  running; the package prints a notice. Disconnect, then run
+  `sudo gpservice --stop-idle`, or reboot. The rpm package runs no install
+  scripts, so it still layers on rpm-ostree: after a `dnf` upgrade, run
+  `sudo gpservice --stop-idle` or reboot. From this version on, an upgrade
+  also leaves a backend alone while it signs in.
+
+### Changed
+
+- The backend stops after a minute without a VPN connection, a connected client
+  or an authorised call, and D-Bus starts it again on the next call. Later
+  upgrades take effect that way too. Calls that are not authorised do not keep
+  it running. An authorisation prompt that is still open, such as an admin
+  password dialog, keeps it running for up to five more minutes.
+- The HIP report log moved from `/tmp/gpclient-hipreport.log` to
+  `/run/user/<your uid>/gpclient-hipreport.log`. Without that directory the
+  report runs without a log.
+
+### Fixed
+
+- A failed sign-in while a VPN connection is up no longer shows that connection
+  as disconnected, and a second connect while one is still running or shutting
+  down is ignored instead of starting another tunnel. The ignored connect
+  reports the current state, so the app stops waiting, and a sign-in that fails
+  while a connection is still shutting down shows as disconnected.
+- A connect or probe with a control character in one of its text fields, such
+  as the user agent, a password or a `pkcs11:` URI, fails with an error that
+  names the field, and so does a gateway choice with one. The service log
+  shows a rejected request on one line, with control characters escaped.
+
+No GUI update is needed: the wire protocol is unchanged.
+
 ## 1.6.0 - 2026-08-09
 
 - **A smart card pulled mid-session now says so.** If your smart card / YubiKey

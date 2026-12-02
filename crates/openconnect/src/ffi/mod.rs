@@ -27,6 +27,7 @@ pub(crate) struct ConnectOptions {
   pub servercert: *const c_char,
 
   pub csd_uid: u32,
+  pub csd_gid: u32,
   pub csd_wrapper: *const c_char,
 
   pub reconnect_timeout: u32,
@@ -38,6 +39,8 @@ pub(crate) struct ConnectOptions {
   pub no_xmlpost: u32,
 
   pub dns_domains: *const c_char,
+
+  pub ignore_tls_errors: u32,
 }
 
 #[repr(C)]
@@ -66,7 +69,15 @@ unsafe extern "C" {
 
   #[link_name = "vpn_pause"]
   fn vpn_pause();
+
+  #[cfg(test)]
+  #[link_name = "vpn_check_peer_cert"]
+  fn vpn_check_peer_cert(options: *const ConnectOptions, reason: *const c_char) -> c_int;
 }
+
+/// `vpn_connect` result when the server certificate failed verification
+/// before the tunnel came up (`VPN_PEER_CERT_REJECTED` in vpn.h).
+pub(crate) const PEER_CERT_REJECTED: i32 = 2;
 
 pub(crate) fn connect(options: &ConnectOptions) -> i32 {
   unsafe { vpn_connect(options, on_vpn_connected) }
@@ -78,6 +89,12 @@ pub(crate) fn disconnect() {
 
 pub(crate) fn pause() {
   unsafe { vpn_pause() }
+}
+
+/// What the tunnel's certificate callback answers under `options`.
+#[cfg(test)]
+pub(crate) fn check_peer_cert(options: &ConnectOptions, reason: &std::ffi::CStr) -> i32 {
+  unsafe { vpn_check_peer_cert(options, reason.as_ptr()) }
 }
 
 #[unsafe(no_mangle)]
@@ -100,8 +117,10 @@ extern "C" fn vpn_on_reconnected(vpn: *mut c_void) {
 /// ("Using client certificate '<uri>'", openssl.c/gnutls.c) log the URI
 /// verbatim, and this crate is also used by binaries whose logger has no
 /// redaction layer (gpclient). Every C-side message passes through `vpn_log`,
-/// so the PIN is scrubbed at this single boundary (GPS-22). Returns `None`
-/// when the message carries no PIN, so the hot path stays allocation-free.
+/// so the PIN is scrubbed at this single boundary (GPS-22). The value runs to
+/// the next `&` or whitespace, as in gpapi's `redact_pkcs11_pin`: a PIN may
+/// hold `;`, `?` and quotes. Returns `None` when the message carries no PIN,
+/// so the hot path stays allocation-free.
 fn redact_pin_value(message: &str) -> Option<String> {
   const NEEDLE: &str = "pin-value=";
   if !message.contains(NEEDLE) {
@@ -114,9 +133,7 @@ fn redact_pin_value(message: &str) -> Option<String> {
     out.push_str(&rest[..value_start]);
     out.push_str("[**********]");
     let tail = &rest[value_start..];
-    let value_len = tail
-      .find(|c: char| matches!(c, '&' | ';' | '\'' | '"' | ')') || c.is_whitespace())
-      .unwrap_or(tail.len());
+    let value_len = tail.find(|c: char| c == '&' || c.is_whitespace()).unwrap_or(tail.len());
     rest = &tail[value_len..];
   }
   out.push_str(rest);
@@ -170,8 +187,20 @@ mod tests {
     assert!(!redacted.contains("123456"), "PIN leaked: {redacted}");
     assert_eq!(
       redacted,
-      "Using client certificate 'pkcs11:token=PIV;id=%03?pin-value=[**********]'"
+      "Using client certificate 'pkcs11:token=PIV;id=%03?pin-value=[**********]"
     );
+  }
+
+  #[test]
+  fn redacts_pins_with_delimiters_whole() {
+    for pin in ["12;34", "ab?cd", "x'y\"z", "a)b(c"] {
+      let line = format!("Setting client certificate: pkcs11:id=%03?pin-value={pin} (from the request)");
+      assert_eq!(
+        redact_pin_value(&line).expect("must redact"),
+        "Setting client certificate: pkcs11:id=%03?pin-value=[**********] (from the request)",
+        "{pin}"
+      );
+    }
   }
 
   #[test]

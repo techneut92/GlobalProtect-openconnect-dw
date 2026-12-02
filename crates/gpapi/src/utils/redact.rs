@@ -23,9 +23,10 @@ impl Redaction {
       })
       // A pkcs11: URI may carry the smart-card PIN as `pin-value=`; anything
       // that echoes such a URI (libopenconnect logs it verbatim on every
-      // connect) must never write the PIN to the journal (GPS-22).
+      // connect) must never write the PIN to the journal (GPS-22). The value
+      // ends as in `redact_pkcs11_pin`.
       .add_pattern(Pattern {
-        test: Regex::new(r#"pin-value=([^&;'"\s]+)"#).unwrap(),
+        test: Regex::new(r"pin-value=([^&\s]+)").unwrap(),
         group: 1,
       });
 
@@ -98,7 +99,10 @@ pub fn redact_value(text: &str) -> String {
 /// For strings that leave the process outside the redacting logger — error
 /// messages surfaced to the GUI over D-Bus, or binaries whose logger has no
 /// `Redaction` engine (gpclient, gpauth). The parameter name is kept so it
-/// stays visible that a PIN was supplied; only the secret is replaced.
+/// stays visible that a PIN was supplied; only the secret is replaced. The
+/// value runs to the next `&`, which ends a query attribute, or whitespace,
+/// which ends the URI in a message: a PIN may hold `;`, `?`, quotes and
+/// brackets, so whatever follows it up to there goes too.
 pub fn redact_pkcs11_pin(text: &str) -> String {
   const NEEDLE: &str = "pin-value=";
   let mut out = String::with_capacity(text.len());
@@ -108,9 +112,7 @@ pub fn redact_pkcs11_pin(text: &str) -> String {
     out.push_str(&rest[..value_start]);
     out.push_str("[**********]");
     let tail = &rest[value_start..];
-    let value_len = tail
-      .find(|c: char| matches!(c, '&' | ';' | '\'' | '"' | ')') || c.is_whitespace())
-      .unwrap_or(tail.len());
+    let value_len = tail.find(|c: char| c == '&' || c.is_whitespace()).unwrap_or(tail.len());
     rest = &tail[value_len..];
   }
   out.push_str(rest);
@@ -215,7 +217,28 @@ mod tests {
     let line = "Using client certificate 'pkcs11:token=PIV;id=%03?pin-value=123456'";
     let redacted = redaction.redact_str(line);
     assert!(!redacted.contains("123456"), "PIN leaked: {redacted}");
-    assert!(redacted.contains("pin-value=[**********]'"));
+    assert!(redacted.ends_with("pin-value=[**********]"), "{redacted}");
+  }
+
+  /// PINs a token accepts, which the URI carries unencoded.
+  const PINS_WITH_DELIMITERS: &[&str] = &["12;34", "ab?cd", "x'y\"z", "a)b(c", "1%3B2"];
+
+  #[test]
+  fn pins_with_delimiters_are_redacted_whole() {
+    let redaction = Redaction::new();
+    for pin in PINS_WITH_DELIMITERS {
+      let line = format!("Using client certificate 'pkcs11:id=%03?pin-value={pin}' (slot 1)");
+      for redacted in [redaction.redact_str(&line), redact_pkcs11_pin(&line)] {
+        assert_eq!(
+          redacted, "Using client certificate 'pkcs11:id=%03?pin-value=[**********] (slot 1)",
+          "{pin}"
+        );
+      }
+    }
+    assert_eq!(
+      redact_pkcs11_pin("pkcs11:id=%03?pin-value=12;34&module-name=opensc"),
+      "pkcs11:id=%03?pin-value=[**********]&module-name=opensc"
+    );
   }
 
   #[test]

@@ -97,16 +97,24 @@ install:
 	install -Dm755 packaging/files/usr/libexec/gpclient/vpnc-script $(DESTDIR)/usr/libexec/gpclient/vpnc-script
 	install -Dm755 packaging/files/usr/libexec/gpclient/hipreport.sh $(DESTDIR)/usr/libexec/gpclient/hipreport.sh
 
-	# NetworkManager disconnect hooks
+	# NetworkManager disconnect hook. Earlier releases also shipped a resume
+	# hook; remove a leftover copy.
 	install -Dm755 packaging/files/usr/lib/NetworkManager/dispatcher.d/pre-down.d/gpclient.down $(DESTDIR)/usr/lib/NetworkManager/dispatcher.d/pre-down.d/gpclient.down
-	install -Dm755 packaging/files/usr/lib/NetworkManager/dispatcher.d/gpclient-nm-hook $(DESTDIR)/usr/lib/NetworkManager/dispatcher.d/gpclient-nm-hook
+	rm -f $(DESTDIR)/usr/lib/NetworkManager/dispatcher.d/gpclient-nm-hook
 
-	# D-Bus system service (the host backend a Flatpak/native GUI talks to) + polkit:
-	# the gpservice.manage action (D-Bus) and the passwordless pkexec rule (loopback).
+	# D-Bus system service (the host backend a Flatpak/native GUI talks to) + the
+	# polkit action that gates it. Earlier releases also shipped a pkexec rule;
+	# remove a leftover copy.
 	install -Dm644 packaging/files/usr/share/dbus-1/system-services/io.github.techneut92.GPService.service $(DESTDIR)/usr/share/dbus-1/system-services/io.github.techneut92.GPService.service
 	install -Dm644 packaging/files/usr/share/dbus-1/system.d/io.github.techneut92.GPService.conf $(DESTDIR)/usr/share/dbus-1/system.d/io.github.techneut92.GPService.conf
-	install -Dm644 packaging/files/usr/share/polkit-1/rules.d/49-gpservice.rules $(DESTDIR)/usr/share/polkit-1/rules.d/49-gpservice.rules
 	install -Dm644 packaging/files/usr/share/polkit-1/actions/io.github.techneut92.gpservice.policy $(DESTDIR)/usr/share/polkit-1/actions/io.github.techneut92.gpservice.policy
+	rm -f $(DESTDIR)/usr/share/polkit-1/rules.d/49-gpservice.rules
+
+	# A running gpservice keeps the binary it started from; stop it while no VPN
+	# connection is up, so the next connection starts this version. Package
+	# builds install into DESTDIR; the deb, Arch and apk packages run it from
+	# their upgrade hooks.
+	if [ -z "$(DESTDIR)" ]; then /usr/bin/gpservice --stop-idle || true; fi
 
 uninstall:
 	@echo "Uninstalling $(PKG_NAME)..."
@@ -140,6 +148,7 @@ init-debian: clean-debian tarball
 	cp -f packaging/deb/control.in .build/deb/$(PKG)/debian/control
 	cp -f packaging/deb/rules.in .build/deb/$(PKG)/debian/rules
 	cp -f packaging/deb/postrm .build/deb/$(PKG)/debian/postrm
+	cp -f packaging/deb/postinst .build/deb/$(PKG)/debian/postinst
 	cp -f packaging/deb/compat .build/deb/$(PKG)/debian/compat
 
 	# Backend binary package file list (dh_install reads this glob)
@@ -233,6 +242,7 @@ init-pkgbuild: clean-pkgbuild tarball
 
 	cp .build/tarball/${PKG}.tar.gz .build/pkgbuild
 	cp packaging/pkgbuild/PKGBUILD.in .build/pkgbuild/PKGBUILD
+	cp packaging/pkgbuild/gpservice.install .build/pkgbuild/gpservice.install
 
 	sed -i "s/@PKG_NAME@/$(PKG_NAME)/g" .build/pkgbuild/PKGBUILD
 	sed -i "s/@VERSION@/$(VERSION)/g" .build/pkgbuild/PKGBUILD
@@ -249,6 +259,7 @@ init-apk: clean-apk tarball
 
 	cp .build/tarball/${PKG}.tar.gz .build/apk
 	cp packaging/apk/APKBUILD.in .build/apk/APKBUILD
+	cp packaging/apk/post-upgrade .build/apk/$(PKG_NAME).post-upgrade
 
 	sed -i "s/@PKG_NAME@/$(PKG_NAME)/g" .build/apk/APKBUILD
 	sed -i "s/@VERSION@/$(VERSION)/g" .build/apk/APKBUILD

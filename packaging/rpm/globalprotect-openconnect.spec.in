@@ -71,12 +71,10 @@ make build
 %dir /usr/lib/NetworkManager/dispatcher.d
 %dir /usr/lib/NetworkManager/dispatcher.d/pre-down.d
 /usr/lib/NetworkManager/dispatcher.d/pre-down.d/gpclient.down
-/usr/lib/NetworkManager/dispatcher.d/gpclient-nm-hook
 
 # D-Bus system service (the host backend a Flatpak/native GUI talks to) + polkit.
 %{_datadir}/dbus-1/system-services/io.github.techneut92.GPService.service
 %{_datadir}/dbus-1/system.d/io.github.techneut92.GPService.conf
-%{_datadir}/polkit-1/rules.d/49-gpservice.rules
 %{_datadir}/polkit-1/actions/io.github.techneut92.gpservice.policy
 
 %dir %{_libexecdir}/gpclient
