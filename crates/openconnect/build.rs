@@ -98,6 +98,7 @@ fn build_openconnect(deps_dir: &PathBuf, out_dir: &PathBuf) -> PathBuf {
 
   // Track changes so cargo rebuilds if patch or submodule changes
   println!("cargo:rerun-if-changed={}", openconnect_dir.display());
+  println!("cargo:rerun-if-changed={}", patches_dir.display());
 
   // Prepare the build directory
   // If the directory exists from a previous run, remove it to ensure a clean slate

@@ -1,0 +1,133 @@
+Subject: [PATCH] Run the CSD wrapper with the CSD user's group
+
+openconnect_setup_csd() takes only a uid, so a wrapper that drops to another
+user kept gid 0 and the supplementary group root. Add
+openconnect_set_csd_gid() for the group, drop all supplementary groups and
+refuse a non-root uid without a group. Before the wrapper changes user, point
+its stdin and stderr at /dev/null and close every other inherited
+descriptor, so it keeps only its stdout.
+---
+diff --git a/auth.c b/auth.c
+index 6fe669f..d26c9c8 100644
+--- a/auth.c
++++ b/auth.c
+@@ -26,6 +26,9 @@
+ #include <sys/types.h>
+ #ifndef _WIN32
+ #include <sys/wait.h>
++#ifdef __linux__
++#include <sys/syscall.h>
++#endif
+ #include <pwd.h>
+ #include <grp.h>
+ #endif
+@@ -1109,6 +1112,31 @@ static int fetch_config(struct openconnect_info *vpninfo)
+ 	return result;
+ }
+ 
++#if !defined(_WIN32) && !defined(__native_client__)
++/* A wrapper that runs as another user keeps only its stdout, the report
++ * pipe: stdin and stderr (our log stream) become /dev/null, and our sockets,
++ * the tun device and the command pipe are closed before it changes user. */
++static int keep_only_stdout(void)
++{
++	long fd, max;
++	int nul = open("/dev/null", O_RDWR);
++
++	if (nul < 0 || dup2(nul, 0) < 0 || dup2(nul, 2) < 0)
++		return -errno;
++
++#if defined(__linux__) && defined(SYS_close_range)
++	if (!syscall(SYS_close_range, 3, ~0U, 0))
++		return 0;
++#endif
++	max = sysconf(_SC_OPEN_MAX);
++	if (max < 0 || max > 65536)
++		max = 65536;
++	for (fd = 3; fd < max; fd++)
++		close(fd);
++	return 0;
++}
++#endif
++
+ int set_csd_user(struct openconnect_info *vpninfo)
+ {
+ #if defined(_WIN32) || defined(__native_client__)
+@@ -1123,6 +1151,14 @@ int set_csd_user(struct openconnect_info *vpninfo)
+ 		char buffer[2049]; /* should be sysconf(_SC_GETPW_R_SIZE_MAX) */
+ 		int err;
+ 
++		/* The group comes with the uid (openconnect_set_csd_gid()); a
++		 * non-root wrapper never keeps group root. */
++		if (vpninfo->uid_csd && !vpninfo->gid_csd) {
++			fprintf(stderr, _("Refusing to run the CSD wrapper as uid %ld with group root\n"),
++				(long)vpninfo->uid_csd);
++			return -EPERM;
++		}
++
+ 		if (setgid(vpninfo->gid_csd)) {
+ 			err = errno;
+ 			fprintf(stderr, _("Failed to set gid %ld: %s\n"),
+@@ -1130,13 +1166,20 @@ int set_csd_user(struct openconnect_info *vpninfo)
+ 			return -err;
+ 		}
+ 
+-		if (setgroups(1, &vpninfo->gid_csd)) {
++		if (setgroups(0, NULL)) {
+ 			err = errno;
+ 			fprintf(stderr, _("Failed to set groups to %ld: %s\n"),
+ 				(long)vpninfo->uid_csd, strerror(err));
+ 			return -err;
+ 		}
+ 
++		err = keep_only_stdout();
++		if (err) {
++			fprintf(stderr, _("Failed to detach the CSD wrapper's descriptors: %s\n"),
++				strerror(-err));
++			return err;
++		}
++
+ 		if (setuid(vpninfo->uid_csd)) {
+ 			err = errno;
+ 			fprintf(stderr, _("Failed to set uid %ld: %s\n"),
+diff --git a/library.c b/library.c
+index ed9e2dc..f924780 100644
+--- a/library.c
++++ b/library.c
+@@ -1214,6 +1214,14 @@ int openconnect_setup_csd(struct openconnect_info *vpninfo, uid_t uid,
+ 	return 0;
+ }
+ 
++int openconnect_set_csd_gid(struct openconnect_info *vpninfo, gid_t gid)
++{
++#ifndef _WIN32
++	vpninfo->gid_csd = gid;
++#endif
++	return 0;
++}
++
+ void openconnect_set_xmlpost(struct openconnect_info *vpninfo, int enable)
+ {
+ 	vpninfo->xmlpost = enable;
+diff --git a/openconnect.h b/openconnect.h
+index 1a6ceac..f2ef2ec 100644
+--- a/openconnect.h
++++ b/openconnect.h
+@@ -30,6 +30,7 @@ extern "C" {
+ 
+ #ifdef _WIN32
+ #define uid_t unsigned
++#define gid_t unsigned
+ #endif
+ 
+ #define OPENCONNECT_API_VERSION_MAJOR 5
+@@ -630,6 +631,9 @@ int openconnect_set_cafile(struct openconnect_info *, const char *);
+ void openconnect_set_system_trust(struct openconnect_info *vpninfo, unsigned val);
+ 
+ int openconnect_setup_csd(struct openconnect_info *, uid_t, int silent, const char *wrapper);
++/* The group the CSD/HIP wrapper runs with when openconnect_setup_csd() names
++ * another user. A wrapper given a non-root uid but no group is not run. */
++int openconnect_set_csd_gid(struct openconnect_info *, gid_t gid);
+ void openconnect_set_xmlpost(struct openconnect_info *, int enable);
+ 
+ /* Valid choices are: "linux", "linux-64", "win", "mac-intel",

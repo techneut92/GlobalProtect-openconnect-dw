@@ -2,8 +2,9 @@
 # Bump the OBS package (Ubuntu apt repo) to a new release.
 #
 # Replaces the manual per-release `osc` dance: point `_service` at the new
-# GitHub release tarball, set the `.dsc` Version, prepend a `debian.changelog`
-# entry (generated from changelog.md), and commit. OBS then rebuilds the
+# GitHub release tarball, set the `.dsc` Version, take the Debian packaging
+# files that live in this repo, prepend a `debian.changelog` entry (generated
+# from changelog.md), and commit. OBS then rebuilds the
 # Ubuntu package on its own servers and publishes it to
 # download.opensuse.org/repositories/home:Techneut92:gp-client/.
 #
@@ -40,7 +41,24 @@ sed -i -E "s/^Version: [0-9.]+-[0-9]+$/Version: ${VERSION}-1/" "$PKG.dsc"
 grep -q "^Version: ${VERSION}-1$" "$PKG.dsc" \
   || { echo "ERROR: $PKG.dsc Version was not updated to ${VERSION}-1"; exit 1; }
 
-# 3. debian.changelog → prepend an entry generated from changelog.md's section
+# 3. The install list and maintainer scripts in packaging/deb/ replace OBS's
+#    copies (debtransform reads debian.<name> as debian/<name>), so the OBS
+#    package cannot drift from the other debs. No other OBS file may still
+#    name a file the package no longer ships.
+DEB_FILES=(globalprotect-openconnect-dw.install postinst postrm)
+for file in "${DEB_FILES[@]}"; do
+  cp "$repo_root/packaging/deb/$file" "debian.$file"
+done
+osc addremove
+dropped='polkit-1/rules\.d/49-gpservice\.rules|gpclient-nm-hook'
+for file in debian.*; do
+  if [ "$file" != debian.changelog ] && grep -Eq "$dropped" "$file"; then
+    echo "ERROR: $file still names a file the package no longer ships"
+    exit 1
+  fi
+done
+
+# 4. debian.changelog → prepend an entry generated from changelog.md's section
 #    for this release (fall back to a generic line if the section is missing).
 notes="$(awk -v ver="$VERSION" '
   function flush() { if (buf != "") { print buf; buf = "" } }

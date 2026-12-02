@@ -41,6 +41,7 @@ typedef struct vpn_options {
 	const char *servercert;
 
 	const uid_t csd_uid;
+	const gid_t csd_gid;
 	const char *csd_wrapper;
 
 	const int reconnect_timeout;
@@ -55,9 +56,18 @@ typedef struct vpn_options {
 	 * (exported to the vpnc-script as GP_DNS_DOMAINS); NULL/empty for the
 	 * default behavior. */
 	const char *dns_domains;
+
+	/* Accept a server certificate that fails verification. */
+	const int ignore_tls_errors;
 } vpn_options;
 
+/* vpn_connect() result: the server certificate failed verification before
+ * the tunnel came up. */
+#define VPN_PEER_CERT_REJECTED 2
+
 int vpn_connect(const vpn_options *options, vpn_connected_callback callback);
+/* What validate_peer_cert answers under these options (for tests). */
+int vpn_check_peer_cert(const vpn_options *options, const char *reason);
 void vpn_disconnect();
 void vpn_pause(void);
 
@@ -102,6 +112,8 @@ static void _log(int level, ...)
 
 #define LOG(level, ...) _log(level, __VA_ARGS__)
 #define ERROR(...) LOG(PRG_ERR, __VA_ARGS__)
+/* PRG_ERR is what vpn_log reports at warning level. */
+#define WARN(...) LOG(PRG_ERR, __VA_ARGS__)
 #define INFO(...) LOG(PRG_INFO, __VA_ARGS__)
 #define DEBUG(...) LOG(PRG_DEBUG, __VA_ARGS__)
 #define TRACE(...) LOG(PRG_TRACE, __VA_ARGS__)

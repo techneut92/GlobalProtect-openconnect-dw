@@ -1,0 +1,12 @@
+#!/bin/sh
+set -e
+
+# A running gpservice keeps the binary it started from; stop it while no VPN
+# connection is up, so the next connection starts this version.
+if [ "$1" = "configure" ]; then
+	/usr/bin/gpservice --stop-idle || true
+fi
+
+#DEBHELPER#
+
+exit 0

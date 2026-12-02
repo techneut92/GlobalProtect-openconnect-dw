@@ -323,7 +323,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "auth"
-version = "1.6.0"
+version = "1.6.1"
 dependencies = [
  "anyhow",
  "block2",
@@ -805,7 +805,7 @@ dependencies = [
 
 [[package]]
 name = "common"
-version = "1.6.0"
+version = "1.6.1"
 
 [[package]]
 name = "compile-time"
@@ -1980,7 +1980,7 @@ dependencies = [
 
 [[package]]
 name = "gpapi"
-version = "1.6.0"
+version = "1.6.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2027,7 +2027,7 @@ dependencies = [
 
 [[package]]
 name = "gpauth"
-version = "1.6.0"
+version = "1.6.1"
 dependencies = [
  "anyhow",
  "auth",
@@ -2045,7 +2045,7 @@ dependencies = [
 
 [[package]]
 name = "gpclient"
-version = "1.6.0"
+version = "1.6.1"
 dependencies = [
  "anyhow",
  "askama",
@@ -2073,7 +2073,7 @@ dependencies = [
 
 [[package]]
 name = "gpservice"
-version = "1.6.0"
+version = "1.6.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -2084,13 +2084,17 @@ dependencies = [
  "futures",
  "gp-protocol",
  "gpapi",
+ "libc",
  "log",
  "openconnect",
  "serde",
  "serde_json",
  "tar",
+ "tempfile",
+ "thiserror 2.0.18",
  "tokio",
  "tokio-util",
+ "uzers",
  "xz2",
  "zbus",
  "zbus_polkit",
@@ -3432,14 +3436,17 @@ dependencies = [
 
 [[package]]
 name = "openconnect"
-version = "1.6.0"
+version = "1.6.1"
 dependencies = [
  "autotools",
  "cc",
  "fs_extra",
  "is_executable",
+ "libc",
  "log",
  "pkg-config",
+ "tempfile",
+ "uzers",
 ]
 
 [[package]]

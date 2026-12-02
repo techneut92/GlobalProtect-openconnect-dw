@@ -30,6 +30,10 @@ pub struct GpParams {
   certificate: Option<String>,
   sslkey: Option<String>,
   key_password: Option<String>,
+  /// The local user whose PKCS#11 token logins the requests may reuse; this
+  /// process's user when unset.
+  #[serde(skip)]
+  pkcs11_user: Option<u32>,
   // Used for MFA
   input_str: Option<String>,
   otp: Option<String>,
@@ -131,6 +135,7 @@ pub struct GpParamsBuilder {
   certificate: Option<String>,
   sslkey: Option<String>,
   key_password: Option<String>,
+  pkcs11_user: Option<u32>,
 }
 
 impl GpParamsBuilder {
@@ -149,6 +154,7 @@ impl GpParamsBuilder {
       certificate: Default::default(),
       sslkey: Default::default(),
       key_password: Default::default(),
+      pkcs11_user: Default::default(),
     }
   }
 
@@ -207,6 +213,12 @@ impl GpParamsBuilder {
     self
   }
 
+  /// Make the PKCS#11 token logins for `uid`, for a service acting for it.
+  pub fn pkcs11_user(&mut self, uid: u32) -> &mut Self {
+    self.pkcs11_user = Some(uid);
+    self
+  }
+
   pub fn build(&self) -> GpParams {
     GpParams {
       is_gateway: self.is_gateway,
@@ -220,6 +232,7 @@ impl GpParamsBuilder {
       certificate: self.certificate.clone(),
       sslkey: self.sslkey.clone(),
       key_password: self.key_password.clone(),
+      pkcs11_user: self.pkcs11_user,
       input_str: Default::default(),
       otp: Default::default(),
     }
@@ -247,6 +260,7 @@ impl TryFrom<&GpParams> for Client {
           cert,
           value.sslkey.as_deref(),
           value.key_password.as_deref(),
+          value.pkcs11_user.unwrap_or_else(uzers::get_effective_uid),
           value.ignore_tls_errors,
         )?;
         builder = builder.use_preconfigured_tls(tls);

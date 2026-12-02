@@ -4,8 +4,8 @@
  "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
 <!-- Polkit action gating the gpservice D-Bus methods (Connect/Disconnect).
      Installed to /usr/share/polkit-1/actions/. `allow_active` = yes means an
-     active local user is authorised without a password, mirroring the native
-     pkexec rule. gpservice checks this action in its D-Bus handlers. -->
+     active local user is authorised without a password. gpservice checks this
+     action in its D-Bus handlers. -->
 <policyconfig>
   <vendor>GlobalProtect-openconnect</vendor>
   <action id="io.github.techneut92.gpservice.manage">

@@ -5,14 +5,14 @@ use clap::Parser;
 use gpapi::clap::InfoLevelVerbosity;
 use gpapi::logger;
 use gpapi::{
-  service::{request::WsRequest, vpn_state::VpnState},
+  service::vpn_state::VpnState,
   utils::{redact::Redaction, shutdown_signal},
 };
 use log::{info, warn};
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
-use crate::vpn_task::VpnTask;
+use crate::vpn_task::{ServiceRequest, VpnTask};
 
 const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", compile_time::date_str!(), ")");
 
@@ -28,6 +28,10 @@ struct Cli {
   /// service; older backends lack the flag, which the GUI reads as "compatible".
   #[clap(long)]
   protocol: bool,
+  /// Stop a running gpservice that has no VPN connection up, so the next call
+  /// starts the installed version, and exit. Package upgrades run this.
+  #[clap(long)]
+  stop_idle: bool,
   #[command(flatten)]
   verbose: InfoLevelVerbosity,
 }
@@ -38,6 +42,10 @@ impl Cli {
       println!("{} {}", gp_protocol::PROTOCOL_MIN, gp_protocol::PROTOCOL_MAX);
       return Ok(());
     }
+    if self.stop_idle {
+      crate::upgrade::stop_idle().await;
+      return Ok(());
+    }
     self.init_logger();
     info!("gpservice started: {}", VERSION);
     if !self.dbus {
@@ -45,7 +53,7 @@ impl Cli {
     }
 
     // Channel for sending requests to the VPN task.
-    let (req_tx, req_rx) = mpsc::channel::<WsRequest>(32);
+    let (req_tx, req_rx) = mpsc::channel::<ServiceRequest>(32);
     // Channel for receiving the VPN state from the VPN task.
     let (vpn_state_tx, vpn_state_rx) = watch::channel(VpnState::disconnected());
     // Shared slots for the connect pipeline's interactive prompts, bridged to
@@ -55,6 +63,7 @@ impl Cli {
     let gw_slot: crate::auth_flow::GatewaySlot = std::sync::Arc::new(std::sync::Mutex::new(None));
 
     let mut vpn_task = VpnTask::new(req_rx, vpn_state_tx, mfa_slot.clone(), gw_slot.clone());
+    let vpn = vpn_task.context();
 
     // Resume-from-sleep watcher: force an immediate tunnel reconnect after
     // suspend instead of waiting minutes for DPD.
@@ -71,7 +80,7 @@ impl Cli {
 
     let dbus_shutdown_tx = shutdown_tx.clone();
     let dbus_handle = tokio::spawn(async move {
-      if let Err(err) = crate::dbus_service::run(req_tx, vpn_state_rx, dbus_shutdown_tx, mfa_slot, gw_slot).await {
+      if let Err(err) = crate::dbus_service::run(req_tx, vpn_state_rx, dbus_shutdown_tx, mfa_slot, gw_slot, vpn).await {
         warn!("D-Bus service error: {}", err);
       }
       let _ = shutdown_tx.send(()).await;

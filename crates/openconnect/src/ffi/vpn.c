@@ -21,18 +21,55 @@ __attribute__((constructor)) static void gp_env_init(void)
 	setenv("GP_DNS_DOMAINS", "", 0);
 }
 
-static int g_cmd_pipe_fd;
+static int g_cmd_pipe_fd = -1;
 static const char *g_vpnc_script;
 static const char *g_vpnc_interface;
 static int g_script_tun;
+static int g_ignore_tls_errors;
+static int g_peer_cert_rejected;
 static vpn_connected_callback on_vpn_connected;
 
-/* Validate the peer certificate */
+static void use_options(const vpn_options *options)
+{
+	g_user_data = options->user_data;
+	g_vpnc_script = options->script;
+	g_vpnc_interface = options->interface;
+	g_script_tun = options->script_tun;
+	g_ignore_tls_errors = options->ignore_tls_errors;
+	g_peer_cert_rejected = 0;
+}
+
+/* openconnect calls this only for a server certificate that failed
+ * verification; a non-zero return aborts the connection. */
 static int validate_peer_cert(__attribute__((unused)) void *_vpninfo,
 			      const char *reason)
 {
-	INFO("Accepting the server certificate though %s", reason);
-	return 0;
+	if (g_ignore_tls_errors) {
+		WARN("Accepting the server certificate though %s (TLS errors "
+		     "are ignored for this connection)",
+		     reason);
+		return 0;
+	}
+
+	ERROR("Rejecting the server certificate: %s", reason);
+	g_peer_cert_rejected = 1;
+	return 1;
+}
+
+int vpn_check_peer_cert(const vpn_options *options, const char *reason)
+{
+	use_options(options);
+	return validate_peer_cert(NULL, reason);
+}
+
+/* End a connect attempt. Freeing vpninfo closes the PKCS#11 session its
+ * client key holds, so a token login never outlives the attempt; the
+ * command pipe is forgotten first, so a late disconnect writes nowhere. */
+static int end_connect(struct openconnect_info *vpninfo, int ret)
+{
+	g_cmd_pipe_fd = -1;
+	openconnect_vpninfo_free(vpninfo);
+	return ret;
 }
 
 /* Print progress messages */
@@ -108,10 +145,7 @@ int vpn_connect(const vpn_options *options, vpn_connected_callback callback)
 	struct utsname utsbuf;
 	const char *effective_local_hostname = NULL;
 
-	g_user_data = options->user_data;
-	g_vpnc_script = options->script;
-	g_vpnc_interface = options->interface;
-	g_script_tun = options->script_tun;
+	use_options(options);
 	on_vpn_connected = callback;
 
 	INFO("USER_AGENT: %s", options->user_agent);
@@ -120,6 +154,7 @@ int vpn_connect(const vpn_options *options, vpn_connected_callback callback)
 	INFO("VPNC_SCRIPT: %s", options->script);
 	INFO("SCRIPT_TUN: %d", g_script_tun);
 	INFO("CSD_USER: %d", options->csd_uid);
+	INFO("CSD_GROUP: %d", options->csd_gid);
 	INFO("CSD_WRAPPER: %s", options->csd_wrapper);
 	INFO("RECONNECT_TIMEOUT: %d", options->reconnect_timeout);
 	INFO("MTU: %d", options->mtu);
@@ -127,6 +162,7 @@ int vpn_connect(const vpn_options *options, vpn_connected_callback callback)
 	INFO("NO_DTLS: %d", options->no_dtls);
 	INFO("DPD_INTERVAL: %d", options->dpd_interval);
 	INFO("NO_XMLPOST: %d", options->no_xmlpost);
+	INFO("IGNORE_TLS_ERRORS: %d", options->ignore_tls_errors);
 
 	vpninfo =
 	    openconnect_vpninfo_new(options->user_agent, validate_peer_cert,
@@ -211,9 +247,12 @@ int vpn_connect(const vpn_options *options, vpn_connected_callback callback)
 		openconnect_set_xmlpost(vpninfo, 0);
 	}
 
-	if (options->csd_wrapper) {
-		openconnect_setup_csd(vpninfo, options->csd_uid, 1,
-				      options->csd_wrapper);
+	if (options->csd_wrapper &&
+	    (openconnect_setup_csd(vpninfo, options->csd_uid, 1,
+				   options->csd_wrapper) ||
+	     openconnect_set_csd_gid(vpninfo, options->csd_gid))) {
+		ERROR("Failed to set up the HIP/CSD wrapper");
+		return end_connect(vpninfo, 1);
 	}
 
 	if (options->mtu > 0) {
@@ -232,13 +271,14 @@ int vpn_connect(const vpn_options *options, vpn_connected_callback callback)
 	g_cmd_pipe_fd = openconnect_setup_cmd_pipe(vpninfo);
 	if (g_cmd_pipe_fd < 0) {
 		ERROR("openconnect_setup_cmd_pipe failed");
-		return 1;
+		return end_connect(vpninfo, 1);
 	}
 
 	// Essential step
 	if (openconnect_make_cstp_connection(vpninfo) != 0) {
 		ERROR("openconnect_make_cstp_connection failed");
-		return 1;
+		return end_connect(vpninfo,
+				   g_peer_cert_rejected ? VPN_PEER_CERT_REJECTED : 1);
 	}
 
 	if (options->no_dtls || openconnect_setup_dtls(vpninfo, 60) != 0) {
@@ -255,8 +295,7 @@ int vpn_connect(const vpn_options *options, vpn_connected_callback callback)
 
 		if (ret) {
 			INFO("openconnect_mainloop returned %d, exiting", ret);
-			openconnect_vpninfo_free(vpninfo);
-			return ret;
+			return end_connect(vpninfo, ret);
 		}
 
 		/* ret == 0 means the caller paused us (the resume-from-sleep

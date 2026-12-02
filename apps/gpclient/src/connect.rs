@@ -25,7 +25,7 @@ use gpapi::{
 };
 use inquire::{Password, PasswordDisplayMode, Select, Text};
 use log::{info, warn};
-use openconnect::Vpn;
+use openconnect::{ConnectEnd, Vpn};
 use tokio::{runtime::Handle, task::JoinHandle};
 
 use crate::{
@@ -308,10 +308,11 @@ impl<'a> ConnectHandler<'a> {
         .await;
     }
 
-    if !self.args.no_cookie_cache && !self.args.cookie_on_stdin {
-      if let Some(()) = self.try_cached_cookie(server).await {
-        return Ok(());
-      }
+    if !self.args.no_cookie_cache
+      && !self.args.cookie_on_stdin
+      && let Some(result) = self.try_cached_cookie(server).await
+    {
+      return result;
     }
 
     let Err(err) = self.connect_portal_with_prelogin(server).await else {
@@ -337,7 +338,7 @@ impl<'a> ConnectHandler<'a> {
   /// Try to connect straight to the last-used gateway with the cached portal
   /// cookie, skipping prelogin + SAML entirely. Returns `None` (falling back to
   /// the normal flow) if there is no usable cache or the gateway rejects it.
-  async fn try_cached_cookie(&self, server: &str) -> Option<()> {
+  async fn try_cached_cookie(&self, server: &str) -> Option<anyhow::Result<()>> {
     let path = cookie_store::cookie_path(self.args.cookie_file.as_deref());
     let stored = cookie_store::load(&path, server)?;
     info!(
@@ -373,11 +374,11 @@ impl<'a> ConnectHandler<'a> {
       .await;
 
     match result {
-      Ok(()) => Some(()),
-      Err(err) => {
+      Err(err) if !err.is::<TunnelCertRefused>() => {
         warn!("Gateway connect failed after cached-cookie login: {}", err);
         None
       }
+      result => Some(result),
     }
   }
 
@@ -580,7 +581,13 @@ impl<'a> ConnectHandler<'a> {
       // openconnect can't use our custom `winsign:` scheme (it'd try to open it as
       // a file). Drop it so the tunnel attempts cookie-only mTLS — works if the
       // gateway doesn't require the client cert for the tunnel itself.
-      .certificate(self.args.certificate.clone().filter(|c| !gpapi::utils::winsign::is_winsign_uri(c)))
+      .certificate(
+        self
+          .args
+          .certificate
+          .clone()
+          .filter(|c| !gpapi::utils::winsign::is_winsign_uri(c)),
+      )
       .sslkey(self.args.sslkey.clone())
       .key_password(self.latest_key_password.borrow().clone())
       .hip(hip)
@@ -593,6 +600,7 @@ impl<'a> ConnectHandler<'a> {
       .local_hostname(self.args.local_hostname.clone())
       .dpd_interval(self.args.dpd_interval.unwrap_or(0))
       .no_xmlpost(self.args.no_xmlpost)
+      .ignore_tls_errors(self.shared_args.ignore_tls_errors)
       .build()?;
 
     let vpn = Arc::new(vpn);
@@ -610,7 +618,7 @@ impl<'a> ConnectHandler<'a> {
       vpn_clone.disconnect();
     });
 
-    vpn.connect(move |vpn_session_info| {
+    let end = vpn.connect(move |vpn_session_info| {
       write_pid_file();
 
       let Some(session_ctx) = session_ctx_on_connect.lock().unwrap().take() else {
@@ -632,6 +640,9 @@ impl<'a> ConnectHandler<'a> {
       fs::remove_file(GP_CLIENT_LOCK_FILE)?;
     }
 
+    if end == ConnectEnd::PeerCertRejected {
+      return Err(tunnel_cert_refused(gateway));
+    }
     Ok(())
   }
 
@@ -781,5 +792,35 @@ fn get_uid(user: &Option<String>) -> anyhow::Result<u32> {
     get_user_by_name(user).map(|user| user.uid())
   } else {
     get_non_root_user().map_or_else(|_| Ok(0), |user| Ok(user.uid()))
+  }
+}
+
+/// The tunnel refused the gateway's TLS certificate. Logging in again, or as
+/// a gateway, would end the same way.
+#[derive(Debug)]
+struct TunnelCertRefused(String);
+
+impl std::fmt::Display for TunnelCertRefused {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    write!(f, "the TLS certificate of {} failed verification", self.0)
+  }
+}
+
+impl std::error::Error for TunnelCertRefused {}
+
+fn tunnel_cert_refused(gateway: &str) -> anyhow::Error {
+  anyhow::Error::new(TunnelCertRefused(gateway.to_string())).context(PortalError::TlsError)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn refused_tunnel_certificate_suggests_ignoring_tls_errors_without_another_login() {
+    let err = tunnel_cert_refused("vpn.example.com");
+    assert!(err.downcast_ref::<PortalError>().is_some_and(PortalError::is_tls_error));
+    assert!(err.root_cause().downcast_ref::<PortalError>().is_none());
+    assert!(err.is::<TunnelCertRefused>());
   }
 }

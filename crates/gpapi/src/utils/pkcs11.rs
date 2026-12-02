@@ -6,31 +6,33 @@
 //! `ClientConfig` whose client-cert resolver signs on the token via `cryptoki`,
 //! and feed it to reqwest via `ClientBuilder::use_preconfigured_tls`.
 
-use std::sync::{Arc, Mutex, OnceLock};
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use cryptoki::{
   context::{CInitializeArgs, Pkcs11},
   error::{Error as Pkcs11Error, RvError},
   mechanism::{
-    rsa::{PkcsMgfType, PkcsPssParams},
     Mechanism, MechanismType,
+    rsa::{PkcsMgfType, PkcsPssParams},
   },
   object::{Attribute, AttributeType, KeyType, ObjectClass, ObjectHandle},
   session::{Session, UserType},
+  slot::TokenInfo,
   types::AuthPin,
 };
 use log::{debug, info, warn};
 
 use super::redact::redact_pkcs11_pin;
 use rustls::{
+  ClientConfig, DigitallySignedStruct, RootCertStore, SignatureAlgorithm, SignatureScheme,
   client::{
-    danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
     ResolvesClientCert,
+    danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
   },
   pki_types::{CertificateDer, ServerName, UnixTime},
   sign::{CertifiedKey, Signer, SigningKey},
-  ClientConfig, DigitallySignedStruct, RootCertStore, SignatureAlgorithm, SignatureScheme,
 };
 
 /// Library directories searched for a PKCS#11 module, across common distros
@@ -77,21 +79,60 @@ fn pct_decode_str(s: &str) -> String {
 }
 
 fn pct_decode_bytes(s: &str) -> Vec<u8> {
+  let hex = |b: u8| (b as char).to_digit(16);
   let bytes = s.as_bytes();
   let mut out = Vec::with_capacity(bytes.len());
   let mut i = 0;
   while i < bytes.len() {
-    if bytes[i] == b'%' && i + 2 < bytes.len() {
-      if let Ok(b) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-        out.push(b);
-        i += 3;
-        continue;
-      }
+    if bytes[i] == b'%'
+      && i + 2 < bytes.len()
+      && let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2]))
+    {
+      out.push((hi * 16 + lo) as u8);
+      i += 3;
+      continue;
     }
     out.push(bytes[i]);
     i += 1;
   }
   out
+}
+
+/// Where an attribute sits in a `pkcs11:` URI: before the first `?` or after it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pkcs11Component {
+  Path,
+  Query,
+}
+
+/// The name of every attribute in a `pkcs11:` URI with the component it is
+/// in, percent-decoded, lower-cased and without whitespace. Splits as p11-kit
+/// and [`parse_pkcs11_uri`] do: the path, up to the first `?`, on `;` only,
+/// and the query on `&` only, so a `;` or `?` in a query value (a PIN) and an
+/// `&` in a path value are data.
+pub fn pkcs11_attribute_names(uri: &str) -> Vec<(Pkcs11Component, String)> {
+  let body = uri.trim_start().strip_prefix("pkcs11:").unwrap_or_default();
+  let (path, query) = body.split_once('?').unwrap_or((body, ""));
+  let names = |part: &str, separator, component| {
+    part
+      .split(separator)
+      .map(|attr| attr.split_once('=').map_or(attr, |(name, _)| name))
+      .map(|name| {
+        pct_decode_str(name)
+          .chars()
+          .filter(|c| !c.is_whitespace())
+          .collect::<String>()
+          .to_ascii_lowercase()
+      })
+      .filter(|name| !name.is_empty())
+      .map(move |name| (component, name))
+      .collect::<Vec<_>>()
+  };
+  [
+    names(path, ';', Pkcs11Component::Path),
+    names(query, '&', Pkcs11Component::Query),
+  ]
+  .concat()
 }
 
 fn parse_pkcs11_uri(uri: &str) -> Result<Pkcs11Uri> {
@@ -116,10 +157,10 @@ fn parse_pkcs11_uri(uri: &str) -> Result<Pkcs11Uri> {
   }
   if let Some(q) = query_part {
     for kv in q.split('&') {
-      if let Some((k, v)) = kv.split_once('=') {
-        if k == "pin-value" {
-          out.pin = Some(pct_decode_str(v));
-        }
+      if let Some((k, v)) = kv.split_once('=')
+        && k == "pin-value"
+      {
+        out.pin = Some(pct_decode_str(v));
       }
     }
   }
@@ -217,10 +258,7 @@ struct Pkcs11Signer {
 impl SigningKey for Pkcs11Key {
   fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn Signer>> {
     let preferred = match self.algorithm {
-      SignatureAlgorithm::RSA => vec![
-        SignatureScheme::RSA_PSS_SHA256,
-        SignatureScheme::RSA_PKCS1_SHA256,
-      ],
+      SignatureAlgorithm::RSA => vec![SignatureScheme::RSA_PSS_SHA256, SignatureScheme::RSA_PKCS1_SHA256],
       SignatureAlgorithm::ECDSA => vec![SignatureScheme::ECDSA_NISTP256_SHA256],
       _ => vec![],
     };
@@ -248,7 +286,9 @@ impl Signer for Pkcs11Signer {
       }),
       SignatureScheme::ECDSA_NISTP256_SHA256 => Mechanism::EcdsaSha256,
       other => {
-        return Err(rustls::Error::General(format!("unsupported signature scheme {other:?}")));
+        return Err(rustls::Error::General(format!(
+          "unsupported signature scheme {other:?}"
+        )));
       }
     };
     let session = self
@@ -388,12 +428,94 @@ fn build_pkcs11_context() -> std::result::Result<(Pkcs11, bool), String> {
   Ok((pkcs11, we_initialized))
 }
 
+/// A token as its info names it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct TokenId([String; 4]);
+
+impl TokenId {
+  fn of(info: &TokenInfo) -> Self {
+    Self(
+      [info.manufacturer_id(), info.model(), info.serial_number(), info.label()].map(|field| field.trim().to_string()),
+    )
+  }
+}
+
+/// The token logins this process made, each as a digest of the user it was
+/// made for and its PIN, under a key of this process. A token keeps one
+/// login for the whole process, which every session shares, the tunnel's
+/// GnuTLS ones included, so a login counts again only for the user and PIN
+/// that made it.
+struct Logins {
+  key: [u8; 32],
+  made: HashMap<TokenId, [u8; 32]>,
+}
+
+static LOGINS: LazyLock<Mutex<Logins>> = LazyLock::new(|| Mutex::new(Logins::new()));
+
+impl Logins {
+  fn new() -> Self {
+    let mut key = [0; 32];
+    openssl::rand::rand_bytes(&mut key).expect("OpenSSL's random generator failed");
+    Self {
+      key,
+      made: HashMap::new(),
+    }
+  }
+
+  fn digest(&self, user: u32, pin: &str) -> [u8; 32] {
+    let mut sha = openssl::sha::Sha256::new();
+    sha.update(&self.key);
+    sha.update(&user.to_be_bytes());
+    sha.update(pin.as_bytes());
+    sha.finish()
+  }
+}
+
+/// Log in to `token` for `user` with `pin` through `c_login`. A login the
+/// token already has (CKR_USER_ALREADY_LOGGED_IN, e.g. the portal config
+/// fetch after the prelogin) counts only if this process made it for the
+/// same user with the same PIN. Logins are made one at a time, so the one
+/// that made a login records it before another can find it.
+fn login(
+  logins: &Mutex<Logins>,
+  token: &TokenId,
+  user: u32,
+  pin: &str,
+  c_login: impl FnOnce() -> cryptoki::error::Result<()>,
+) -> Result<()> {
+  let mut logins = logins.lock().unwrap();
+  let digest = logins.digest(user, pin);
+  match c_login() {
+    Ok(()) => {
+      logins.made.insert(token.clone(), digest);
+      Ok(())
+    }
+    Err(Pkcs11Error::Pkcs11(RvError::UserAlreadyLoggedIn, _)) => {
+      let ours = logins
+        .made
+        .get(token)
+        .is_some_and(|made| openssl::memcmp::eq(made, &digest));
+      if !ours {
+        bail!(
+          "the PKCS#11 token is already unlocked for another user or with another PIN; \
+           try again once that connection or sign-in has ended"
+        );
+      }
+      debug!("PKCS#11 token already logged in for this user and PIN; reusing that login");
+      Ok(())
+    }
+    Err(e) => Err(e).context("PKCS#11 login failed"),
+  }
+}
+
 /// Build a rustls `ClientConfig` that authenticates with a PKCS#11 client cert.
 /// `cert_uri` / `key_uri` are `pkcs11:` URIs; `pin` overrides any `pin-value`.
+/// The token login is made for `user` (see [`login`]).
 pub fn create_pkcs11_client_config(
   cert_uri: &str,
   key_uri: Option<&str>,
   pin: Option<&str>,
+  user: u32,
   ignore_tls_errors: bool,
 ) -> Result<ClientConfig> {
   let cert_u = parse_pkcs11_uri(cert_uri)?;
@@ -421,22 +543,15 @@ pub fn create_pkcs11_client_config(
     })
     .ok_or_else(|| anyhow!("no PKCS#11 token matching {:?}", want_token))?;
 
+  let token = TokenId::of(
+    &pkcs11
+      .get_token_info(slot)
+      .context("failed to read the PKCS#11 token info")?,
+  );
   let session = pkcs11.open_ro_session(slot).context("failed to open PKCS#11 session")?;
-  // PKCS#11 login state belongs to the token *per application*, not to the
-  // individual session — and our `Pkcs11` context is a process-wide static, so
-  // every session shares one login. Portal mode authenticates twice (prelogin,
-  // then the portal-config fetch), each opening a fresh session, so the second
-  // C_Login returns CKR_USER_ALREADY_LOGGED_IN. The desired state already holds
-  // — the new session inherits the token's authenticated state — so treat that
-  // as success instead of failing the connection. (Gateway mode only logs in
-  // once, which is why the bug was invisible there.)
-  match session.login(UserType::User, Some(&AuthPin::new(pin))) {
-    Ok(()) => {}
-    Err(Pkcs11Error::Pkcs11(RvError::UserAlreadyLoggedIn, _)) => {
-      debug!("PKCS#11 token already logged in; reusing the existing login for this session");
-    }
-    Err(e) => return Err(e).context("PKCS#11 login failed"),
-  }
+  login(&LOGINS, &token, user, &pin, || {
+    session.login(UserType::User, Some(&AuthPin::new(pin.clone())))
+  })?;
 
   // Find the client certificate and read its DER value.
   let mut cert_template = vec![Attribute::Class(ObjectClass::CERTIFICATE)];
@@ -518,8 +633,115 @@ pub(crate) fn build_client_config(certified: Arc<CertifiedKey>, ignore_tls_error
     for c in rustls_native_certs::load_native_certs().certs {
       let _ = roots.add(c);
     }
-    builder.with_root_certificates(roots).with_client_cert_resolver(resolver)
+    builder
+      .with_root_certificates(roots)
+      .with_client_cert_resolver(resolver)
   };
 
   Ok(config)
+}
+
+#[cfg(test)]
+mod tests {
+  use cryptoki::context::Function;
+
+  use super::*;
+
+  fn token(serial: &str) -> TokenId {
+    TokenId([
+      "piv_II".to_string(),
+      "PKCS#15".to_string(),
+      serial.to_string(),
+      "PIV".to_string(),
+    ])
+  }
+
+  fn already_logged_in() -> cryptoki::error::Result<()> {
+    Err(Pkcs11Error::Pkcs11(RvError::UserAlreadyLoggedIn, Function::Login))
+  }
+
+  #[test]
+  fn a_login_the_token_already_has_counts_only_for_its_user_and_pin() {
+    let logins = Mutex::new(Logins::new());
+    let (card, other_card) = (token("01"), token("02"));
+    let reuse = |token: &TokenId, user, pin| login(&logins, token, user, pin, already_logged_in);
+
+    assert!(reuse(&card, 1000, "123456").is_err(), "a login this process never made");
+    login(&logins, &card, 1000, "123456", || Ok(())).unwrap();
+    assert!(reuse(&card, 1000, "123456").is_ok());
+    assert!(reuse(&card, 1000, "000000").is_err(), "a wrong PIN");
+    assert!(reuse(&card, 1001, "123456").is_err(), "another user");
+    assert!(reuse(&other_card, 1000, "123456").is_err(), "another token");
+
+    let refused = || Err(Pkcs11Error::Pkcs11(RvError::PinIncorrect, Function::Login));
+    assert!(login(&logins, &card, 1001, "000000", refused).is_err());
+    assert!(
+      reuse(&card, 1000, "123456").is_ok(),
+      "a failed login replaced the record"
+    );
+    login(&logins, &card, 1001, "123456", || Ok(())).unwrap();
+    assert!(reuse(&card, 1000, "123456").is_err(), "the record kept an earlier user");
+  }
+
+  #[test]
+  fn pct_decode_survives_non_ascii_after_percent() {
+    assert_eq!(pct_decode_bytes("%41%a\u{e9}"), b"A%a\xc3\xa9".to_vec());
+  }
+
+  fn assert_names(uri: &str, expected: &[(Pkcs11Component, &str)]) {
+    let expected: Vec<_> = expected.iter().map(|&(at, name)| (at, name.to_string())).collect();
+    assert_eq!(pkcs11_attribute_names(uri), expected);
+  }
+
+  #[test]
+  fn attribute_names_cover_path_and_query() {
+    use Pkcs11Component::{Path, Query};
+    assert_names(
+      "pkcs11:manufacturer=piv_II;id=%03;type=cert?pin-value=1234&module-path=/x.so",
+      &[
+        (Path, "manufacturer"),
+        (Path, "id"),
+        (Path, "type"),
+        (Query, "pin-value"),
+        (Query, "module-path"),
+      ],
+    );
+  }
+
+  #[test]
+  fn attribute_names_are_normalised() {
+    use Pkcs11Component::{Path, Query};
+    assert_names(
+      "pkcs11:ID=%01; Type =cert?Module-Name=a& module%2dpath =b",
+      &[
+        (Path, "id"),
+        (Path, "type"),
+        (Query, "module-name"),
+        (Query, "module-path"),
+      ],
+    );
+  }
+
+  #[test]
+  fn attribute_names_split_like_p11_kit() {
+    use Pkcs11Component::{Path, Query};
+    for pin in ["12;34", "ab?cd", "12;module-path=/x.so", "a?pinfile=/y;type=cert"] {
+      let uri = format!("pkcs11:manufacturer=piv_II;id=%03;type=cert?pin-value={pin}");
+      assert_names(
+        &uri,
+        &[
+          (Path, "manufacturer"),
+          (Path, "id"),
+          (Path, "type"),
+          (Query, "pin-value"),
+        ],
+      );
+      assert_eq!(parse_pkcs11_uri(&uri).unwrap().pin.as_deref(), Some(pin));
+    }
+    assert_names("pkcs11:token=R&D;id=%01&PinFile=/x", &[(Path, "token"), (Path, "id")]);
+    assert_eq!(
+      parse_pkcs11_uri("pkcs11:token=R&D;id=%01").unwrap().token.as_deref(),
+      Some("R&D")
+    );
+  }
 }
