@@ -20,32 +20,35 @@ use gpapi::{
   service::request::{AuthCredential, ConnectAuthRequest, ConnectRequest, ProbeReply, ProbeRequest},
 };
 use log::{info, warn};
+use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 use tokio::sync::{oneshot, watch};
 
+use crate::dbus_service::Probing;
 use crate::guard::Vetted;
 
 /// How long a probe may take, so neither a server that never answers nor a
 /// token that stops responding keeps the call or another user's connect
 /// waiting.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
-/// The probes that may run at once, stalled ones included.
+/// The probe threads that may run at once, ones stuck in a token call past
+/// [`PROBE_TIMEOUT`] included.
 const MAX_PROBES: usize = 4;
 static PROBES: ProbeSlots = ProbeSlots::new(MAX_PROBES);
 
 /// The running probe threads, of which there may be at most `max`: one stuck
 /// in a token call holds its thread until the call returns, so they must not
 /// pile up.
-struct ProbeSlots {
+pub(crate) struct ProbeSlots {
   running: AtomicUsize,
   max: usize,
 }
 
 impl ProbeSlots {
-  const fn new(max: usize) -> Self {
+  pub(crate) const fn new(max: usize) -> Self {
     Self {
       running: AtomicUsize::new(0),
       max,
@@ -73,8 +76,8 @@ impl Drop for ProbeSlot {
 }
 
 /// Parked interactive-MFA request: the connect flow stores a oneshot here while
-/// the GUI is prompted for the code; `submit_mfa` resolves it with the code, or
-/// `disconnect` resolves it with `None` (cancel).
+/// the GUI is prompted for the code; `submit_mfa` resolves it with the code,
+/// and a disconnect cancels the sign-in waiting on it.
 pub type MfaSlot = Arc<Mutex<Option<oneshot::Sender<Option<String>>>>>;
 
 /// Emits the `MfaChallenge` state to the GUI and awaits the entered one-time
@@ -103,7 +106,8 @@ impl MfaPrompter {
 
 /// Parked gateway-selection request: the portal connect flow stores a oneshot
 /// here while the GUI shows the gateway picker; `select_gateway` resolves it
-/// with the chosen gateway's address, or `disconnect` with `None` (cancel).
+/// with the chosen gateway's address, and a disconnect cancels the sign-in
+/// waiting on it.
 pub type GatewaySlot = Arc<Mutex<Option<oneshot::Sender<Option<String>>>>>;
 
 /// Emits the `GatewaySelect` state to the GUI and awaits the chosen gateway.
@@ -242,33 +246,40 @@ fn gp_params_from(req: &ConnectAuthRequest, vetted: &Vetted, is_gateway: bool) -
 /// Run prelogin and report which authentication the server wants, within
 /// [`PROBE_TIMEOUT`]. The mTLS client cert (PKCS#11) is exercised here: a
 /// `cert_needed` error means the server rejected the TLS handshake or
-/// demanded a cert we didn't present.
-pub async fn probe(req: ProbeRequest, vetted: Vetted) -> ProbeReply {
+/// demanded a cert we didn't present. `probing` goes with the probe's
+/// thread, which a blocking token call can keep past the reply.
+pub async fn probe(req: ProbeRequest, vetted: Vetted, probing: Probing) -> ProbeReply {
   let server = req.server.clone();
-  probe_within(&PROBES, PROBE_TIMEOUT, &server, move || {
-    prelogin_on_own_runtime(&req, &vetted)
+  probe_within(&PROBES, PROBE_TIMEOUT, &server, probing, move || async move {
+    prelogin_reply(&req, &vetted).await
   })
   .await
 }
 
 /// Run `prelogin` on a thread of its own, if `slots` has room, and wait at
-/// most `limit` for its reply. Token calls block their thread, so a token
-/// that stops responding would outlast a time limit on this task; on expiry
-/// the thread is left to finish on its own, keeping its slot until then.
-async fn probe_within(
+/// most `limit` for its reply. The thread drops the prelogin after `limit`,
+/// which ends a server that never answers, but not a token call: that blocks
+/// the thread, so on expiry the thread is left to finish on its own, keeping
+/// its slot and `held` until then.
+pub(crate) async fn probe_within<F>(
   slots: &'static ProbeSlots,
   limit: Duration,
   server: &str,
-  prelogin: impl FnOnce() -> ProbeReply + Send + 'static,
-) -> ProbeReply {
+  held: impl Send + 'static,
+  prelogin: impl FnOnce() -> F + Send + 'static,
+) -> ProbeReply
+where
+  F: Future<Output = ProbeReply>,
+{
   let Some(slot) = slots.take() else {
     warn!("refused a probe of {server}: {} probes are still running", slots.max);
     return probe_error("Too many probes are still running. Try again later.".to_string());
   };
   let (reply_tx, reply_rx) = oneshot::channel();
+  let probed = server.to_string();
   let spawned = thread::Builder::new().name("probe".to_string()).spawn(move || {
-    let _slot = slot;
-    let _ = reply_tx.send(prelogin());
+    let _held = (slot, held);
+    let _ = reply_tx.send(run_probe(&probed, limit, prelogin()));
   });
   if let Err(err) = spawned {
     warn!("cannot start the probe of {server}: {err}");
@@ -282,26 +293,41 @@ async fn probe_within(
     }
     Err(_) => {
       warn!("the probe of {server} did not finish within {limit:?}");
-      probe_error(format!(
-        "The probe of {server} did not finish within {} seconds",
-        limit.as_secs()
-      ))
+      overdue(server, limit)
     }
   }
+}
+
+/// `prelogin` on a runtime of its own, for the probe's thread, dropped after
+/// `limit`, which closes its connection and token session.
+fn run_probe(server: &str, limit: Duration, prelogin: impl Future<Output = ProbeReply>) -> ProbeReply {
+  let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+    Ok(runtime) => runtime,
+    Err(err) => return probe_error(format!("Cannot probe {server}: {err}")),
+  };
+  let reply = runtime.block_on(async {
+    tokio::time::timeout(limit, prelogin).await.unwrap_or_else(|_| {
+      warn!("stopped the probe of {server} after {limit:?}");
+      overdue(server, limit)
+    })
+  });
+  // A name lookup still running on the blocking pool holds nothing of the
+  // probe's, so the thread need not wait for it.
+  runtime.shutdown_background();
+  reply
+}
+
+fn overdue(server: &str, limit: Duration) -> ProbeReply {
+  probe_error(format!(
+    "The probe of {server} did not finish within {} seconds",
+    limit.as_secs()
+  ))
 }
 
 fn probe_error(message: String) -> ProbeReply {
   ProbeReply::Error {
     message,
     cert_needed: false,
-  }
-}
-
-/// [`prelogin_reply`] on a runtime of its own, for the probe's thread.
-fn prelogin_on_own_runtime(req: &ProbeRequest, vetted: &Vetted) -> ProbeReply {
-  match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-    Ok(runtime) => runtime.block_on(prelogin_reply(req, vetted)),
-    Err(err) => probe_error(format!("Cannot probe {}: {err}", req.server)),
   }
 }
 
@@ -516,9 +542,18 @@ mod tests {
     matches!(reply, ProbeReply::Error { message, cert_needed: false } if message.contains("did not finish"))
   }
 
+  fn wait_until(done: impl Fn() -> bool, why: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !done() {
+      assert!(Instant::now() < deadline, "{why}");
+      thread::sleep(Duration::from_millis(10));
+    }
+  }
+
   #[test]
-  fn a_probe_of_a_server_that_never_answers_ends_in_time() {
+  fn a_probe_of_a_server_that_never_answers_ends_in_time_and_frees_its_slot() {
     static SLOTS: ProbeSlots = ProbeSlots::new(1);
+    let limit = Duration::from_millis(300);
     let silent = TcpListener::bind("127.0.0.1:0").unwrap();
     let req = ProbeRequest {
       server: format!("127.0.0.1:{}", silent.local_addr().unwrap().port()),
@@ -540,13 +575,28 @@ mod tests {
       ignore_tls_errors: false,
     };
     let server = req.server.clone();
+    let held = Arc::new(());
+    let in_thread = Arc::clone(&held);
 
     let started = Instant::now();
-    let reply = current_thread().block_on(probe_within(&SLOTS, Duration::from_millis(300), &server, move || {
-      prelogin_on_own_runtime(&req, &vetted)
+    let reply = current_thread().block_on(probe_within(&SLOTS, limit, &server, in_thread, move || async move {
+      prelogin_reply(&req, &vetted).await
     }));
     assert!(started.elapsed() < Duration::from_secs(5));
     assert!(timed_out(&reply), "{reply:?}");
+
+    wait_until(
+      || SLOTS.running.load(Ordering::Acquire) == 0 && Arc::strong_count(&held) == 1,
+      "the stopped probe kept its slot",
+    );
+    let next = current_thread().block_on(probe_within(&SLOTS, limit, &server, (), || async {
+      probe_error("ran".to_string())
+    }));
+    assert!(
+      matches!(&next, ProbeReply::Error { message, .. } if message == "ran"),
+      "{next:?}"
+    );
+    drop(silent);
   }
 
   #[test]
@@ -554,15 +604,17 @@ mod tests {
     static SLOTS: ProbeSlots = ProbeSlots::new(1);
     let limit = Duration::from_millis(300);
     let (release, stuck) = std::sync::mpsc::channel::<()>();
+    let held = Arc::new(());
+    let in_thread = Arc::clone(&held);
     // Like a C_Login on a hung pcscd: a call that blocks its thread.
-    let blocked = move || {
+    let blocked = move || async move {
       let _ = stuck.recv();
       probe_error("released".to_string())
     };
 
     let (reply_tx, reply_rx) = std::sync::mpsc::channel();
     thread::spawn(move || {
-      let reply = current_thread().block_on(probe_within(&SLOTS, limit, "vpn.example.com", blocked));
+      let reply = current_thread().block_on(probe_within(&SLOTS, limit, "vpn.example.com", in_thread, blocked));
       let _ = reply_tx.send(reply);
     });
     let reply = reply_rx
@@ -570,19 +622,24 @@ mod tests {
       .expect("the probe outlasted its time limit");
     assert!(timed_out(&reply), "{reply:?}");
 
-    let refused = current_thread().block_on(probe_within(&SLOTS, limit, "vpn.example.com", || -> ProbeReply {
-      unreachable!("a probe ran beyond the limit")
-    }));
+    thread::sleep(limit);
+    assert_eq!(Arc::strong_count(&held), 2, "the stuck probe let go of what it holds");
+    let refused = current_thread().block_on(probe_within(
+      &SLOTS,
+      limit,
+      "vpn.example.com",
+      (),
+      || -> std::future::Ready<ProbeReply> { unreachable!("a probe ran beyond the limit") },
+    ));
     assert!(
       matches!(&refused, ProbeReply::Error { message, .. } if message.contains("Too many")),
       "{refused:?}"
     );
 
     drop(release);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while SLOTS.running.load(Ordering::Acquire) > 0 {
-      assert!(Instant::now() < deadline, "the released probe kept its slot");
-      thread::sleep(Duration::from_millis(10));
-    }
+    wait_until(
+      || SLOTS.running.load(Ordering::Acquire) == 0 && Arc::strong_count(&held) == 1,
+      "the released probe kept its slot",
+    );
   }
 }

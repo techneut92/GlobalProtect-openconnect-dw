@@ -673,11 +673,19 @@ impl VpnTask {
     Arc::clone(&self.ctx)
   }
 
+  /// Run each request on a task of its own. A disconnect cancels the
+  /// sign-ins queued before it, in queue order, so it never cancels the
+  /// connect a client sends right after it.
   async fn recv(&mut self) {
+    let mut sign_ins = CancellationToken::new();
     while let Some(req) = self.req_rx.recv().await {
+      if matches!(req, ServiceRequest::Disconnect) {
+        std::mem::take(&mut sign_ins).cancel();
+      }
       tokio::spawn(process_request(
         req,
         self.ctx.clone(),
+        sign_ins.clone(),
         self.mfa_slot.clone(),
         self.gw_slot.clone(),
       ));
@@ -688,6 +696,7 @@ impl VpnTask {
 async fn process_request(
   req: ServiceRequest,
   ctx: Arc<VpnTaskContext>,
+  cancelled: CancellationToken,
   mfa_slot: crate::auth_flow::MfaSlot,
   gw_slot: crate::auth_flow::GatewaySlot,
 ) {
@@ -696,14 +705,6 @@ async fn process_request(
       ctx.connect(*req, vetted).await;
     }
     ServiceRequest::Disconnect => {
-      // Cancel a pending MFA or gateway prompt too, so Disconnect unblocks a
-      // ConnectAuth task that is waiting on the user.
-      if let Some(tx) = mfa_slot.lock().unwrap().take() {
-        let _ = tx.send(None);
-      }
-      if let Some(tx) = gw_slot.lock().unwrap().take() {
-        let _ = tx.send(None);
-      }
       ctx.disconnect().await;
     }
     ServiceRequest::ConnectAuth(req, vetted, _starting) => {
@@ -712,7 +713,12 @@ async fn process_request(
       // normal connect path, so state broadcasting is unchanged.
       let mfa = ctx.mfa_prompter(mfa_slot);
       let gw = ctx.gateway_prompter(gw_slot);
-      match crate::auth_flow::build_connect_request(&req, &vetted, &mfa, &gw).await {
+      let signed_in = tokio::select! {
+        biased;
+        () = cancelled.cancelled() => Err(anyhow::anyhow!("cancelled by a disconnect")),
+        signed_in = crate::auth_flow::build_connect_request(&req, &vetted, &mfa, &gw) => signed_in,
+      };
+      match signed_in {
         Ok(request) => ctx.connect(request, vetted).await,
         Err(err) => {
           warn!("ConnectAuth failed: {:#}", err);
@@ -731,6 +737,7 @@ mod tests {
   use std::os::fd::OwnedFd;
 
   use gp_protocol::Gateway;
+  use gpapi::service::request::AuthCredential;
   use gpapi::service::vpn_state::ConnectInfo;
 
   use super::*;
@@ -881,6 +888,52 @@ mod tests {
       assert!(matches!(*state_rx.borrow_and_update(), VpnState::Disconnected(_)));
 
       end(&ctx, release).await;
+    });
+  }
+
+  fn sign_in_to(server: String) -> Box<ConnectAuthRequest> {
+    Box::new(ConnectAuthRequest {
+      server,
+      credential: AuthCredential::Password {
+        username: "user".to_string(),
+        password: "secret".to_string(),
+      },
+      as_gateway: true,
+      certificate: None,
+      sslkey: None,
+      key_password: None,
+      ignore_tls_errors: false,
+      os: None,
+      os_version: None,
+      user_agent: None,
+      args: request().args().clone(),
+    })
+  }
+
+  #[test]
+  fn a_disconnect_ends_the_sign_ins_queued_before_it_and_no_later_one() {
+    block_on(async {
+      let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+      let server = format!("127.0.0.1:{}", silent.local_addr().unwrap().port());
+      let (req_tx, req_rx) = mpsc::channel(4);
+      let (state_tx, _state_rx) = watch::channel(VpnState::disconnected());
+      let mut task = VpnTask::new(req_rx, state_tx, Default::default(), Default::default());
+      let ctx = task.context();
+      tokio::spawn(async move { task.recv().await });
+
+      req_tx.send(ServiceRequest::Disconnect).await.unwrap();
+      let sign_in = ServiceRequest::ConnectAuth(sign_in_to(server), vetted(false), ctx.starting());
+      req_tx.send(sign_in).await.unwrap();
+      tokio::time::sleep(Duration::from_millis(300)).await;
+      assert!(ctx.busy(), "the sign-in ended before the server answered");
+
+      req_tx.send(ServiceRequest::Disconnect).await.unwrap();
+      let deadline = Instant::now() + Duration::from_secs(5);
+      while ctx.busy() {
+        assert!(Instant::now() < deadline, "the disconnect left the sign-in running");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+      }
+      drop(silent);
     });
   }
 

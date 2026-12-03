@@ -219,8 +219,10 @@ impl Listeners {
   }
 }
 
-/// A probe counted in [`Listeners::probing`] until it drops.
-struct Probing {
+/// A probe counted in [`Listeners::probing`] until it drops, with the
+/// probe's thread: [`crate::auth_flow::probe`] takes it, so the call cannot
+/// keep it.
+pub(crate) struct Probing {
   listeners: SharedListeners,
   uid: u32,
 }
@@ -473,10 +475,12 @@ impl GpService {
   /// v3 handoff: run prelogin and return the required auth as a JSON
   /// `ProbeReply`. The prelogin runs as root with the caller's credentials,
   /// so it is gated and vetted like a connect, and refused like one while
-  /// another user uses the VPN.
+  /// another user uses the VPN. The caller counts as probing until the
+  /// probe's thread ends, which a blocking token call can delay past the
+  /// reply.
   async fn probe(&self, #[zbus(header)] header: Header<'_>, request: String) -> zbus::fdo::Result<String> {
     let (caller, _active) = self.admit(&header).await?;
-    let _probing = self.start_probe(caller)?;
+    let probing = self.start_probe(caller)?;
     let req: ProbeRequest = parse(&request, "ProbeRequest")?;
     let (req, vetted) = self
       .vet(caller, move || Vetted::probe(&req, caller).map(|vetted| (req, vetted)))
@@ -485,7 +489,7 @@ impl GpService {
     // zbus executor has none.
     let reply = self
       .tokio
-      .spawn(crate::auth_flow::probe(req, vetted))
+      .spawn(crate::auth_flow::probe(req, vetted, probing))
       .await
       .map_err(|e| zbus::fdo::Error::Failed(format!("probe task failed: {e}")))?;
     serde_json::to_string(&reply).map_err(|e| zbus::fdo::Error::Failed(e.to_string()))
@@ -744,11 +748,12 @@ async fn watch_controller(
 #[cfg(test)]
 mod tests {
   use gp_protocol::Gateway;
-  use gpapi::service::request::AuthCredential;
+  use gpapi::service::request::{AuthCredential, ProbeReply};
   use gpapi::service::vpn_state::{ConnectInfo, ConnectedInfo};
   use zbus::message::Message;
 
   use super::*;
+  use crate::auth_flow::{ProbeSlots, probe_within};
 
   const UID: u32 = 4242;
   const SENDER: &str = ":1.42";
@@ -1062,6 +1067,44 @@ mod tests {
       assert_eq!(service.listeners.lock().unwrap().owner, None);
 
       drop(probing);
+      service.connect(msg.header(), connect()).await.unwrap();
+      assert!(matches!(rx.try_recv(), Ok(ServiceRequest::Connect(..))));
+    });
+  }
+
+  #[test]
+  fn a_probe_stuck_past_its_reply_keeps_other_users_out_until_its_thread_ends() {
+    static SLOTS: ProbeSlots = ProbeSlots::new(1);
+    block_on(async {
+      let (service, mut rx) = service(Gate::Fixed(Some(UID)));
+      let probing = service.start_probe(Caller { uid: UID + 1 }).unwrap();
+      let (release, stuck) = std::sync::mpsc::channel::<()>();
+      // Like a C_Login on a hung pcscd, with the token logged in.
+      let blocked = move || async move {
+        let _ = stuck.recv();
+        ProbeReply::Error {
+          message: "released".to_string(),
+          cert_needed: false,
+        }
+      };
+      let reply = probe_within(&SLOTS, Duration::from_millis(100), "vpn.example.com", probing, blocked).await;
+      assert!(
+        matches!(&reply, ProbeReply::Error { message, .. } if message.contains("did not finish")),
+        "{reply:?}"
+      );
+
+      let msg = call("Any");
+      let connect = || serde_json::to_string(&connect_request(|req| req)).unwrap();
+      assert!(is_in_use(service.connect(msg.header(), connect()).await));
+      assert!(is_in_use(service.probe(msg.header(), probe_json("/nonexistent")).await));
+      assert!(rx.try_recv().is_err());
+
+      drop(release);
+      let deadline = Instant::now() + Duration::from_secs(5);
+      while !service.listeners.lock().unwrap().probing.is_empty() {
+        assert!(Instant::now() < deadline, "the ended probe kept other users out");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+      }
       service.connect(msg.header(), connect()).await.unwrap();
       assert!(matches!(rx.try_recv(), Ok(ServiceRequest::Connect(..))));
     });

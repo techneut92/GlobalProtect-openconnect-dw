@@ -37,9 +37,9 @@
 - **Probing a server needs the same authorisation as connecting** (the
   `io.github.techneut92.gpservice.manage` polkit action), and gets the same
   certificate and key checks. A probe that has not finished after 30 seconds
-  gives up, also when a smart card or its reader stops responding. At most
-  four probes run at once; while four are still running, another one fails
-  with an error.
+  gives up and stops; only one stuck on a smart card or reader that stops
+  responding keeps running until the card answers. At most four probes run
+  at once; while four are still running, another one fails with an error.
 - **The backend serves one user at a time.** Reading the status needs the same
   authorisation as connecting. The status of a connection goes only to the
   authorised programs of the user who started it, whether they read it or
@@ -47,9 +47,12 @@
   their programs no longer see the portal, gateways, session details or
   prompts. While one user's connection is up or starting, another user cannot
   connect, probe a server, disconnect it or answer its MFA or gateway
-  prompts; root can still disconnect it. While one user's probe runs, another
-  user cannot connect or probe either. Such a request fails with an error and
-  leaves the connection and its status updates alone.
+  prompts; root can still disconnect it. While one user's probe runs,
+  including one that gave up but is still stuck on a smart card, another user
+  cannot connect or probe either. Such a request fails with an error and
+  leaves the connection and its status updates alone. A disconnect also ends
+  a sign-in that is still in progress, so a portal or gateway that stops
+  answering does not keep the backend busy once you disconnect.
 - **A smart card unlocked for one user stays locked for others.** When the
   backend finds a smart card or other PKCS#11 token already unlocked, it uses
   it only for the user who unlocked it, with the same PIN; anyone else gets an
@@ -93,6 +96,9 @@
   upgrades take effect that way too. Calls that are not authorised do not keep
   it running. An authorisation prompt that is still open, such as an admin
   password dialog, keeps it running for up to five more minutes.
+- The backend and `gpclient` give up on a portal or gateway that has not
+  accepted the connection after 30 seconds, or not answered a request in full
+  after two minutes, instead of waiting for good.
 - The HIP report log moved from `/tmp/gpclient-hipreport.log` to
   `/run/user/<your uid>/gpclient-hipreport.log`. Without that directory the
   report runs without a log.

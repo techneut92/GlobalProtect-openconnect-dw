@@ -955,11 +955,15 @@ The wire protocol is unchanged.
   shows the state only to the owner and root (`Listeners::sees`), anyone else
   getting `disconnected`. `SelectGateway` refuses a control character like
   the other request texts. A probe runs on a thread of its own, with a
-  current-thread runtime, and the call waits at most 30 seconds for its reply
-  (`auth_flow::PROBE_TIMEOUT`), so a PKCS#11 call that blocks (a hung pcscd)
-  cannot keep the call, or another user, waiting; a stalled thread finishes
-  on its own. At most `MAX_PROBES` (4) probe threads run at once, stalled
-  ones included; a probe beyond that fails at once. The service
+  current-thread runtime, for at most 30 seconds (`auth_flow::PROBE_TIMEOUT`):
+  the thread then drops the prelogin, which closes its connection and token
+  session, and the call stops waiting even when a PKCS#11 call blocks the
+  thread (a hung pcscd). Such a thread finishes on its own and keeps its
+  `ProbeSlot` and the caller's `Probing` guard, which goes with the thread,
+  not the call, until then, so other uids stay refused while it may hold a
+  token login. `auth_flow::probe` takes that guard as a `Probing`, not any
+  value, so the D-Bus method cannot keep it and hand over something else. At most `MAX_PROBES` (4) probe threads run at once; a probe
+  beyond that fails at once. The service
   releases its bus name and
   exits after 60 seconds with no admitted call in flight or served, no
   controller, a `Disconnected` state and no connection thread or connect in
@@ -984,7 +988,13 @@ The wire protocol is unchanged.
   the client stops waiting. `fail_connect()` leaves a live tunnel's state
   alone, but not one going down after a disconnect. A `Starting` guard travels
   with every queued `Connect` and `ConnectAuth` until its tunnel thread runs or
-  it fails, so `busy()` also covers the queue and the sign-in.
+  it fails, so `busy()` also covers the queue and the sign-in. A `Disconnect`
+  cancels the `ConnectAuth` sign-ins queued before it (`VpnTask::recv` hands
+  each request a `CancellationToken` in queue order, so the GUI's disconnect
+  before a new connect never cancels that connect): the sign-in, its parked
+  MFA or gateway prompt and its `Starting` guard are dropped, and it never
+  reaches `connect`. The `Disconnect` arm no longer resolves the prompt slots
+  itself.
 - **`apps/gpservice/src/upgrade.rs` (new):** `gpservice --stop-idle` calls
   `StopIfIdle` on the running service. A service from before that method
   (`UnknownMethod`) is judged by its `Status` and gets `SIGTERM` only when it
@@ -1032,7 +1042,10 @@ The wire protocol is unchanged.
   tells path and query attributes apart and splits them as p11-kit does (the
   path on `;`, the query on `&`); percent-decoding works on bytes. PIN
   redaction (`redact_pkcs11_pin` and the logger pattern) ends only at `&` or
-  whitespace.
+  whitespace. The `reqwest` client built from `GpParams` has a 30-second
+  connect timeout, TLS handshake included, and a 2-minute total timeout per
+  request, so a server that accepts and never answers cannot hold a sign-in
+  or a probe.
 - **`packaging/files/usr/libexec/gpclient/hipreport.sh`:** the log moved to
   `/run/user/<uid>/gpclient-hipreport.log`; without it the report still runs.
 - **Packaging:** the `49-gpservice.rules` pkexec rule and the
