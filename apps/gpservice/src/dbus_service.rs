@@ -20,10 +20,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
-use gpapi::service::{
-  request::{ConnectAuthRequest, ConnectRequest, ProbeRequest},
-  vpn_state::VpnState,
-};
+use gp_protocol::v5::{ConnectAuthRequest, ConnectRequest, ProbeRequest, VpnState};
 use log::{info, warn};
 use serde::de::DeserializeOwned;
 use tokio::sync::{Notify, OnceCell, mpsc, watch};
@@ -335,6 +332,11 @@ async fn polkit_authorized(conn: &zbus::Connection, header: &Header<'_>) -> bool
   }
 }
 
+/// The JSON `VpnStateChanged` and `Status` carry.
+fn state_json(state: &VpnState) -> String {
+  serde_json::to_string(state).unwrap_or_else(|_| "null".into())
+}
+
 fn parse<T: DeserializeOwned>(request: &str, kind: &str) -> zbus::fdo::Result<T> {
   serde_json::from_str(request).map_err(|e| zbus::fdo::Error::InvalidArgs(format!("invalid {kind}: {e}")))
 }
@@ -556,7 +558,7 @@ impl GpService {
     } else {
       VpnState::disconnected()
     };
-    Ok(serde_json::to_string(&state).unwrap_or_else(|_| "null".into()))
+    Ok(state_json(&state))
   }
 
   /// For the package upgrade hook (`gpservice --stop-idle`), root only: exit
@@ -656,7 +658,7 @@ pub async fn run(
     if vpn_state_rx.changed().await.is_err() {
       break;
     }
-    let state = serde_json::to_string(&*vpn_state_rx.borrow()).unwrap_or_default();
+    let state = state_json(&vpn_state_rx.borrow());
     let names = listeners.lock().unwrap().recipients();
     for name in names {
       let Ok(destination) = BusName::try_from(name.as_str()) else {
@@ -747,13 +749,15 @@ async fn watch_controller(
 
 #[cfg(test)]
 mod tests {
-  use gp_protocol::Gateway;
-  use gpapi::service::request::{AuthCredential, ProbeReply};
-  use gpapi::service::vpn_state::{ConnectInfo, ConnectedInfo};
+  use gp_protocol::v5::{AuthCredential, ConnectInfo, ConnectedInfo, Gateway, ProbeReply};
+  use gpapi::gateway::{Gateway as PortalGateway, PriorityRule};
+  use openconnect::{VpnSessionInfo, VpnSessionWarning};
   use zbus::message::Message;
 
   use super::*;
   use crate::auth_flow::{ProbeSlots, probe_within};
+  use crate::compat_v5;
+  use crate::vpn_task::connected_details;
 
   const UID: u32 = 4242;
   const SENDER: &str = ":1.42";
@@ -772,11 +776,14 @@ mod tests {
   }
 
   fn service_in(gate: Gate, state: VpnState) -> (GpService, mpsc::Receiver<ServiceRequest>) {
+    service_on(gate, watch::channel(state).0)
+  }
+
+  fn service_on(gate: Gate, vpn_state_tx: watch::Sender<VpnState>) -> (GpService, mpsc::Receiver<ServiceRequest>) {
     let (req_tx, req_rx) = mpsc::channel(4);
-    let (vpn_state_tx, vpn_state_rx) = watch::channel(state);
     let service = GpService {
       req_tx,
-      vpn_state_rx,
+      vpn_state_rx: vpn_state_tx.subscribe(),
       vpn: Arc::new(VpnTaskContext::new(vpn_state_tx)),
       controller: Default::default(),
       listeners: Default::default(),
@@ -1322,6 +1329,156 @@ mod tests {
       assert!(!message.contains(&UID.to_string()), "cause in the reply: {message}");
       assert!(rx.try_recv().is_err());
       assert!(service.controller.lock().unwrap().is_none());
+    });
+  }
+
+  const PORTAL: &str = "vpn.example.com";
+  const PAST_EXPIRY: u32 = 1_700_000_000;
+
+  /// The `VpnStateChanged` payloads and `Status` replies of one connect, in
+  /// order.
+  struct Recorded {
+    changes: watch::Receiver<VpnState>,
+    lines: Vec<String>,
+  }
+
+  impl Recorded {
+    async fn status(&mut self, service: &GpService) {
+      let msg = call("Status");
+      let status = service.status(msg.header()).await.unwrap();
+      self.lines.push(format!("Status {status}"));
+    }
+
+    async fn observe(&mut self, service: &GpService) {
+      assert!(self.changes.has_changed().unwrap(), "no state change to record");
+      let state = state_json(&self.changes.borrow_and_update());
+      self.lines.push(format!("VpnStateChanged {state}"));
+      self.status(service).await;
+    }
+  }
+
+  fn portal_gateways() -> Vec<PortalGateway> {
+    let rule = |name: &str, priority| PriorityRule {
+      name: name.to_string(),
+      priority,
+    };
+    vec![
+      PortalGateway {
+        name: "EU-West".to_string(),
+        address: "gw1.example.com".to_string(),
+        priority: 1,
+        priority_rules: vec![rule("EU", 1), rule("Any", 5)],
+      },
+      PortalGateway {
+        name: "US-East".to_string(),
+        address: "gw2.example.com".to_string(),
+        priority: 2,
+        priority_rules: vec![rule("US", 1)],
+      },
+      PortalGateway {
+        name: "Fallback".to_string(),
+        address: "gw3.example.com:8443".to_string(),
+        priority: u32::MAX,
+        priority_rules: vec![],
+      },
+    ]
+  }
+
+  fn portal_sign_in() -> String {
+    serde_json::to_string(&ConnectAuthRequest {
+      server: PORTAL.to_string(),
+      credential: AuthCredential::Saml {
+        username: "user@example.com".to_string(),
+        prelogin_cookie: None,
+        portal_userauthcookie: Some("cookie".to_string()),
+      },
+      as_gateway: false,
+      certificate: None,
+      sslkey: None,
+      key_password: None,
+      ignore_tls_errors: false,
+      os: None,
+      os_version: None,
+      user_agent: None,
+      args: connect_request(|req| req).args().clone(),
+    })
+    .unwrap()
+  }
+
+  /// A portal sign-in with MFA, a gateway choice, a reconnect and a
+  /// disconnect, as GP Client 1.6.1 drives it. The fixture holds what the
+  /// 1.6.1 backend sent for it.
+  #[test]
+  fn a_portal_connect_sends_what_the_1_6_1_backend_sent() {
+    block_on(async {
+      let state_tx = watch::channel(VpnState::disconnected()).0;
+      let (service, mut rx) = service_on(Gate::Fixed(Some(UID)), state_tx.clone());
+      let mut recorded = Recorded {
+        changes: state_tx.subscribe(),
+        lines: Vec::new(),
+      };
+      recorded.status(&service).await;
+
+      let msg = call("ConnectAuth");
+      service.connect_auth(msg.header(), portal_sign_in()).await.unwrap();
+      let Ok(ServiceRequest::ConnectAuth(_, _, signing_in)) = rx.try_recv() else {
+        panic!("no ConnectAuth queued");
+      };
+
+      let mfa = service.vpn.mfa_prompter(service.mfa_slot.clone());
+      let (code, ()) = tokio::join!(mfa.prompt("Enter the code from your token".to_string()), async {
+        recorded.observe(&service).await;
+        let msg = call("SubmitMfa");
+        service.submit_mfa(msg.header(), "123456".to_string()).await.unwrap();
+      });
+      assert_eq!(code.as_deref(), Some("123456"));
+
+      let gateways = portal_gateways();
+      let picker = service.vpn.gateway_prompter(service.gw_slot.clone());
+      let (chosen, ()) = tokio::join!(picker.prompt(PORTAL.to_string(), &gateways[0], &gateways), async {
+        recorded.observe(&service).await;
+        let msg = call("SelectGateway");
+        service
+          .select_gateway(msg.header(), gateways[1].address.clone())
+          .await
+          .unwrap();
+      });
+      assert_eq!(chosen.as_deref(), Some(gateways[1].address.as_str()));
+
+      let info = compat_v5::connect_info(PORTAL.to_string(), &gateways[1], &gateways);
+      state_tx.send(VpnState::Connecting(Box::new(info.clone()))).unwrap();
+      recorded.observe(&service).await;
+      let session = VpnSessionInfo {
+        lifetime_secs: Some(43_200),
+        user_expires: Some(PAST_EXPIRY),
+        lifetime_warning: Some(VpnSessionWarning {
+          prior_secs: 1_800,
+          message: "Your session expires in 30 minutes".to_string(),
+        }),
+        tun_iface: Some("tun0".to_string()),
+        ipv4: Some("10.0.0.2".to_string()),
+        ipv6: Some("fd00::2".to_string()),
+      };
+      let connected = connected_details(&info, session, true);
+      for state in [
+        VpnState::Connected(connected.clone()),
+        VpnState::Reconnecting(connected.clone()),
+        VpnState::Connected(connected),
+      ] {
+        state_tx.send(state).unwrap();
+        recorded.observe(&service).await;
+      }
+
+      let msg = call("Disconnect");
+      service.disconnect(msg.header()).await.unwrap();
+      for state in [VpnState::Disconnecting, VpnState::disconnected()] {
+        state_tx.send(state).unwrap();
+        recorded.observe(&service).await;
+      }
+      drop(signing_in);
+
+      let text = recorded.lines.join("\n") + "\n";
+      assert_eq!(text, include_str!("../testdata/v5_connect_scenario.txt"));
     });
   }
 }

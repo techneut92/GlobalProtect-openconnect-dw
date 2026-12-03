@@ -22,7 +22,7 @@ use std::ptr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpapi::service::request::{AuthCredential, ConnectArgs, ConnectAuthRequest, ConnectRequest, ProbeRequest};
+use gp_protocol::v5::{AuthCredential, ConnectArgs, ConnectAuthRequest, ConnectRequest, ProbeRequest};
 use gpapi::utils::pkcs11::{Pkcs11Component, is_pkcs11_uri, pkcs11_attribute_names};
 use gpapi::utils::redact::redact_pkcs11_pin;
 #[cfg(not(any(target_arch = "x86", target_arch = "arm")))]
@@ -915,9 +915,7 @@ mod tests {
   use std::os::unix::fs::{PermissionsExt, symlink};
   use std::time::Instant;
 
-  use gp_protocol::Gateway;
-  use gpapi::service::request::AuthCredential;
-  use gpapi::service::vpn_state::ConnectInfo;
+  use gp_protocol::v5::{AuthCredential, ConnectInfo, Gateway};
   use tempfile::TempDir;
 
   use super::*;

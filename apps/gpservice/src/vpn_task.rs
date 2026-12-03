@@ -3,16 +3,13 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use std::{sync::Arc, thread};
 
-use gpapi::{
-  service::{
-    request::{ConnectAuthRequest, ConnectRequest},
-    vpn_state::{ConnectedInfo, DisconnectReason, VpnState},
-  },
-  session::{SessionInfo, SessionWarning},
-  utils::pkcs11::token_present,
+use gp_protocol::v5::{
+  ConnectAuthRequest, ConnectInfo, ConnectRequest, ConnectedInfo, DisconnectReason, SessionInfo, SessionWarning,
+  VpnState,
 };
+use gpapi::utils::pkcs11::token_present;
 use log::{info, warn};
-use openconnect::{ConnectEnd, Vpn, VpnBuilder};
+use openconnect::{ConnectEnd, Vpn, VpnBuilder, VpnSessionInfo};
 use tokio::sync::{Mutex, RwLock, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -200,22 +197,7 @@ impl VpnTaskContext {
                 openconnect::request_cancel();
                 return;
               }
-              let tun_iface = vpn_session_info.tun_iface.clone();
-              let ipv4 = vpn_session_info.ipv4.clone();
-              let ipv6 = vpn_session_info.ipv6.clone();
-              let session_info = SessionInfo::from_vpn_session_fields(
-                vpn_session_info.lifetime_secs,
-                vpn_session_info.user_expires,
-                vpn_session_info.lifetime_warning.map(|warning| SessionWarning {
-                  prior_secs: warning.prior_secs,
-                  message: warning.message,
-                }),
-                allow_extend_session,
-              );
-              info!("VPN session info: {}", session_info.log_summary());
-              info!("Tunnel: iface={:?} ipv4={:?} ipv6={:?}", tun_iface, ipv4, ipv6);
-              let connected_info =
-                Box::new(ConnectedInfo::new(info.clone(), Some(session_info)).with_tunnel(tun_iface, ipv4, ipv6));
+              let connected_info = connected_details(&info, vpn_session_info, allow_extend_session);
               // Keep a copy for the Reconnecting/re-Connected transitions.
               *connected_info_clone.lock().unwrap() = Some(connected_info.clone());
               vpn_state_tx.send(VpnState::Connected(connected_info)).ok();
@@ -418,6 +400,33 @@ impl VpnTaskContext {
       false
     }
   }
+}
+
+/// The `Connected` details of the session openconnect reports up.
+pub(crate) fn connected_details(
+  info: &ConnectInfo,
+  session: VpnSessionInfo,
+  allow_extend_session: bool,
+) -> Box<ConnectedInfo> {
+  let session_info = SessionInfo::from_vpn_session_fields(
+    session.lifetime_secs,
+    session.user_expires,
+    session.lifetime_warning.map(|warning| SessionWarning {
+      prior_secs: warning.prior_secs,
+      message: warning.message,
+    }),
+    allow_extend_session,
+  );
+  info!("VPN session info: {}", session_info.log_summary());
+  info!(
+    "Tunnel: iface={:?} ipv4={:?} ipv6={:?}",
+    session.tun_iface, session.ipv4, session.ipv6
+  );
+  Box::new(ConnectedInfo::new(info.clone(), Some(session_info)).with_tunnel(
+    session.tun_iface,
+    session.ipv4,
+    session.ipv6,
+  ))
 }
 
 /// True if the connection used a smart-card (`pkcs11:`) client certificate and
@@ -736,9 +745,7 @@ mod tests {
   use std::fs::{self, File};
   use std::os::fd::OwnedFd;
 
-  use gp_protocol::Gateway;
-  use gpapi::service::request::AuthCredential;
-  use gpapi::service::vpn_state::ConnectInfo;
+  use gp_protocol::v5::{AuthCredential, Gateway};
 
   use super::*;
 

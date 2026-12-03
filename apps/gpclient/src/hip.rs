@@ -375,7 +375,12 @@ impl<'a> HostInfoCollector<'a> {
 /// Executes 'mdatp health --output json' and parses the result
 fn detect_microsoft_defender_blocking() -> Option<DefenderInfo> {
   // Try to execute 'mdatp health --output json'
-  let output = Command::new("mdatp").arg("health").arg("--output").arg("json").output().ok()?;
+  let output = Command::new("mdatp")
+    .arg("health")
+    .arg("--output")
+    .arg("json")
+    .output()
+    .ok()?;
 
   // Check if command executed successfully
   if !output.status.success() {

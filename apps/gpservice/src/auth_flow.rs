@@ -9,15 +9,15 @@
 //! the service so the (webkit-free) GUI never links it.
 
 use anyhow::{Context, bail};
-use gp_protocol::Gateway;
-use gpapi::service::vpn_state::{ConnectInfo, MfaChallengeInfo, VpnState};
+use gp_protocol::v5::{
+  AuthCredential, ConnectAuthRequest, ConnectInfo, ConnectRequest, MfaChallengeInfo, ProbeReply, ProbeRequest, VpnState,
+};
 use gpapi::{
   auth::SamlAuthData,
   credential::{Credential, PasswordCredential},
-  gateway::{GatewayLogin, gateway_login},
+  gateway::{Gateway, GatewayLogin, gateway_login},
   gp_params::{ClientOs, GpParams},
   portal::{PortalConfig, PortalConfigResult, Prelogin, prelogin, retrieve_config},
-  service::request::{AuthCredential, ConnectAuthRequest, ConnectRequest, ProbeReply, ProbeRequest},
 };
 use log::{info, warn};
 use std::future::Future;
@@ -27,6 +27,7 @@ use std::thread;
 use std::time::Duration;
 use tokio::sync::{oneshot, watch};
 
+use crate::compat_v5;
 use crate::dbus_service::Probing;
 use crate::guard::Vetted;
 
@@ -93,7 +94,7 @@ impl MfaPrompter {
   }
 
   /// Show the challenge and wait for the code; `None` if the user cancelled.
-  async fn prompt(&self, message: String) -> Option<String> {
+  pub(crate) async fn prompt(&self, message: String) -> Option<String> {
     let (tx, rx) = oneshot::channel::<Option<String>>();
     *self.slot.lock().unwrap() = Some(tx);
     self
@@ -124,12 +125,12 @@ impl GatewayPrompter {
 
   /// Show the picker (preferred pre-selected, full list attached) and wait for
   /// the chosen gateway address; `None` if the user cancelled.
-  async fn prompt(&self, portal: String, preferred: Gateway, gateways: Vec<Gateway>) -> Option<String> {
+  pub(crate) async fn prompt(&self, portal: String, preferred: &Gateway, gateways: &[Gateway]) -> Option<String> {
     let (tx, rx) = oneshot::channel::<Option<String>>();
     *self.slot.lock().unwrap() = Some(tx);
     self
       .vpn_state_tx
-      .send(VpnState::GatewaySelect(Box::new(ConnectInfo::new(
+      .send(VpnState::GatewaySelect(Box::new(compat_v5::connect_info(
         portal, preferred, gateways,
       ))))
       .ok();
@@ -236,7 +237,7 @@ fn gp_params_from(req: &ConnectAuthRequest, vetted: &Vetted, is_gateway: bool) -
   gp_params(
     vetted,
     req.key_password.clone(),
-    req.os.clone(),
+    req.os.as_ref().map(compat_v5::client_os),
     req.os_version.clone(),
     req.user_agent.clone(),
     is_gateway,
@@ -335,7 +336,7 @@ async fn prelogin_reply(req: &ProbeRequest, vetted: &Vetted) -> ProbeReply {
   let params = gp_params(
     vetted,
     req.key_password.clone(),
-    req.os.clone(),
+    req.os.as_ref().map(compat_v5::client_os),
     req.os_version.clone(),
     req.user_agent.clone(),
     req.as_gateway,
@@ -459,7 +460,7 @@ async fn connect_via_gateway(
   let cookie = gateway_login_mfa(&req.server, cred, params, mfa).await?;
 
   let gateway = Gateway::new(req.server.clone(), req.server.clone());
-  let info = ConnectInfo::new(req.server.clone(), gateway.clone(), vec![gateway]);
+  let info = compat_v5::connect_info(req.server.clone(), &gateway, std::slice::from_ref(&gateway));
   Ok((info, cookie))
 }
 
@@ -500,7 +501,7 @@ async fn connect_via_portal(
   let selected = if all_gateways.len() > 1 {
     info!("Portal offered {} gateways; prompting for a choice", all_gateways.len());
     let chosen = gw
-      .prompt(req.server.clone(), preferred.clone(), all_gateways.clone())
+      .prompt(req.server.clone(), &preferred, &all_gateways)
       .await
       .context("gateway selection cancelled")?;
     all_gateways
@@ -520,7 +521,7 @@ async fn connect_via_portal(
   let gw_cred: Credential = portal_config.auth_cookie().into();
   let cookie = gateway_login_mfa(selected.server(), &gw_cred, &gateway_params, mfa).await?;
 
-  let info = ConnectInfo::new(req.server.clone(), selected, all_gateways);
+  let info = compat_v5::connect_info(req.server.clone(), &selected, &all_gateways);
   Ok((info, cookie))
 }
 

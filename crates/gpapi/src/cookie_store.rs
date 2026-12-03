@@ -102,7 +102,10 @@ mod tests {
     assert_eq!(loaded.last_gateway, "gw1.example.com");
     assert_eq!(loaded.auth_cookie.user_auth_cookie(), "user-auth");
 
-    assert!(load(&path, "other.example.com").is_none(), "must reject mismatched server");
+    assert!(
+      load(&path, "other.example.com").is_none(),
+      "must reject mismatched server"
+    );
     clear(&path);
     assert!(!path.exists());
   }

@@ -2,12 +2,10 @@ use std::io::Write;
 use std::sync::Arc;
 
 use clap::Parser;
+use gp_protocol::v5::{self, VpnState};
 use gpapi::clap::InfoLevelVerbosity;
 use gpapi::logger;
-use gpapi::{
-  service::vpn_state::VpnState,
-  utils::{redact::Redaction, shutdown_signal},
-};
+use gpapi::utils::{redact::Redaction, shutdown_signal};
 use log::{info, warn};
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
@@ -39,7 +37,7 @@ struct Cli {
 impl Cli {
   async fn run(&mut self) -> anyhow::Result<()> {
     if self.protocol {
-      println!("{} {}", gp_protocol::PROTOCOL_MIN, gp_protocol::PROTOCOL_MAX);
+      println!("{} {}", v5::PROTOCOL_MIN, v5::PROTOCOL_MAX);
       return Ok(());
     }
     if self.stop_idle {
@@ -137,5 +135,18 @@ pub async fn run() {
   let mut cli = Cli::parse();
   if let Err(err) = cli.run().await {
     log::error!("gpservice error: {err}");
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use clap::CommandFactory;
+
+  use super::Cli;
+
+  #[test]
+  fn version_output_names_backend_1_7_0() {
+    let output = Cli::command().render_version();
+    assert!(output.starts_with("gpservice 1.7.0 ("), "{output}");
   }
 }

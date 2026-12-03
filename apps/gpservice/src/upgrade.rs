@@ -146,8 +146,7 @@ mod tests {
   use std::fs;
   use std::path::{Path, PathBuf};
 
-  use gp_protocol::Gateway;
-  use gpapi::service::vpn_state::{ConnectInfo, ConnectedInfo, DisconnectReason, VpnState};
+  use gp_protocol::v5::{ConnectInfo, ConnectedInfo, DisconnectReason, Gateway, VpnState};
   use zbus::message::Message;
   use zbus::names::OwnedErrorName;
 

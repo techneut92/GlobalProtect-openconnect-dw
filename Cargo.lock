@@ -323,7 +323,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "auth"
-version = "1.6.1"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "block2",
@@ -427,6 +427,12 @@ name = "base64"
 version = "0.22.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
+
+[[package]]
+name = "base64"
+version = "0.23.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
 name = "basic-toml"
@@ -805,7 +811,7 @@ dependencies = [
 
 [[package]]
 name = "common"
-version = "1.6.1"
+version = "1.7.0"
 
 [[package]]
 name = "compile-time"
@@ -1966,21 +1972,19 @@ dependencies = [
 
 [[package]]
 name = "gp-protocol"
-version = "1.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5308eb0f9a5b0810062af57a4ad6c9f299b22703f1408390ca536e5987718734"
+version = "1.7.0"
 dependencies = [
+ "base64 0.23.1",
  "chrono",
  "humantime",
  "serde",
  "serde_json",
- "specta",
  "zeroize",
 ]
 
 [[package]]
 name = "gpapi"
-version = "1.6.1"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1992,7 +1996,6 @@ dependencies = [
  "cryptoki",
  "dns-lookup",
  "env_logger",
- "gp-protocol",
  "gtk",
  "humantime",
  "log",
@@ -2027,7 +2030,7 @@ dependencies = [
 
 [[package]]
 name = "gpauth"
-version = "1.6.1"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "auth",
@@ -2045,7 +2048,7 @@ dependencies = [
 
 [[package]]
 name = "gpclient"
-version = "1.6.1"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "askama",
@@ -2073,7 +2076,7 @@ dependencies = [
 
 [[package]]
 name = "gpservice"
-version = "1.6.1"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -3436,7 +3439,7 @@ dependencies = [
 
 [[package]]
 name = "openconnect"
-version = "1.6.1"
+version = "1.7.0"
 dependencies = [
  "autotools",
  "cc",
@@ -6896,6 +6899,20 @@ name = "zeroize"
 version = "1.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e13c156562582aa81c60cb29407084cdb54c4164760106ab78e6c5b0858cf64e"
+dependencies = [
+ "zeroize_derive",
+]
+
+[[package]]
+name = "zeroize_derive"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3c50655cbb0fe3fc43170059e702f1ce5e19b84cec58dc87b037a09935c2f328"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
 
 [[package]]
 name = "zerotrie"

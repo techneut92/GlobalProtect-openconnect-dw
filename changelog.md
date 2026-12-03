@@ -1,5 +1,29 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- `scripts/cargo-serial` runs cargo under a per-user lock, so only one build
+  runs on the machine at a time.
+
+### Changed
+
+- The backend builds on gp-protocol 1.7.0 and speaks to GP Client 1.6.1
+  through its frozen protocol 5 types, so every request it accepts and every
+  state and reply it sends are unchanged. A test compares the state changes
+  and status replies of a whole portal connect byte for byte with what backend
+  1.6.1 sent.
+- `gpapi` now owns its gateway, client OS and session types (`Gateway`,
+  `PriorityRule`, `ClientOs`, `SessionInfo`, `SessionWarning` and
+  `format_duration_secs`) instead of re-exporting them from gp-protocol, and no
+  longer depends on gp-protocol.
+
+### Removed
+
+- `gpapi::service`, which re-exported the wire types and held the unused
+  `LaunchGuiRequest` and `UpdateGuiRequest`.
+
 ## 1.6.1 - 2026-12-04
 
 ### Security
