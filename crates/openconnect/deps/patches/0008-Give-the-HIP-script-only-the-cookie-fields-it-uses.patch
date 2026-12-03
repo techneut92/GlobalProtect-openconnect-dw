@@ -3,76 +3,53 @@ Subject: [PATCH] Give the HIP script only the cookie fields it uses
 run_hip_script() passed the whole GlobalProtect cookie on the HIP script's
 command line, authcookie included. Pass only the fields a HIP report reads
 (portal, user, domain, computer and the preferred addresses), so scripts that
-parse --cookie keep working without getting the session's secrets.
-run_hip_script() is no longer static, so it can be tested on its own.
+parse --cookie keep working without getting the session's secrets. The filter
+sits where the command line is built, so it also covers a cookie handed to
+openconnect_collect_gp_hip_report().
 ---
 diff --git a/gpst.c b/gpst.c
+index d501fb3..9f25e70 100644
 --- a/gpst.c
 +++ b/gpst.c
-@@ -928,12 +928,13 @@
- 	return result;
- }
- 
--static int run_hip_script(struct openconnect_info *vpninfo)
-+int run_hip_script(struct openconnect_info *vpninfo)
- {
- #if !defined(_WIN32) && !defined(__native_client__)
- 	int pipefd[2];
- 	int ret;
+@@ -1406,6 +1406,7 @@ static int run_hip_script(struct openconnect_info *vpninfo,
  	pid_t child;
-+	struct oc_text_buf *cookie;
+ 	char *command;
+ 	char **environment;
++	struct oc_text_buf *cookie = NULL;
  #endif
  
- 	if (!vpninfo->csd_wrapper) {
-@@ -975,9 +976,23 @@
- 		set_fd_cloexec(pipefd[0]);
- 		set_fd_cloexec(pipefd[1]);
+ #if defined(_WIN32) || defined(__native_client__) || OC_IOS
+@@ -1427,6 +1428,16 @@ static int run_hip_script(struct openconnect_info *vpninfo,
+ 		goto parent_out;
  	}
-+
+ 
 +	/* A command line is no place for a secret: the script gets only the
 +	 * cookie fields a HIP report uses, not authcookie or persistent-cookie. */
 +	cookie = buf_alloc();
-+	if (cookie && vpninfo->cookie)
-+		filter_opts(cookie, vpninfo->cookie,
++	if (cookie && request->cookie)
++		filter_opts(cookie, request->cookie,
 +			    "portal,user,domain,computer,preferred-ip,preferred-ipv6", 1);
-+	if (buf_error(cookie)) {
-+		close(pipefd[0]);
-+		close(pipefd[1]);
-+		return buf_free(cookie);
-+	}
++	ret = buf_error(cookie);
++	if (ret)
++		goto parent_out;
 +
- 	child = fork();
- 	if (child == -1) {
- 		vpn_progress(vpninfo, PRG_ERR, _("Failed to fork for HIP script\n"));
-+		buf_free(cookie);
- 		return -EPERM;
- 	} else if (child > 0) {
- 		/* in parent: read report from child */
-@@ -985,6 +1000,7 @@
- 		char b[256];
- 		int i, status;
- 		close(pipefd[1]);
-+		buf_free(cookie);
- 
- 		buf_truncate(report_buf);
- 		while ((i = read(pipefd[0], b, sizeof(b))) > 0)
-@@ -1035,7 +1051,7 @@
- 		hip_argv[i++] = "--os-version";
- 		hip_argv[i++] = openconnect_get_gp_os_version(vpninfo);
+ #ifdef __linux__
+ 	if (pipe2(pipefd, O_CLOEXEC))
+ #endif
+@@ -1525,7 +1536,7 @@ static int run_hip_script(struct openconnect_info *vpninfo,
+ 			hip_argv[i++] = request->host_id;
+ 		}
  		hip_argv[i++] = "--cookie";
--		hip_argv[i++] = vpninfo->cookie;
+-		hip_argv[i++] = request->cookie;
 +		hip_argv[i++] = cookie->data ?: "";
- 		if (vpninfo->ip_info.addr) {
+ 		if (request->client_ip) {
  			hip_argv[i++] = "--client-ip";
- 			hip_argv[i++] = vpninfo->ip_info.addr;
-diff --git a/openconnect-internal.h b/openconnect-internal.h
---- a/openconnect-internal.h
-+++ b/openconnect-internal.h
-@@ -1408,6 +1408,7 @@
- int gpst_esp_send_probes(struct openconnect_info *vpninfo);
- int gpst_esp_catch_probe(struct openconnect_info *vpninfo, struct pkt *pkt);
- int gpst_sso_detect_done(struct openconnect_info *vpninfo, const struct oc_webview_result *result);
-+int run_hip_script(struct openconnect_info *vpninfo);
- 
- /* lzs.c */
- int lzs_decompress(unsigned char *dst, int dstlen, const unsigned char *src, int srclen);
+ 			hip_argv[i++] = request->client_ip;
+@@ -1549,6 +1560,7 @@ parent_out:
+ 	if (command != vpninfo->csd_wrapper)
+ 		free(command);
+ 	free_hip_child_environment(environment);
++	buf_free(cookie);
+ 	return ret;
+ #endif /* !_WIN32 && !__native_client__ */
+ }

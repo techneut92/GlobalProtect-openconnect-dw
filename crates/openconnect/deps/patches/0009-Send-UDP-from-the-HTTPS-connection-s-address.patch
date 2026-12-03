@@ -1,0 +1,96 @@
+Subject: [PATCH] Send UDP from the HTTPS connection's address
+
+udp_connect() left the source address of the UDP transport to the kernel's
+route lookup. With more than one uplink (Wi-Fi and Ethernet, a docking
+station) the ESP or DTLS packets could leave from another address than the
+TLS channel, the server dropped them, and the tunnel fell back to TLS.
+Remember the local address of each HTTPS connection and bind the UDP socket
+to it, with the configured local port. When that address is gone or of
+another family, fall back to the previous behavior.
+---
+diff --git a/openconnect-internal.h b/openconnect-internal.h
+index fa31b55..30e5917 100644
+--- a/openconnect-internal.h
++++ b/openconnect-internal.h
+@@ -814,6 +814,9 @@ struct openconnect_info {
+ 	socklen_t peer_addrlen;
+ 	struct sockaddr *peer_addr;
+ 	struct sockaddr *dtls_addr;
++	/* The local address of the last HTTPS connection to the server */
++	struct sockaddr_storage https_local_addr;
++	socklen_t https_local_addrlen;
+ 
+ 	int dtls_local_port;
+ 
+diff --git a/ssl.c b/ssl.c
+index 74e4985..f5b56f2 100644
+--- a/ssl.c
++++ b/ssl.c
+@@ -599,6 +599,12 @@ int connect_https_socket(struct openconnect_info *vpninfo)
+ 		}
+ 	}
+  out:
++	if (ssl_sock >= 0) {
++		vpninfo->https_local_addrlen = sizeof(vpninfo->https_local_addr);
++		if (getsockname(ssl_sock, (struct sockaddr *)&vpninfo->https_local_addr,
++				&vpninfo->https_local_addrlen))
++			vpninfo->https_local_addrlen = 0;
++	}
+ 	/* If proxy processing returned -EAGAIN to reconnect before attempting
+ 	   further auth, and we failed to reconnect, we have to clean up here. */
+ 	clear_auth_states(vpninfo, vpninfo->proxy_auth, 1);
+@@ -1147,6 +1153,45 @@ int udp_sockaddr(struct openconnect_info *vpninfo, int port)
+ 	return 0;
+ }
+ 
++/* Send UDP from the local address of the HTTPS connection, so that with
++ * more than one uplink the UDP transport leaves by the same one as the TLS
++ * channel, which is where the server expects it from. */
++static int udp_bind_https_source(struct openconnect_info *vpninfo, int fd)
++{
++	struct sockaddr_storage addr;
++	socklen_t addrlen = vpninfo->https_local_addrlen;
++	char host[80];
++	int err;
++
++	if (!addrlen || addrlen > sizeof(addr) ||
++	    vpninfo->https_local_addr.ss_family != vpninfo->peer_addr->sa_family)
++		return -EINVAL;
++
++	memcpy(&addr, &vpninfo->https_local_addr, addrlen);
++	if (addr.ss_family == AF_INET)
++		((struct sockaddr_in *)&addr)->sin_port = htons(vpninfo->dtls_local_port);
++	else if (addr.ss_family == AF_INET6)
++		((struct sockaddr_in6 *)&addr)->sin6_port = htons(vpninfo->dtls_local_port);
++	else
++		return -EINVAL;
++
++	if (getnameinfo((struct sockaddr *)&addr, addrlen, host, sizeof(host),
++			NULL, 0, NI_NUMERICHOST))
++		strcpy(host, "?");
++
++	if (bind(fd, (struct sockaddr *)&addr, addrlen)) {
++		err = errno;
++		vpn_progress(vpninfo, PRG_DEBUG,
++			     _("Cannot send UDP from %s, the HTTPS connection's address: %s\n"),
++			     host, strerror(err));
++		return -err;
++	}
++
++	vpn_progress(vpninfo, PRG_DEBUG,
++		     _("Sending UDP from %s, the HTTPS connection's address\n"), host);
++	return 0;
++}
++
+ int udp_connect(struct openconnect_info *vpninfo)
+ {
+ 	int fd, sndbuf;
+@@ -1171,7 +1216,7 @@ int udp_connect(struct openconnect_info *vpninfo)
+ 	if (!getsockopt(fd, SOL_SOCKET, SO_SNDBUF, (void *)&sndbuf, &l))
+ 		vpn_progress(vpninfo, PRG_DEBUG, "UDP SO_SNDBUF: %d\n", sndbuf);
+ 
+-	if (vpninfo->dtls_local_port) {
++	if (udp_bind_https_source(vpninfo, fd) && vpninfo->dtls_local_port) {
+ 		union {
+ 			struct sockaddr_in in;
+ 			struct sockaddr_in6 in6;
