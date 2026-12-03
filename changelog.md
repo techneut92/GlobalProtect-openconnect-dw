@@ -4,11 +4,64 @@
 
 ### Added
 
+- **Tunnel details.** The tunnel now reports its interface, the addresses on
+  it, gateway address, MTU, DNS servers, search and split-DNS domains and
+  routes, as the vpnc-script applied them when the tunnel came up. A reconnect
+  keeps them, because the vpnc-script applies nothing new then. Routes are
+  listed in CIDR notation as the vpnc-script gets them: IPv4 networks with
+  their host bits cleared, each route once, and none that openconnect
+  discards. What a gateway sends beyond 16 KiB, or 256 entries in one list, is
+  left out, routes first, and marked as cut. It also reports whether packets
+  take ESP or TLS, and tells each time that changes, such as when ESP comes
+  back after a reconnect or the tunnel falls back to TLS. Traffic counters are
+  sampled on request.
+- **ESP with AES-GCM, and load-balanced gateways.** ESP now also comes up with
+  a gateway whose IPsec crypto profile allows only AES-GCM, which before kept
+  the tunnel on TLS. Its MTU accounts for the GCM padding, so large packets are
+  not dropped. Gateways behind GlobalProtect network load balancing (NLB) are
+  supported.
+- **Why a connection ended.** The tunnel keeps the last error of each
+  attempt, without PINs, also when its own setup failed. The errors of the
+  logout that follows a lost connection no longer replace the one that ended
+  it. A refused gateway certificate is reported with its key hash and the
+  reason: untrusted, expired, not yet valid, issued for another host, or
+  otherwise invalid.
+- **Host ID in the gateway configuration request.** When the host ID the
+  sign-in used is passed to the tunnel, the tunnel sends it as `host-id` when
+  it asks the gateway for its configuration, so a gateway whose HIP or
+  quarantine policy matches on the host ID sees the same one as at the
+  sign-in. The HIP script then also gets it, as `--host-id`. Without a host ID
+  neither is sent.
+- **IPv4 or IPv6 first.** A connection can try the gateway's IPv4 or its IPv6
+  addresses first; the other family stays as the fallback.
+- **Gateway certificate pin.** A tunnel certificate that fails verification is
+  accepted when its public key has the `pin-sha256:` hash of the certificate
+  the sign-in verified. Only a whole SHA-256 hash is taken as a pin.
 - `scripts/cargo-serial` runs cargo under a per-user lock, so only one build
   runs on the machine at a time.
 
 ### Changed
 
+- **openconnect is built from the GlobalProtect branch of yuezk/openconnect.**
+  The tunnel uses commit `d5094312` of that branch, the base the upstream
+  project uses plus its AES-GCM MTU fix, instead of openconnect's own master
+  branch. The local patches that this branch already carries are gone; the
+  security fixes of 1.6.1 for the HIP and CSD wrapper are kept.
+- **The gateway configuration request now matches the official client.**
+  Every connection now sends `clientgpversion`, with the same value as
+  `app-version`, which 1.6.1 never sent. ESP is offered as AES-256-GCM,
+  AES-128-GCM or AES-128-CBC with SHA-1, where 1.6.1 offered AES-128-CBC or
+  AES-256-CBC with SHA-1, MD5 or SHA-256. A gateway whose IPsec crypto profile
+  allows neither AES-GCM nor AES-128-CBC with SHA-1 may now keep the tunnel on
+  TLS where 1.6.1 used ESP.
+- **Connect failures keep openconnect's reason.** When the tunnel cannot be set
+  up, the error code openconnect gave is passed on instead of a generic
+  failure, so a cookie the gateway no longer accepts can be told apart from an
+  unreachable gateway. A disconnect is reported as a disconnect whatever code
+  it ended the attempt with, and a pause during the setup is never taken for
+  one.
+- **openconnect is always built with GnuTLS and its own JSON parser.** The build
+  fails instead of falling back to OpenSSL or linking a system json-parser.
 - The backend builds on gp-protocol 1.7.0 and speaks to GP Client 1.6.1
   through its frozen protocol 5 types, so every request it accepts and every
   state and reply it sends are unchanged. A test compares the state changes
@@ -23,6 +76,44 @@
 
 - `gpapi::service`, which re-exported the wire types and held the unused
   `LaunchGuiRequest` and `UpdateGuiRequest`.
+
+### Fixed
+
+- **ESP leaves by the same network as the TLS connection.** With more than one
+  uplink, such as Wi-Fi and Ethernet, ESP packets were sometimes sent from
+  another address than the HTTPS connection, the gateway dropped them and the
+  tunnel fell back to TLS. They are now sent from the HTTPS connection's
+  address, unless that address is gone.
+- **A disconnect during a reconnect is no longer lost.** A disconnect that
+  arrives before the tunnel's command channel exists now ends the attempt as
+  it starts, and every later attempt of that connection. Disconnect, pause
+  and statistics requests reach only the connection they are meant for. A
+  repeated disconnect, or a pause after a disconnect such as on a resume
+  from sleep, no longer cuts short the logout of the first.
+- **The logout no longer waits for a gateway that does not answer.** It is
+  given up after 5 seconds, both on a disconnect and when a lost connection
+  ends the session. Before, the tunnel and its routes stayed up for up to
+  about 2 minutes, until the network gave up.
+- **A disconnect or pause no longer waits for a TLS handshake.** When a
+  gateway, or a middlebox in front of it, took the connection but never
+  answered the TLS handshake, a disconnect or a resume from sleep took effect
+  only after 40 seconds, also while the tunnel reconnected with its routes
+  up. Both now take effect at once. Such a handshake is still given up after
+  40 seconds, or when the 5 seconds of the logout run out.
+- **A failed TLS renegotiation no longer closes a file of the backend.** When
+  a gateway asked for a TLS renegotiation and then refused it or stopped
+  answering, the tunnel closed the connection's socket twice. The second
+  close could hit a file that another part of the backend had opened in
+  between.
+- **A connect that fails early no longer closes a file of the backend.** A
+  connect that failed before openconnect's command pipe existed, such as one
+  whose HIP wrapper could not be set up, closed the backend's standard input,
+  a descriptor that another connection could be using by then.
+- **A HIP wrapper that cannot start no longer risks a hung tunnel.** When the
+  wrapper failed to start, its forked process logged the error through the
+  backend's logger and could wait forever for a lock that another thread held
+  at that moment. The connection then hung with it, and a disconnect could not
+  end it. That process now writes to its own error output.
 
 ## 1.6.1 - 2026-12-04
 

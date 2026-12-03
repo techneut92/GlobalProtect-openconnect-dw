@@ -9,9 +9,9 @@ links = "openconnect"
 log.workspace = true
 is_executable.workspace = true
 uzers.workspace = true
+libc = "0.2"
 
 [dev-dependencies]
-libc = "0.2"
 tempfile.workspace = true
 
 [build-dependencies]

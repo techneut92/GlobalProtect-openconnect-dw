@@ -1,6 +1,10 @@
-use std::{env, path::PathBuf, process::Command};
+use std::{
+  env,
+  path::{Path, PathBuf},
+  process::Command,
+};
 
-fn apply_patches(patches_dir: &PathBuf, build_src: &PathBuf) {
+fn apply_patches(patches_dir: &Path, build_src: &Path) {
   let patches = std::fs::read_dir(patches_dir)
     .expect("Failed to read patches directory")
     .filter_map(|entry| entry.ok())
@@ -30,7 +34,7 @@ fn apply_patches(patches_dir: &PathBuf, build_src: &PathBuf) {
   }
 }
 
-fn build_libxml2(deps_dir: &PathBuf, out_dir: &PathBuf) -> PathBuf {
+fn build_libxml2(deps_dir: &Path, out_dir: &Path) -> PathBuf {
   let libxml2_dir = deps_dir.join("libxml2");
 
   // The temporary location where we will build
@@ -89,7 +93,7 @@ fn build_libxml2(deps_dir: &PathBuf, out_dir: &PathBuf) -> PathBuf {
   dst
 }
 
-fn build_openconnect(deps_dir: &PathBuf, out_dir: &PathBuf) -> PathBuf {
+fn build_openconnect(deps_dir: &Path, out_dir: &Path) -> PathBuf {
   let openconnect_dir = deps_dir.join("openconnect");
   let patches_dir = deps_dir.join("patches");
 
@@ -136,6 +140,12 @@ fn build_openconnect(deps_dir: &PathBuf, out_dir: &PathBuf) -> PathBuf {
     .without("libpskc", None)
     .without("gssapi", None)
     .with("gnutls-tss2", Some("no"))
+    // vpn.c, the HIP cookie filter and the PKCS#11 re-init are written for
+    // GnuTLS: fail the build rather than fall back to OpenSSL
+    .with("gnutls", None)
+    .without("openssl", None)
+    // a system json-parser would be linked dynamically, outside the libraries probed below
+    .with("builtin-json", None)
     .with("vpnc-script", Some("/etc/vpnc/vpnc-script")); // Specify vpnc-script, otherwise it will fail on macOS
 
   #[cfg(target_os = "macos")]
@@ -145,6 +155,7 @@ fn build_openconnect(deps_dir: &PathBuf, out_dir: &PathBuf) -> PathBuf {
   }
 
   let dst = config.build();
+  assert_gnutls_backend(&dst.join("build/config.h"));
 
   let lib_dir = dst.join("lib");
   let include_dir = dst.join("include");
@@ -159,6 +170,15 @@ fn build_openconnect(deps_dir: &PathBuf, out_dir: &PathBuf) -> PathBuf {
   println!("cargo:include={}", include_dir.display());
 
   dst
+}
+
+fn assert_gnutls_backend(config_h: &Path) {
+  let config = std::fs::read_to_string(config_h).expect("Failed to read openconnect's config.h");
+  assert!(
+    config.lines().any(|line| line.trim() == "#define OPENCONNECT_GNUTLS 1"),
+    "openconnect was not configured with GnuTLS ({})",
+    config_h.display()
+  );
 }
 
 fn main() {
@@ -201,6 +221,6 @@ fn main() {
   cc::Build::new()
     .file("src/ffi/vpn.c")
     .include("src/ffi")
-    .include(&oc_dst.join("include"))
+    .include(oc_dst.join("include"))
     .compile("vpn");
 }

@@ -1,0 +1,197 @@
+Subject: [PATCH] Let a cancel or pause reach a stalled TLS handshake
+
+GnuTLS waited for the server inside gnutls_handshake() for up to 40 seconds,
+its default handshake timeout, and cstp_handshake() watched the command pipe
+only between those waits. A gateway that accepts TCP but never answers TLS,
+as behind a broken middlebox or a path MTU black hole, so held a cancel or a
+pause for 40 seconds: during the setup, and during a reconnect with the tun
+device and its routes up. The logout's deadline did not reach that wait
+either. Give the HTTPS session no handshake timeout, so that GnuTLS hands
+every wait back to cstp_handshake(), whose select() watches the command
+pipe, and let cstp_handshake() keep a 40-second deadline of its own, or the
+logout's when that comes first.
+
+A renegotiation that failed closed the socket that ssl_fd names without
+forgetting it, so openconnect_close_https() closed that descriptor number a
+second time, which another thread may have been given by then. Only the
+first handshake now frees the session and the socket itself; a
+renegotiation leaves them to openconnect_close_https().
+---
+diff --git a/gnutls.c b/gnutls.c
+index 6fd5b4c..de3d05c 100644
+--- a/gnutls.c
++++ b/gnutls.c
+@@ -2466,10 +2466,10 @@ int openconnect_open_https(struct openconnect_info *vpninfo)
+ 	vpn_progress(vpninfo, PRG_INFO, _("SSL negotiation with %s\n"),
+ 		     vpninfo->hostname);
+ 
+-#ifdef GNUTLS_DEFAULT_HANDSHAKE_TIMEOUT
+-	gnutls_handshake_set_timeout(vpninfo->https_sess,
+-				     GNUTLS_DEFAULT_HANDSHAKE_TIMEOUT);
+-#endif
++	/* With a handshake timeout of its own, GnuTLS waits for the server
++	 * inside gnutls_handshake(), where neither a cancel nor a pause can
++	 * reach it. Without one it hands every wait back to cstp_handshake(). */
++	gnutls_handshake_set_timeout(vpninfo->https_sess, 0);
+ #ifdef HAVE_HPKE_SUPPORT
+ 	/*
+ 	 * The AnyConnect STRAP protocol needs the Finished message from the
+@@ -2492,13 +2492,20 @@ int openconnect_open_https(struct openconnect_info *vpninfo)
+ 	return 0;
+ }
+ 
++/* The longest TLS handshake, as long as GnuTLS allows one by default. */
++#define CSTP_HANDSHAKE_TIMEOUT 40
++
+ int cstp_handshake(struct openconnect_info *vpninfo, unsigned init)
+ {
++	struct timespec deadline;
+ 	int err;
+ 	int ssl_sock = -1;
+ 
+ 	ssl_sock = (intptr_t)gnutls_transport_get_ptr(vpninfo->https_sess);
+ 
++	err = wait_deadline(vpninfo, CSTP_HANDSHAKE_TIMEOUT, &deadline);
++	if (err)
++		goto fail;
+ 	while ((err = gnutls_handshake(vpninfo->https_sess))) {
+ 		if (err == GNUTLS_E_AGAIN || err == GNUTLS_E_INTERRUPTED) {
+ 			fd_set rd_set, wr_set;
+@@ -2513,21 +2520,17 @@ int cstp_handshake(struct openconnect_info *vpninfo, unsigned init)
+ 				FD_SET(ssl_sock, &rd_set);
+ 
+ 			cmd_fd_set(vpninfo, &rd_set, &maxfd);
+-			while (ssl_select(vpninfo, maxfd + 1, &rd_set, &wr_set, NULL, NULL) < 0) {
++			while (select_until(&deadline, maxfd + 1, &rd_set, &wr_set, NULL, NULL) < 0) {
+ 				if (errno != EINTR) {
+ 					vpn_perror(vpninfo, _("Failed select() for TLS"));
+-					gnutls_deinit(vpninfo->https_sess);
+-					vpninfo->https_sess = NULL;
+-					closesocket(ssl_sock);
+-					return -EIO;
++					err = -EIO;
++					goto fail;
+ 				}
+ 			}
+ 			if (is_cancel_pending(vpninfo, &rd_set)) {
+ 				vpn_progress(vpninfo, PRG_ERR, _("SSL connection cancelled\n"));
+-				gnutls_deinit(vpninfo->https_sess);
+-				vpninfo->https_sess = NULL;
+-				closesocket(ssl_sock);
+-				return -EINTR;
++				err = -EINTR;
++				goto fail;
+ 			}
+ 		} else if (gnutls_error_is_fatal(err)) {
+ 			if (err == GNUTLS_E_FATAL_ALERT_RECEIVED)
+@@ -2536,10 +2539,8 @@ int cstp_handshake(struct openconnect_info *vpninfo, unsigned init)
+ 			else
+ 				vpn_progress(vpninfo, PRG_ERR, _("SSL connection failure: %s\n"),
+ 								 gnutls_strerror(err));
+-			gnutls_deinit(vpninfo->https_sess);
+-			vpninfo->https_sess = NULL;
+-			closesocket(ssl_sock);
+-			return -EIO;
++			err = -EIO;
++			goto fail;
+ 		} else {
+ 			/* non-fatal error or warning. Ignore it and continue */
+ 			vpn_progress(vpninfo, PRG_DEBUG,
+@@ -2560,6 +2561,17 @@ int cstp_handshake(struct openconnect_info *vpninfo, unsigned init)
+ 	}
+ 
+ 	return 0;
++
++ fail:
++	/* Until the first handshake succeeds, the session and the socket are
++	 * this function's to free. A renegotiation leaves them, and ssl_fd that
++	 * names the socket, to openconnect_close_https(). */
++	if (init) {
++		gnutls_deinit(vpninfo->https_sess);
++		vpninfo->https_sess = NULL;
++		closesocket(ssl_sock);
++	}
++	return err;
+ }
+ 
+ void openconnect_close_https(struct openconnect_info *vpninfo, int final)
+diff --git a/openconnect-internal.h b/openconnect-internal.h
+index 0104b0f..900e619 100644
+--- a/openconnect-internal.h
++++ b/openconnect-internal.h
+@@ -1489,8 +1489,12 @@ int lzs_decompress(unsigned char *dst, int dstlen, const unsigned char *src, int
+ int lzs_compress(unsigned char *dst, int dstlen, const unsigned char *src, int srclen);
+ 
+ /* ssl.c */
++int select_until(const struct timespec *deadline, int nfds, fd_set *readfds,
++		 fd_set *writefds, fd_set *exceptfds, struct timeval *timeout);
+ int ssl_select(struct openconnect_info *vpninfo, int nfds, fd_set *readfds,
+ 	       fd_set *writefds, fd_set *exceptfds, struct timeval *timeout);
++int wait_deadline(struct openconnect_info *vpninfo, int seconds,
++		  struct timespec *deadline);
+ unsigned string_is_hostname(const char *str);
+ int connect_https_socket(struct openconnect_info *vpninfo);
+ int __attribute__ ((format(printf, 4, 5)))
+diff --git a/ssl.c b/ssl.c
+index 562c6a4..5cd61b3 100644
+--- a/ssl.c
++++ b/ssl.c
+@@ -66,20 +66,22 @@
+ #endif
+ #endif
+ 
+-int ssl_select(struct openconnect_info *vpninfo, int nfds, fd_set *readfds,
+-	       fd_set *writefds, fd_set *exceptfds, struct timeval *timeout)
++/* select() that fails with ETIMEDOUT once the CLOCK_MONOTONIC deadline has
++ * passed; a zero deadline is none. */
++int select_until(const struct timespec *deadline, int nfds, fd_set *readfds,
++		 fd_set *writefds, fd_set *exceptfds, struct timeval *timeout)
+ {
+ 	struct timespec now;
+ 	struct timeval remaining;
+ 	int64_t microseconds;
+ 	int ret;
+ 
+-	if (!vpninfo->https_deadline.tv_sec && !vpninfo->https_deadline.tv_nsec)
++	if (!deadline->tv_sec && !deadline->tv_nsec)
+ 		return select(nfds, readfds, writefds, exceptfds, timeout);
+ 	if (clock_gettime(CLOCK_MONOTONIC, &now))
+ 		return -1;
+-	microseconds = (int64_t)(vpninfo->https_deadline.tv_sec - now.tv_sec) * 1000000 +
+-		(vpninfo->https_deadline.tv_nsec - now.tv_nsec) / 1000;
++	microseconds = (int64_t)(deadline->tv_sec - now.tv_sec) * 1000000 +
++		(deadline->tv_nsec - now.tv_nsec) / 1000;
+ 	if (microseconds <= 0) {
+ 		errno = ETIMEDOUT;
+ 		return -1;
+@@ -98,6 +100,30 @@ int ssl_select(struct openconnect_info *vpninfo, int nfds, fd_set *readfds,
+ 	return ret;
+ }
+ 
++int ssl_select(struct openconnect_info *vpninfo, int nfds, fd_set *readfds,
++	       fd_set *writefds, fd_set *exceptfds, struct timeval *timeout)
++{
++	return select_until(&vpninfo->https_deadline, nfds, readfds, writefds,
++			    exceptfds, timeout);
++}
++
++/* The deadline of a wait that may take up to seconds, or the logout's
++ * deadline when that comes first. */
++int wait_deadline(struct openconnect_info *vpninfo, int seconds,
++		  struct timespec *deadline)
++{
++	const struct timespec *logout = &vpninfo->https_deadline;
++
++	if (clock_gettime(CLOCK_MONOTONIC, deadline))
++		return -errno;
++	deadline->tv_sec += seconds;
++	if ((logout->tv_sec || logout->tv_nsec) &&
++	    (logout->tv_sec < deadline->tv_sec ||
++	     (logout->tv_sec == deadline->tv_sec && logout->tv_nsec < deadline->tv_nsec)))
++		*deadline = *logout;
++	return 0;
++}
++
+ static inline int connect_pending(void)
+ {
+ #ifdef _WIN32

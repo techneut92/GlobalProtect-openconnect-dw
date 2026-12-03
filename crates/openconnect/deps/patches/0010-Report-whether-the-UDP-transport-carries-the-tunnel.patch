@@ -1,0 +1,164 @@
+Subject: [PATCH] Report whether the UDP transport carries the tunnel
+
+Add openconnect_get_udp_state(), which tells whether the tunnel's packets
+take the UDP transport (DTLS, or ESP for GlobalProtect), are waiting for it
+to come up, or take the TLS channel. Add openconnect_set_udp_state_handler(),
+whose handler is called each time that state changes while the main loop
+runs: as ESP comes up, falls back to TLS, dies, or is closed for a pause or a
+reconnect. The state is checked when the main loop starts, after each of its
+passes, before it returns for a pause and before the reconnected handler
+runs, so that the setup_tun and reconnected handlers see the current state.
+---
+diff --git a/libopenconnect.map.in b/libopenconnect.map.in
+index 8bec35c..3e25da5 100644
+--- a/libopenconnect.map.in
++++ b/libopenconnect.map.in
+@@ -147,6 +147,8 @@ OPENCONNECT_5_9 {
+  global:
+ 	openconnect_set_sni;
+ 	openconnect_set_tunnel_handler;
++	openconnect_get_udp_state;
++	openconnect_set_udp_state_handler;
+ } OPENCONNECT_5_8;
+ 
+ OPENCONNECT_PRIVATE {
+diff --git a/libopenconnect5.symbols b/libopenconnect5.symbols
+index a937085..95c79b1 100644
+--- a/libopenconnect5.symbols
++++ b/libopenconnect5.symbols
+@@ -110,3 +110,5 @@ libopenconnect.so.5 libopenconnect5 #MINVER#
+  openconnect_set_mca_key_password@OPENCONNECT_5_8 9.00
+  openconnect_set_useragent@OPENCONNECT_5_8 9.00
+  openconnect_set_sni@OPENCONNECT_5_9 9.12
++ openconnect_get_udp_state@OPENCONNECT_5_9 9.12
++ openconnect_set_udp_state_handler@OPENCONNECT_5_9 9.12
+diff --git a/library.c b/library.c
+index fd5d2fd..e80600b 100644
+--- a/library.c
++++ b/library.c
+@@ -1898,6 +1898,41 @@ const char *openconnect_get_dtls_compression(struct openconnect_info *vpninfo)
+ 	return compr_name_map[vpninfo->dtls_compr];
+ }
+ 
++int openconnect_get_udp_state(struct openconnect_info *vpninfo)
++{
++	switch (vpninfo->dtls_state) {
++	case DTLS_ESTABLISHED:
++		return OC_UDP_ESTABLISHED;
++	case DTLS_SECRET:
++	case DTLS_SLEEPING:
++	case DTLS_CONNECTING:
++	case DTLS_CONNECTED:
++		return OC_UDP_NEGOTIATING;
++	default:
++		return OC_UDP_NONE;
++	}
++}
++
++void openconnect_set_udp_state_handler(struct openconnect_info *vpninfo,
++				       openconnect_udp_state_vfn handler)
++{
++	vpninfo->udp_state_handler = handler;
++	vpninfo->reported_udp_state = -1;
++}
++
++void report_udp_state(struct openconnect_info *vpninfo)
++{
++	int state;
++
++	if (!vpninfo->udp_state_handler)
++		return;
++	state = openconnect_get_udp_state(vpninfo);
++	if (state != vpninfo->reported_udp_state) {
++		vpninfo->reported_udp_state = state;
++		vpninfo->udp_state_handler(vpninfo->cbdata, state);
++	}
++}
++
+ const char *openconnect_get_dtls_cipher(struct openconnect_info *vpninfo)
+ {
+ 	if (vpninfo->dtls_state < DTLS_CONNECTED || !vpninfo->dtls_ssl) {
+diff --git a/mainloop.c b/mainloop.c
+index 1da5555..5331a68 100644
+--- a/mainloop.c
++++ b/mainloop.c
+@@ -185,6 +185,7 @@ int openconnect_mainloop(struct openconnect_info *vpninfo,
+ 		monitor_read_fd(vpninfo, cmd);
+ 	}
+ 
++	report_udp_state(vpninfo);
+ 	while (!vpninfo->quit_reason) {
+ 		int did_work = 0;
+ 		int timeout;
+@@ -306,6 +307,7 @@ int openconnect_mainloop(struct openconnect_info *vpninfo,
+ 					vpninfo->proto->udp_close(vpninfo);
+ 					vpninfo->new_dtls_started = 0;
+ 				}
++				report_udp_state(vpninfo);
+ 
+ 				vpninfo->got_pause_cmd = 0;
+ 				vpn_progress(vpninfo, PRG_INFO, _("Caller paused the connection\n"));
+@@ -317,6 +319,7 @@ int openconnect_mainloop(struct openconnect_info *vpninfo,
+ 			}
+ 		}
+ 
++		report_udp_state(vpninfo);
+ 		if (did_work)
+ 			continue;
+ 
+diff --git a/openconnect-internal.h b/openconnect-internal.h
+index 30e5917..0104b0f 100644
+--- a/openconnect-internal.h
++++ b/openconnect-internal.h
+@@ -810,6 +810,8 @@ struct openconnect_info {
+ 	struct oc_stats stats;
+ 	openconnect_stats_vfn stats_handler;
+ 	openconnect_tunnel_vfn tunnel_handler;
++	openconnect_udp_state_vfn udp_state_handler;
++	int reported_udp_state;
+ 
+ 	socklen_t peer_addrlen;
+ 	struct sockaddr *peer_addr;
+@@ -1815,6 +1817,7 @@ void dump_json(struct openconnect_info *vpninfo, int lvl, json_value *value);
+ 
+ /* library.c */
+ void nuke_opt_values(struct oc_form_opt *opt);
++void report_udp_state(struct openconnect_info *vpninfo);
+ const char *add_option_dup(struct oc_vpn_option **list, const char *opt, const char *val, int val_len);
+ const char *add_option_steal(struct oc_vpn_option **list, const char *opt, char **val);
+ const char *add_option_ipaddr(struct oc_vpn_option **list, const char *opt, int af, void *addr);
+diff --git a/openconnect.h b/openconnect.h
+index 8c181cc..1d50fbf 100644
+--- a/openconnect.h
++++ b/openconnect.h
+@@ -527,6 +527,18 @@ int openconnect_init_ssl(void);
+ const char *openconnect_get_cstp_cipher(struct openconnect_info *);
+ const char *openconnect_get_dtls_cipher(struct openconnect_info *);
+ 
++/* Which path the tunnel's packets take: the UDP transport (DTLS, or ESP for
++ * GlobalProtect) or the TLS channel. */
++#define OC_UDP_NONE		0	/* no UDP transport: packets take the TLS channel */
++#define OC_UDP_NEGOTIATING	1	/* being set up: packets take the TLS channel meanwhile */
++#define OC_UDP_ESTABLISHED	2	/* packets take the UDP transport */
++int openconnect_get_udp_state(struct openconnect_info *);
++/* Called on the connection thread with the new state each time
++ * openconnect_get_udp_state() changes while the main loop runs. */
++typedef void (*openconnect_udp_state_vfn) (void *privdata, int udp_state);
++void openconnect_set_udp_state_handler(struct openconnect_info *,
++				       openconnect_udp_state_vfn);
++
+ /* These return a descriptive string of the compression algorithm
+  * in use (LZS, LZ4, ...). If no compression then NULL is returned. */
+ const char *openconnect_get_cstp_compression(struct openconnect_info *);
+diff --git a/ssl.c b/ssl.c
+index f5b56f2..562c6a4 100644
+--- a/ssl.c
++++ b/ssl.c
+@@ -1319,6 +1319,7 @@ int ssl_reconnect(struct openconnect_info *vpninfo)
+ 			interval = RECONNECT_INTERVAL_MAX;
+ 	}
+ 
++	report_udp_state(vpninfo);
+ 	if (tun_up) {
+ 		ret = script_config_tun(vpninfo, "reconnect");
+ 		if (ret && vpninfo->configure_tun)
