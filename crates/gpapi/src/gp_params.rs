@@ -10,9 +10,47 @@ use specta::Type;
 use crate::utils::host_utils;
 use crate::utils::request::create_identity;
 
-// `ClientOs` now lives in the shared `gp-protocol` crate; re-exported here so
-// `gpapi::gp_params::ClientOs` keeps working across the workspace.
-pub use gp_protocol::ClientOs;
+/// Client OS reported to the portal/gateway and carried in connect requests.
+#[derive(Debug, Serialize, Deserialize, Clone, Type, Default)]
+pub enum ClientOs {
+  #[cfg_attr(not(target_os = "macos"), default)]
+  Linux,
+  Windows,
+  #[cfg_attr(target_os = "macos", default)]
+  Mac,
+}
+
+impl ClientOs {
+  /// The portal-side `clientos` value (a GlobalProtect protocol constant).
+  pub fn as_str(&self) -> &str {
+    match self {
+      Self::Linux => "Linux",
+      Self::Windows => "Windows",
+      Self::Mac => "Mac",
+    }
+  }
+
+  /// The equivalent value in openconnect's `--os` vocabulary.
+  pub fn to_openconnect_os(&self) -> &str {
+    match self {
+      Self::Linux => "linux",
+      Self::Windows => "win",
+      Self::Mac => "mac-intel",
+    }
+  }
+}
+
+impl From<&str> for ClientOs {
+  /// Parses the portal-side name; anything unrecognised falls back to Linux
+  /// (the only platform the client suite actually ships on today).
+  fn from(name: &str) -> Self {
+    match name {
+      "Windows" => Self::Windows,
+      "Mac" => Self::Mac,
+      _ => Self::Linux,
+    }
+  }
+}
 
 #[derive(Debug, Serialize, Deserialize, Type, Default, Clone)]
 pub struct GpParams {
