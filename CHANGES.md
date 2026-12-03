@@ -896,7 +896,7 @@ The GUI half (rendering the reason, dropping its after-the-fact token scan)
 ships in GP Client 1.6.0. The proactive pcscd watch — warning before the HIP
 recheck loses the session — remains open on GPS-2 for the same cycle.
 
-## 2026-12-01 - Security: checked inputs at the service boundary
+## 2026-12-03 - Security: checked inputs at the service boundary
 
 gpservice runs as root, so it now checks every caller-supplied program, file and
 PKCS#11 URI before using it, and the tunnel verifies the gateway certificate.
