@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::time::Duration;
 
 use common::constants::GP_USER_AGENT;
 use log::info;
@@ -30,6 +31,10 @@ pub struct GpParams {
   certificate: Option<String>,
   sslkey: Option<String>,
   key_password: Option<String>,
+  /// The local user whose PKCS#11 token logins the requests may reuse; this
+  /// process's user when unset.
+  #[serde(skip)]
+  pkcs11_user: Option<u32>,
   // Used for MFA
   input_str: Option<String>,
   otp: Option<String>,
@@ -131,6 +136,7 @@ pub struct GpParamsBuilder {
   certificate: Option<String>,
   sslkey: Option<String>,
   key_password: Option<String>,
+  pkcs11_user: Option<u32>,
 }
 
 impl GpParamsBuilder {
@@ -149,6 +155,7 @@ impl GpParamsBuilder {
       certificate: Default::default(),
       sslkey: Default::default(),
       key_password: Default::default(),
+      pkcs11_user: Default::default(),
     }
   }
 
@@ -207,6 +214,12 @@ impl GpParamsBuilder {
     self
   }
 
+  /// Make the PKCS#11 token logins for `uid`, for a service acting for it.
+  pub fn pkcs11_user(&mut self, uid: u32) -> &mut Self {
+    self.pkcs11_user = Some(uid);
+    self
+  }
+
   pub fn build(&self) -> GpParams {
     GpParams {
       is_gateway: self.is_gateway,
@@ -220,6 +233,7 @@ impl GpParamsBuilder {
       certificate: self.certificate.clone(),
       sslkey: self.sslkey.clone(),
       key_password: self.key_password.clone(),
+      pkcs11_user: self.pkcs11_user,
       input_str: Default::default(),
       otp: Default::default(),
     }
@@ -232,36 +246,82 @@ impl Default for GpParamsBuilder {
   }
 }
 
+/// How long a portal or gateway may take to accept a connection, its TLS
+/// handshake included, and to answer a request in full. Generous, as a
+/// gateway login can wait for a push approval on the user's phone.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+
 impl TryFrom<&GpParams> for Client {
   type Error = anyhow::Error;
 
   fn try_from(value: &GpParams) -> Result<Self, Self::Error> {
-    let mut builder = Client::builder()
-      .danger_accept_invalid_certs(value.ignore_tls_errors)
-      .user_agent(&value.user_agent);
+    build_client(value, CONNECT_TIMEOUT, REQUEST_TIMEOUT)
+  }
+}
 
-    if let Some(cert) = value.certificate.as_deref() {
-      if crate::utils::pkcs11::is_pkcs11_uri(cert) {
-        info!("Using PKCS#11 (smart-card) client certificate authentication...");
-        let tls = crate::utils::pkcs11::create_pkcs11_client_config(
-          cert,
-          value.sslkey.as_deref(),
-          value.key_password.as_deref(),
-          value.ignore_tls_errors,
-        )?;
-        builder = builder.use_preconfigured_tls(tls);
-      } else if crate::utils::winsign::is_winsign_uri(cert) {
-        info!("Using Windows (powershell.exe) client certificate signer...");
-        let tls = crate::utils::winsign::create_winsign_client_config(cert, value.ignore_tls_errors)?;
-        builder = builder.use_preconfigured_tls(tls);
-      } else {
-        info!("Using client certificate authentication...");
-        let identity = create_identity(cert, value.sslkey.as_deref(), value.key_password.as_deref())?;
-        builder = builder.identity(identity);
-      }
+fn build_client(value: &GpParams, connect_timeout: Duration, timeout: Duration) -> anyhow::Result<Client> {
+  let mut builder = Client::builder()
+    .connect_timeout(connect_timeout)
+    .timeout(timeout)
+    .danger_accept_invalid_certs(value.ignore_tls_errors)
+    .user_agent(&value.user_agent);
+
+  if let Some(cert) = value.certificate.as_deref() {
+    if crate::utils::pkcs11::is_pkcs11_uri(cert) {
+      info!("Using PKCS#11 (smart-card) client certificate authentication...");
+      let tls = crate::utils::pkcs11::create_pkcs11_client_config(
+        cert,
+        value.sslkey.as_deref(),
+        value.key_password.as_deref(),
+        value.pkcs11_user.unwrap_or_else(uzers::get_effective_uid),
+        value.ignore_tls_errors,
+      )?;
+      builder = builder.use_preconfigured_tls(tls);
+    } else if crate::utils::winsign::is_winsign_uri(cert) {
+      info!("Using Windows (powershell.exe) client certificate signer...");
+      let tls = crate::utils::winsign::create_winsign_client_config(cert, value.ignore_tls_errors)?;
+      builder = builder.use_preconfigured_tls(tls);
+    } else {
+      info!("Using client certificate authentication...");
+      let identity = create_identity(cert, value.sslkey.as_deref(), value.key_password.as_deref())?;
+      builder = builder.identity(identity);
     }
+  }
 
-    let client = builder.build()?;
-    Ok(client)
+  let client = builder.build()?;
+  Ok(client)
+}
+
+#[cfg(test)]
+mod tests {
+  use std::net::TcpListener;
+
+  use super::*;
+
+  /// What [`build_client`] gives a server that accepts the connection and never
+  /// answers, at `url` on its port, or `None` if it waits on.
+  async fn silent_server_gives(url: &str, connect_timeout: Duration, timeout: Duration) -> Option<reqwest::Error> {
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = url.replace("{port}", &silent.local_addr().unwrap().port().to_string());
+    let client = build_client(&GpParams::builder().build(), connect_timeout, timeout).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), client.get(url).send())
+      .await
+      .ok()
+      .map(|sent| sent.unwrap_err())
+  }
+
+  #[tokio::test]
+  async fn a_tls_handshake_that_gets_no_answer_times_out() {
+    let limit = Duration::from_millis(200);
+    let err = silent_server_gives("https://127.0.0.1:{port}/", limit, Duration::from_secs(3600)).await;
+    assert!(err.as_ref().is_some_and(reqwest::Error::is_timeout), "{err:?}");
+  }
+
+  #[tokio::test]
+  async fn a_request_that_gets_no_answer_times_out() {
+    let limit = Duration::from_millis(200);
+    let err = silent_server_gives("http://127.0.0.1:{port}/", Duration::from_secs(3600), limit).await;
+    assert!(err.as_ref().is_some_and(reqwest::Error::is_timeout), "{err:?}");
   }
 }

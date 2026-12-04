@@ -896,6 +896,171 @@ The GUI half (rendering the reason, dropping its after-the-fact token scan)
 ships in GP Client 1.6.0. The proactive pcscd watch — warning before the HIP
 recheck loses the session — remains open on GPS-2 for the same cycle.
 
+## 2026-12-03 - Security: checked inputs at the service boundary
+
+gpservice runs as root, so it now checks every caller-supplied program, file and
+PKCS#11 URI before using it, and the tunnel verifies the gateway certificate.
+The wire protocol is unchanged.
+
+- **`apps/gpservice/src/guard.rs` (new):** one module used by every D-Bus entry
+  point. Caller paths are resolved and opened with the caller's own rights, in
+  a short-lived helper process forked from the service: it keeps no descriptor
+  of the service (stdio on `/dev/null`), takes the caller's uid, primary group
+  and groups through raw syscalls, checks that every id and group took, stops
+  being dumpable and passes the opened descriptor back over a socket
+  (`SCM_RIGHTS`). The service itself never takes the caller's credentials. A
+  helper that gives no answer within 10 seconds is killed and the check fails.
+  Needs Linux 5.9 (`close_range`; `openat2` needs 5.6). Custom vpnc-scripts and
+  CSD wrappers must resolve into `TRUSTED_PROGRAM_DIRS` (resolved with
+  `O_PATH`, read back from `/proc/self/fd`), with the file and every directory
+  above it owned by root and not writable by group or others; openconnect gets
+  the canonical path. Certificate and key files are opened once with `openat2`
+  (`O_NOFOLLOW`, `RESOLVE_NO_MAGICLINKS`) and, still in the helper, accepted
+  only as regular files of at most 1 MiB and copied into a memfd sealed
+  against any change, which is handed on as `/proc/self/fd/<n>`. So root
+  never stats or reads a caller file, and the helper's 10-second limit covers
+  the read. A `pkcs11:` URI may carry only the
+  RFC 7512 token and object attributes before `?` (`PKCS11_PATH_ATTRIBUTES`)
+  and only `pin-value` after it; anything else is refused, and the rejection
+  names the attribute only when RFC 7512 defines it. The CSD uid is the
+  caller's uid. A control character in a request text (server, gateway
+  address, auth cookie, user agent, OS and client version, local hostname, key
+  password, the sign-in credential, programs and credentials) is refused with
+  a rejection that names the field.
+  A rejection tells the caller only its own input (any PIN masked, control
+  characters escaped) and the rule; the cause goes to the service log, on one
+  line with control characters escaped (`Rejection::logged`), as it can name
+  where a caller's path leads. After
+  vetting, the request carries only the vetted values. Program paths are
+  trimmed first. The helper's group list comes from `getgrouplist` with a
+  buffer that grows to the reported count (no 1024-group limit), keeping ids
+  without a group entry. Tests that switch to another user are `#[ignore]`d
+  and run as root with `cargo test -- --ignored`, with a `CARGO_TARGET_DIR` of
+  their own so the shared `target/` is never written as root.
+- **`apps/gpservice/src/dbus_service.rs`:** every method, `Probe` and `Status`
+  included, goes through one gate (polkit, then the caller's uid from the
+  bus); requests are vetted on the blocking pool before they are queued.
+  `VpnStateChanged` is unicast instead of broadcast: `Listeners` keeps the
+  unique names the gate admitted with their uid (dropped when they leave the
+  bus), `Connect` and `ConnectAuth` make their caller's uid the owner, and only
+  the owner's names receive the signal. The service serves one uid at a time
+  (`Listeners::used_by_other`): while the VPN task is busy for another uid's
+  connection, or another uid has a `Probe` running (`Listeners::probing`,
+  counted by a `Probing` guard), a `Connect`, `ConnectAuth` or `Probe` is
+  refused, a connect before it takes the owner, the controller or a
+  `Starting` guard, all under the `Listeners` lock. A token login is shared by
+  the whole process, so two uids never use PKCS#11 at once. While the task is
+  busy, `Disconnect`, `SubmitMfa`, `SelectGateway` and `ResendMfa` are refused
+  to any uid but the owner and root (`Listeners::controls`), and `Status`
+  shows the state only to the owner and root (`Listeners::sees`), anyone else
+  getting `disconnected`. `SelectGateway` refuses a control character like
+  the other request texts. A probe runs on a thread of its own, with a
+  current-thread runtime, for at most 30 seconds (`auth_flow::PROBE_TIMEOUT`):
+  the thread then drops the prelogin, which closes its connection and token
+  session, and the call stops waiting even when a PKCS#11 call blocks the
+  thread (a hung pcscd). Such a thread finishes on its own and keeps its
+  `ProbeSlot` and the caller's `Probing` guard, which goes with the thread,
+  not the call, until then, so other uids stay refused while it may hold a
+  token login. `auth_flow::probe` takes that guard as a `Probing`, not any
+  value, so the D-Bus method cannot keep it and hand over something else. At most `MAX_PROBES` (4) probe threads run at once; a probe
+  beyond that fails at once. The service
+  releases its bus name and
+  exits after 60 seconds with no admitted call in flight or served, no
+  controller, a `Disconnected` state and no connection thread or connect in
+  progress. Only admitted calls count as activity (`Activity`), and once the
+  service closes for exit it refuses calls the gate admits later, so nothing
+  starts in an instance that is going away. A gate check polkit has not
+  decided yet (an admin password prompt) holds the idle exit off for up to
+  `PROMPT_WAIT` (5 minutes) beyond the 60 seconds, counted from the last
+  admitted call. New root-only method `StopIfIdle`
+  (for `--stop-idle`, not used by clients) closes the service when nothing
+  uses it, without the 60-second wait.
+- **`apps/gpservice/src/vpn_task.rs`, `auth_flow.rs`, `cli.rs`:** the prelogin,
+  gateway login, tunnel and reconnects read only the vetted values. A gateway
+  certificate refused before the tunnel came up ends the connect without
+  retries. The connection thread owns its request and `Vetted` for its whole
+  life (rebuilds start from them, `last_request` is gone), and the `Vpn` in
+  `vpn_handle` is stored with a `Vetted` clone, so the descriptors openconnect
+  names by `/proc/self/fd/<n>` stay open while any openconnect instance can
+  open them. `connect()` refuses while a connection thread runs (tracked by
+  its `JoinHandle`, under a lock held for the whole connect) instead of
+  trusting `VpnState`; the refused connect sends the current state again so
+  the client stops waiting. `fail_connect()` leaves a live tunnel's state
+  alone, but not one going down after a disconnect. A `Starting` guard travels
+  with every queued `Connect` and `ConnectAuth` until its tunnel thread runs or
+  it fails, so `busy()` also covers the queue and the sign-in. A `Disconnect`
+  cancels the `ConnectAuth` sign-ins queued before it (`VpnTask::recv` hands
+  each request a `CancellationToken` in queue order, so the GUI's disconnect
+  before a new connect never cancels that connect): the sign-in, its parked
+  MFA or gateway prompt and its `Starting` guard are dropped, and it never
+  reaches `connect`. The `Disconnect` arm no longer resolves the prompt slots
+  itself.
+- **`apps/gpservice/src/upgrade.rs` (new):** `gpservice --stop-idle` calls
+  `StopIfIdle` on the running service. A service from before that method
+  (`UnknownMethod`) is judged by its `Status` and gets `SIGTERM` only when it
+  reports `disconnected`, in the wire v5 form (`{"disconnected": <reason>}`)
+  or the v4 and earlier one (`"disconnected"`); a state it cannot read is
+  reported as unknown, not as a connection. Otherwise it prints what to do.
+  It never fails, and does nothing without a system bus (image builds).
+- **`crates/openconnect`:** `validate_peer_cert` rejects a server certificate
+  that failed verification unless the connection ignores TLS errors (new
+  `VpnBuilder::ignore_tls_errors`, set from the auth request and from
+  `gpclient --ignore-tls-errors`); `Vpn::connect` reports such a refusal as
+  `ConnectEnd::PeerCertRejected`, and `gpclient` exits with an error for it.
+  The CSD wrapper gets the primary group of its uid (refused for a uid without
+  a passwd entry, and for a non-root uid with group root). New patch
+  `0007-Run-the-CSD-wrapper-with-the-CSD-user-s-group.patch` adds
+  `openconnect_set_csd_gid()` and drops all supplementary groups; before the
+  wrapper changes to another user it points stdin and stderr at `/dev/null`
+  and closes every other inherited descriptor, so it keeps only its stdout.
+  New patch `0008-Give-the-HIP-script-only-the-cookie-fields-it-uses.patch`:
+  the HIP wrapper's `--cookie` holds only `portal`, `user`, `domain`,
+  `computer`, `preferred-ip` and `preferred-ipv6`, never `authcookie` or
+  `persistent-cookie`; `run_hip_script` is no longer static, so a test runs
+  it with a wrapper that records its arguments.
+  The tunnel verifies against GnuTLS's system trust alone, so distrust records
+  in a p11-kit trust store still apply; a test checks that `vpn.c` calls
+  neither `openconnect_set_cafile` nor `openconnect_set_system_trust`. A CA
+  that only OpenSSL trusts (a hashed link in its certificate directory) passes
+  the prelogin but not the tunnel; the refusal's log line says how to install
+  it. `vpn_connect` frees its `vpninfo` on every exit, a failed connect
+  included, so the client key's PKCS#11 session, and the token login with it,
+  never outlives the attempt, and forgets the command pipe first (-1, also
+  before the first connect). `VpnBuilder::build` returns an error
+  naming the setting, instead of panicking, when a value holds a NUL. The log
+  redaction of `pin-value=` ends only at `&` or whitespace.
+- **`crates/gpapi`:** a PKCS#11 login the token already has
+  (`CKR_USER_ALREADY_LOGGED_IN`) is no longer success as such: `Logins`
+  records each login this process makes, per token, as a SHA-256 digest of a
+  per-process random key, the user and the PIN, and a login the token already
+  has counts only for the same user and PIN. Logins are made one at a time.
+  `create_pkcs11_client_config` takes the user, from the new
+  `GpParamsBuilder::pkcs11_user` (not serialised; the process's euid when
+  unset), which gpservice sets to the caller's uid. The client-certificate
+  format is detected from the content
+  (descriptor paths have no extension); new `pkcs11_attribute_names()`, which
+  tells path and query attributes apart and splits them as p11-kit does (the
+  path on `;`, the query on `&`); percent-decoding works on bytes. PIN
+  redaction (`redact_pkcs11_pin` and the logger pattern) ends only at `&` or
+  whitespace. The `reqwest` client built from `GpParams` has a 30-second
+  connect timeout, TLS handshake included, and a 2-minute total timeout per
+  request, so a server that accepts and never answers cannot hold a sign-in
+  or a probe.
+- **`packaging/files/usr/libexec/gpclient/hipreport.sh`:** the log moved to
+  `/run/user/<uid>/gpclient-hipreport.log`; without it the report still runs.
+- **Packaging:** the `49-gpservice.rules` pkexec rule and the
+  `gpclient-nm-hook` NetworkManager resume hook (nothing writes its pid file
+  since the WebSocket removal) are no longer shipped, and `make install`
+  removes leftover copies. These packages run `/usr/bin/gpservice --stop-idle`
+  on upgrade: deb `postinst` (`configure`), Arch `gpservice.install` and AUR
+  `gp.install` `post_upgrade`, apk `post-upgrade`, and `make install` of the
+  source and binary tarballs when `DESTDIR` is empty. The rpm keeps no install
+  scriptlets, which the rpm-ostree check in CI requires. The system.d policy
+  comment now says what is gated. `scripts/obs-publish.sh` copies the deb
+  install list, `postinst` and `postrm` into the OBS package
+  (`debian.<name>`, `osc addremove`) on every release, and stops when another
+  OBS packaging file still names a file the package no longer ships.
+
 ### Third-party components
 
 This program is GPL-3.0-or-later, a fork of

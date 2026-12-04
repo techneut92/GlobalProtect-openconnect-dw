@@ -1,0 +1,7 @@
+#!/bin/sh
+
+# A running gpservice keeps the binary it started from; stop it while no VPN
+# connection is up, so the next connection starts this version.
+/usr/bin/gpservice --stop-idle || true
+
+exit 0

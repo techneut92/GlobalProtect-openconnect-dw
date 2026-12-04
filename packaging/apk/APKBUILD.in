@@ -45,6 +45,7 @@ makedepends="
 source="$pkgname-$pkgver.tar.gz"
 builddir="$srcdir/$pkgname-$pkgver"
 options="!check"
+install="$pkgname.post-upgrade"
 
 build() {
 	cd "$builddir"

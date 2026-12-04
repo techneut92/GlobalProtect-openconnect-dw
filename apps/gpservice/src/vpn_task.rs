@@ -1,22 +1,40 @@
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 use std::{sync::Arc, thread};
 
 use gpapi::{
-  logger,
   service::{
-    request::{ConnectRequest, UpdateLogLevelRequest, WsRequest},
+    request::{ConnectAuthRequest, ConnectRequest},
     vpn_state::{ConnectedInfo, DisconnectReason, VpnState},
   },
   session::{SessionInfo, SessionWarning},
-  utils::pkcs11::{is_pkcs11_uri, token_present},
+  utils::pkcs11::token_present,
 };
 use log::{info, warn};
-use openconnect::Vpn;
-use tokio::sync::{RwLock, mpsc, oneshot, watch};
+use openconnect::{ConnectEnd, Vpn, VpnBuilder};
+use tokio::sync::{Mutex, RwLock, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::gateway_pin::GatewayRoute;
+use crate::guard::{Credential, Vetted};
+
+/// A request from the D-Bus front-end, already admitted and vetted there.
+pub(crate) enum ServiceRequest {
+  Connect(Box<ConnectRequest>, Vetted, Starting),
+  ConnectAuth(Box<ConnectAuthRequest>, Vetted, Starting),
+  Disconnect,
+}
+
+/// A connect from the moment it is queued until it has started its tunnel or
+/// failed, so [`VpnTaskContext::busy`] covers the sign-in before the tunnel.
+pub(crate) struct Starting(Arc<AtomicUsize>);
+
+impl Drop for Starting {
+  fn drop(&mut self) {
+    self.0.fetch_sub(1, Ordering::SeqCst);
+  }
+}
 
 /// How long to wait for the network to come back (polled every second) before
 /// (re)attempting a reconnect, and how many times to re-establish a tunnel that
@@ -32,18 +50,31 @@ const MAX_RECONNECT_ATTEMPTS: u32 = 10;
 /// On resume, how many seconds to keep retrying the gateway re-pin (polled every
 /// second) while the NIC comes back before triggering openconnect's reconnect.
 const RESUME_NETWORK_WAIT_SECS: u32 = 10;
+/// How long a connect waits for the previous connection thread to finish
+/// once that thread has reported the tunnel down.
+const THREAD_END_GRACE: Duration = Duration::from_secs(2);
+
+/// A tunnel and the checked inputs it was built from. openconnect opens the
+/// certificate and key through their `/proc/self/fd` paths only after it has
+/// reached the gateway, so their descriptors must live as long as the `Vpn`.
+struct Tunnel {
+  vpn: Vpn,
+  _pinned: Vetted,
+}
 
 pub(crate) struct VpnTaskContext {
-  vpn_handle: Arc<RwLock<Option<Vpn>>>,
+  vpn_handle: Arc<RwLock<Option<Tunnel>>>,
   vpn_state_tx: Arc<watch::Sender<VpnState>>,
   disconnect_rx: RwLock<Option<oneshot::Receiver<()>>>,
   /// Last `ConnectedInfo` sent, kept so the Reconnecting/re-Connected
   /// transitions can carry the same gateway/session details. Std mutex: it is
   /// touched from openconnect's callback thread, never held across awaits.
   connected_info: Arc<std::sync::Mutex<Option<Box<ConnectedInfo>>>>,
-  /// The live connection request, kept so a tunnel that dies unexpectedly can be
-  /// re-established from scratch (same cookie) without re-auth.
-  last_request: Arc<std::sync::Mutex<Option<ConnectRequest>>>,
+  /// The connection thread, which owns its request and checked inputs until
+  /// it ends. Locked for the whole of a connect, so only one starts at a time.
+  connection: Mutex<Option<JoinHandle<()>>>,
+  /// Connects queued or signing in; see [`Starting`].
+  starting: Arc<AtomicUsize>,
   /// Set when the user asked to disconnect, so the connection thread knows an
   /// exit was intentional and must NOT be retried.
   user_disconnect: Arc<AtomicBool>,
@@ -61,7 +92,8 @@ impl VpnTaskContext {
       vpn_state_tx: Arc::new(vpn_state_tx),
       disconnect_rx: Default::default(),
       connected_info: Default::default(),
-      last_request: Default::default(),
+      connection: Default::default(),
+      starting: Default::default(),
       user_disconnect: Arc::new(AtomicBool::new(false)),
       gateway_route: Default::default(),
     }
@@ -79,23 +111,28 @@ impl VpnTaskContext {
     crate::auth_flow::GatewayPrompter::new(self.vpn_state_tx.clone(), slot)
   }
 
-  pub async fn connect(&self, req: ConnectRequest) {
-    let vpn_state = self.vpn_state_tx.borrow().clone();
-    // `GatewaySelect` is a mid-auth pause, not a live tunnel: the portal picker
-    // parks the connect there, and the ConnectAuth handoff resolves the pick and
-    // calls us to start the tunnel. So it is a valid precursor here — without
-    // this, a picked gateway never connects (the request is dropped and the
-    // picker just stays up). Any *other* non-Disconnected state means a tunnel is
-    // already active/connecting, so we still ignore the request.
-    if !matches!(vpn_state, VpnState::Disconnected(_) | VpnState::GatewaySelect(_)) {
-      info!("VPN is not disconnected, ignore the request");
+  /// Count a connect as [`busy`](Self::busy) until the guard drops.
+  pub fn starting(&self) -> Starting {
+    self.starting.fetch_add(1, Ordering::SeqCst);
+    Starting(Arc::clone(&self.starting))
+  }
+
+  /// Start a tunnel, unless a connection thread is still running: the
+  /// published state is not proof of that, since a failed or prompting
+  /// ConnectAuth also sets it. A refused connect publishes the current state
+  /// again, so a client waiting on it stops waiting.
+  pub async fn connect(&self, req: ConnectRequest, vetted: Vetted) {
+    let mut connection = self.connection.lock().await;
+    if let Some(thread) = connection.as_ref()
+      && !ended(thread, THREAD_END_GRACE).await
+    {
+      warn!("A VPN connection is still running or shutting down; ignoring the connect request");
+      self.vpn_state_tx.send_modify(|_| ());
       return;
     }
 
-    // Fresh connection: clear the disconnect flag and remember the request so the
-    // connection thread can re-establish the tunnel if it dies unexpectedly.
+    // Fresh connection: clear the disconnect flag.
     self.user_disconnect.store(false, Ordering::SeqCst);
-    *self.last_request.lock().unwrap() = Some(req.clone());
 
     let vpn_state_tx = self.vpn_state_tx.clone();
     let info = req.info().clone();
@@ -108,18 +145,14 @@ impl VpnTaskContext {
     let vpn_handle = Arc::clone(&self.vpn_handle);
     let connected_info = Arc::clone(&self.connected_info);
     let user_disconnect = Arc::clone(&self.user_disconnect);
-    let last_request = Arc::clone(&self.last_request);
     let gateway_route = Arc::clone(&self.gateway_route);
 
-    let vpn = match build_vpn(&req, &connected_info, &vpn_state_tx) {
-      Some(vpn) => vpn,
-      None => {
-        vpn_state_tx.send(VpnState::disconnected()).ok();
-        return;
-      }
+    let Some(tunnel) = build_vpn(&req, &vetted, &connected_info, &vpn_state_tx) else {
+      vpn_state_tx.send(VpnState::disconnected()).ok();
+      return;
     };
 
-    vpn_handle.write().await.replace(vpn);
+    vpn_handle.write().await.replace(tunnel);
     let connect_info = Box::new(info.clone());
     vpn_state_tx.send(VpnState::Connecting(connect_info)).ok();
 
@@ -127,8 +160,10 @@ impl VpnTaskContext {
     self.disconnect_rx.write().await.replace(disconnect_rx);
 
     // Spawn a new thread to process the VPN connection, cannot use tokio::spawn here.
-    // Otherwise, it will block the tokio runtime and cannot send the VPN state to the channel
-    thread::spawn(move || {
+    // Otherwise, it will block the tokio runtime and cannot send the VPN state to the channel.
+    // The thread owns `req` and `vetted`, which a rebuild after an unexpected
+    // drop starts from (same cookie, no re-auth).
+    *connection = Some(thread::spawn(move || {
       let mut attempt = 0u32;
       // Set once we detect the smart card was pulled, so the terminal
       // Disconnected carries the reason (GPS-2) and the retry loop stops
@@ -147,15 +182,15 @@ impl VpnTaskContext {
         }
         // Run openconnect's mainloop (blocks). The callback fires on each
         // (re)connect; openconnect handles its own internal reconnects too.
-        {
+        let end = {
           let vpn_state_tx = vpn_state_tx.clone();
           let connected_info_clone = Arc::clone(&connected_info);
           let info = info.clone();
           let gateway_route = Arc::clone(&gateway_route);
           let gateway_ip = gateway_ip.clone();
           let user_disconnect_cb = Arc::clone(&user_disconnect);
-          vpn_handle.blocking_read().as_ref().map(|vpn| {
-            vpn.connect(move |vpn_session_info| {
+          vpn_handle.blocking_read().as_ref().map(|tunnel| {
+            tunnel.vpn.connect(move |vpn_session_info| {
               // If a disconnect was requested during the rebuild, it may have
               // been lost against the previous session's command pipe. This
               // session's pipe is live now, so cancel it immediately and skip
@@ -188,30 +223,42 @@ impl VpnTaskContext {
               // resume: a NIC flap drops that route, and without it openconnect's
               // reconnect sockets fall back to the dead tunnel and hang for the full
               // TCP timeout.
-              if let Some(ip) = gateway_ip.as_deref() {
-                if let Some(route) = GatewayRoute::capture(ip) {
-                  *gateway_route.lock().unwrap() = Some(route);
-                }
+              if let Some(ip) = gateway_ip.as_deref()
+                && let Some(route) = GatewayRoute::capture(ip)
+              {
+                *gateway_route.lock().unwrap() = Some(route);
               }
             })
-          });
-        }
+          })
+        };
 
         // The mainloop exited. If the user asked to disconnect, we're done.
         if user_disconnect.load(Ordering::SeqCst) {
           break;
         }
+        if refused_for_good(end, connected_info.lock().unwrap().is_some()) {
+          warn!(
+            "not starting the tunnel to {server}: its TLS certificate failed verification (reason above) \
+             and this connection does not ignore TLS errors. The tunnel trusts the system CA store that \
+             update-ca-trust or update-ca-certificates maintains, not a certificate only linked into \
+             OpenSSL's certificate directory, which the sign-in also accepts"
+          );
+          break;
+        }
         // A smart-card tunnel that just dropped won't come back if the card is
         // gone — the reconnect's client-cert lookup would fail every attempt.
         // Classify it and stop retrying immediately (GPS-2).
-        if smart_card_lost(&last_request) {
+        if smart_card_lost(&vetted) {
           warn!("smart-card token no longer present; the card was removed — not retrying");
           reason = DisconnectReason::SmartCardUnavailable;
           break;
         }
         attempt += 1;
         if attempt > MAX_RECONNECT_ATTEMPTS {
-          warn!("tunnel did not recover after {} attempts; giving up", MAX_RECONNECT_ATTEMPTS);
+          warn!(
+            "tunnel did not recover after {} attempts; giving up",
+            MAX_RECONNECT_ATTEMPTS
+          );
           break;
         }
         warn!(
@@ -226,11 +273,10 @@ impl VpnTaskContext {
         if user_disconnect.load(Ordering::SeqCst) {
           break;
         }
-        // Re-establish the tunnel from the stored request (same cookie, no re-auth).
-        let req = last_request.lock().unwrap().clone();
-        match req.and_then(|req| build_vpn(&req, &connected_info, &vpn_state_tx)) {
-          Some(new_vpn) => {
-            vpn_handle.blocking_write().replace(new_vpn);
+        // Re-establish the tunnel from this thread's request (same cookie, no re-auth).
+        match build_vpn(&req, &vetted, &connected_info, &vpn_state_tx) {
+          Some(tunnel) => {
+            vpn_handle.blocking_write().replace(tunnel);
           }
           None => {
             warn!("could not rebuild the tunnel; giving up");
@@ -245,17 +291,26 @@ impl VpnTaskContext {
       // `reason=disconnect` revert only runs when openconnect tears down
       // cleanly; without this, an abnormal end leaves the (dead) corporate
       // resolvers pinned as the system's default DNS route.
-      if let Some(ci) = connected_info.lock().unwrap().take() {
-        if let Some(iface) = ci.tun_iface() {
-          revert_tun_dns(iface);
-        }
+      if let Some(ci) = connected_info.lock().unwrap().take()
+        && let Some(iface) = ci.tun_iface()
+      {
+        revert_tun_dns(iface);
       }
       vpn_state_tx.send(VpnState::Disconnected(reason)).ok();
       // Remove the VPN handle
       vpn_handle.blocking_write().take();
 
       disconnect_tx.send(()).ok();
-    });
+    }));
+  }
+
+  /// Whether a connection thread is running, or a connect is queued, signing
+  /// in or starting one.
+  pub fn busy(&self) -> bool {
+    self.starting.load(Ordering::SeqCst) > 0
+      || self.connection.try_lock().map_or(true, |thread| {
+        thread.as_ref().is_some_and(|thread| !thread.is_finished())
+      })
   }
 
   /// Force an immediate in-place reconnect of the live tunnel, reusing the
@@ -301,15 +356,19 @@ impl VpnTaskContext {
       warn!("no captured gateway route to re-pin; reconnect may be slow");
     }
 
-    if let Some(vpn) = self.vpn_handle.read().await.as_ref() {
+    if let Some(tunnel) = self.vpn_handle.read().await.as_ref() {
       info!("Resume: gateway re-pinned; triggering in-place reconnect (tunnel stays up)");
-      vpn.pause();
+      tunnel.vpn.pause();
     }
   }
 
   /// Return to Disconnected after a failed connect attempt (e.g. the v3
-  /// ConnectAuth auth step failed before a tunnel existed).
-  pub fn fail_connect(&self) {
+  /// ConnectAuth auth step failed before a tunnel existed). A live tunnel
+  /// keeps its state; one going down after a disconnect does not.
+  pub async fn fail_connect(&self) {
+    if !self.user_disconnect.load(Ordering::SeqCst) && self.vpn_handle.read().await.is_some() {
+      return;
+    }
     self.vpn_state_tx.send(VpnState::disconnected()).ok();
   }
 
@@ -326,10 +385,10 @@ impl VpnTaskContext {
         .unwrap()
         .as_ref()
         .and_then(|ci| ci.tun_iface().map(str::to_owned));
-      if let Some(vpn) = self.vpn_handle.read().await.as_ref() {
+      if let Some(tunnel) = self.vpn_handle.read().await.as_ref() {
         info!("VPN is connected, start disconnecting...");
         self.vpn_state_tx.send(VpnState::Disconnecting).ok();
-        vpn.disconnect()
+        tunnel.vpn.disconnect()
       }
       // Restore DNS up front (before awaiting teardown): if the gateway-side
       // session is already gone the logout can hang, and the system shouldn't
@@ -361,51 +420,43 @@ impl VpnTaskContext {
   }
 }
 
+/// True if the connection used a smart-card (`pkcs11:`) client certificate and
+/// that token is no longer present — i.e. the card was pulled, which is why the
+/// tunnel dropped and won't recover (GPS-2). Non-smart-card connections and
+/// connections whose token is still readable return `false`.
+fn smart_card_lost(vetted: &Vetted) -> bool {
+  matches!(&vetted.certificate, Some(Credential::Pkcs11(uri)) if !token_present(uri))
+}
+
+/// Whether `thread` has finished, waiting up to `grace` for it.
+async fn ended(thread: &JoinHandle<()>, grace: Duration) -> bool {
+  let deadline = Instant::now() + grace;
+  while !thread.is_finished() {
+    if Instant::now() >= deadline {
+      return false;
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+  }
+  true
+}
+
+/// A gateway certificate refused before the session ever came up will be
+/// refused again. Mid-session it is retried: a captive portal's certificate
+/// goes away once the user signs in.
+fn refused_for_good(end: Option<ConnectEnd>, was_connected: bool) -> bool {
+  end == Some(ConnectEnd::PeerCertRejected) && !was_connected
+}
+
 /// Build an openconnect `Vpn` from a request and wire its on-reconnected callback
 /// (each internal reconnect flips the state back to Connected with the details
 /// captured at connect time). Returns `None` if the VPN can't be created.
-/// True if the connection used a smart-card (`pkcs11:`) client certificate and
-/// that token is no longer present — i.e. the card was pulled, which is why the
-/// tunnel dropped and won't recover (GPS-2). Reads the stored request so it
-/// works from the detached connection thread. Non-smart-card connections and
-/// connections whose token is still readable return `false`.
-fn smart_card_lost(last_request: &std::sync::Mutex<Option<ConnectRequest>>) -> bool {
-  let cert = last_request
-    .lock()
-    .unwrap()
-    .as_ref()
-    .and_then(|req| req.args().certificate());
-  matches!(cert, Some(uri) if is_pkcs11_uri(&uri) && !token_present(&uri))
-}
-
 fn build_vpn(
   req: &ConnectRequest,
+  vetted: &Vetted,
   connected_info: &Arc<std::sync::Mutex<Option<Box<ConnectedInfo>>>>,
   vpn_state_tx: &Arc<watch::Sender<VpnState>>,
-) -> Option<Vpn> {
-  let args = req.args();
-  let vpn = match Vpn::builder(req.gateway().server(), args.cookie())
-    .script(args.vpnc_script())
-    .user_agent(args.user_agent())
-    .os(args.openconnect_os())
-    .os_version(args.os_version())
-    .client_version(args.client_version())
-    .certificate(args.certificate())
-    .sslkey(args.sslkey())
-    .key_password(args.key_password())
-    .hip(args.hip())
-    .csd_uid(args.csd_uid())
-    .csd_wrapper(args.csd_wrapper())
-    .reconnect_timeout(args.reconnect_timeout())
-    .mtu(args.mtu())
-    .disable_ipv6(args.disable_ipv6())
-    .no_dtls(args.no_dtls())
-    .local_hostname(args.local_hostname())
-    .dpd_interval(args.force_dpd())
-    .no_xmlpost(args.no_xmlpost())
-    .dns_domains(scoped_dns_domains(args.dns_domains()))
-    .build()
-  {
+) -> Option<Tunnel> {
+  let vpn = match tunnel_builder(req, vetted).build() {
     Ok(vpn) => vpn,
     Err(err) => {
       warn!("Failed to create VPN: {}", err);
@@ -420,7 +471,37 @@ fn build_vpn(
       vpn_state_tx.send(VpnState::Connected(info)).ok();
     }
   });
-  Some(vpn)
+  Some(Tunnel {
+    vpn,
+    _pinned: vetted.clone(),
+  })
+}
+
+/// The tunnel settings for a request. Programs, credentials, the CSD uid and
+/// the TLS policy come from `vetted`, never from the request.
+fn tunnel_builder(req: &ConnectRequest, vetted: &Vetted) -> VpnBuilder {
+  let args = req.args();
+  Vpn::builder(req.gateway().server(), args.cookie())
+    .script(vetted.vpnc_script.clone())
+    .user_agent(args.user_agent())
+    .os(args.openconnect_os())
+    .os_version(args.os_version())
+    .client_version(args.client_version())
+    .certificate(vetted.certificate_arg())
+    .sslkey(vetted.sslkey_arg())
+    .key_password(args.key_password())
+    .hip(args.hip())
+    .csd_uid(vetted.uid)
+    .csd_wrapper(vetted.csd_wrapper.clone())
+    .ignore_tls_errors(vetted.ignore_tls_errors)
+    .reconnect_timeout(args.reconnect_timeout())
+    .mtu(args.mtu())
+    .disable_ipv6(args.disable_ipv6())
+    .no_dtls(args.no_dtls())
+    .local_hostname(args.local_hostname())
+    .dpd_interval(args.force_dpd())
+    .no_xmlpost(args.no_xmlpost())
+    .dns_domains(scoped_dns_domains(args.dns_domains()))
 }
 
 /// Scoped-DNS opt-in (protocol v4): validate the client's domain list and
@@ -439,7 +520,9 @@ fn scoped_dns_domains(domains: Vec<String>) -> Option<String> {
         !label.is_empty()
           && !label.starts_with('-')
           && !label.ends_with('-')
-          && label.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+          && label
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
       })
   }
   let valid: Vec<String> = domains
@@ -467,7 +550,10 @@ fn scoped_dns_domains(domains: Vec<String>) -> Option<String> {
 /// revert, an already-vanished link, or a system without resolved all make
 /// this a no-op (logged at debug).
 fn revert_tun_dns(iface: &str) {
-  match std::process::Command::new("resolvectl").args(["revert", iface]).output() {
+  match std::process::Command::new("resolvectl")
+    .args(["revert", iface])
+    .output()
+  {
     Ok(out) if out.status.success() => {
       info!("reverted resolved DNS configuration on {iface}");
       if let Err(err) = std::process::Command::new("resolvectl").arg("flush-caches").output() {
@@ -537,7 +623,7 @@ fn wait_for_network(host: &str, max: Duration) {
 }
 
 pub(crate) struct VpnTask {
-  ws_req_rx: mpsc::Receiver<WsRequest>,
+  req_rx: mpsc::Receiver<ServiceRequest>,
   ctx: Arc<VpnTaskContext>,
   cancel_token: CancellationToken,
   mfa_slot: crate::auth_flow::MfaSlot,
@@ -546,7 +632,7 @@ pub(crate) struct VpnTask {
 
 impl VpnTask {
   pub fn new(
-    ws_req_rx: mpsc::Receiver<WsRequest>,
+    req_rx: mpsc::Receiver<ServiceRequest>,
     vpn_state_tx: watch::Sender<VpnState>,
     mfa_slot: crate::auth_flow::MfaSlot,
     gw_slot: crate::auth_flow::GatewaySlot,
@@ -555,7 +641,7 @@ impl VpnTask {
     let cancel_token = CancellationToken::new();
 
     Self {
-      ws_req_rx,
+      req_rx,
       ctx,
       cancel_token,
       mfa_slot,
@@ -584,14 +670,22 @@ impl VpnTask {
   }
 
   pub fn context(&self) -> Arc<VpnTaskContext> {
-    return Arc::clone(&self.ctx);
+    Arc::clone(&self.ctx)
   }
 
+  /// Run each request on a task of its own. A disconnect cancels the
+  /// sign-ins queued before it, in queue order, so it never cancels the
+  /// connect a client sends right after it.
   async fn recv(&mut self) {
-    while let Some(req) = self.ws_req_rx.recv().await {
-      tokio::spawn(process_ws_req(
+    let mut sign_ins = CancellationToken::new();
+    while let Some(req) = self.req_rx.recv().await {
+      if matches!(req, ServiceRequest::Disconnect) {
+        std::mem::take(&mut sign_ins).cancel();
+      }
+      tokio::spawn(process_request(
         req,
         self.ctx.clone(),
+        sign_ins.clone(),
         self.mfa_slot.clone(),
         self.gw_slot.clone(),
       ));
@@ -599,62 +693,261 @@ impl VpnTask {
   }
 }
 
-async fn process_ws_req(
-  req: WsRequest,
+async fn process_request(
+  req: ServiceRequest,
   ctx: Arc<VpnTaskContext>,
+  cancelled: CancellationToken,
   mfa_slot: crate::auth_flow::MfaSlot,
   gw_slot: crate::auth_flow::GatewaySlot,
 ) {
   match req {
-    WsRequest::Connect(req) => {
-      ctx.connect(*req).await;
+    ServiceRequest::Connect(req, vetted, _starting) => {
+      ctx.connect(*req, vetted).await;
     }
-    WsRequest::Disconnect(_) => {
-      // Cancel a pending MFA or gateway prompt too, so Disconnect unblocks a
-      // ConnectAuth task that is waiting on the user.
-      if let Some(tx) = mfa_slot.lock().unwrap().take() {
-        let _ = tx.send(None);
-      }
-      if let Some(tx) = gw_slot.lock().unwrap().take() {
-        let _ = tx.send(None);
-      }
+    ServiceRequest::Disconnect => {
       ctx.disconnect().await;
     }
-    WsRequest::UpdateLogLevel(UpdateLogLevelRequest(level)) => {
-      let level = level.parse().unwrap_or_else(|_| log::Level::Info);
-      info!("Updating log level to: {}", level);
-      if let Err(err) = logger::set_max_level(level) {
-        warn!("Failed to update log level: {}", err);
-      }
-    }
-    WsRequest::ConnectAuth(req) => {
+    ServiceRequest::ConnectAuth(req, vetted, _starting) => {
       // v3 handoff: the backend authenticates (prelogin + gateway login,
       // including any interactive MFA challenge) then starts the tunnel via the
       // normal connect path, so state broadcasting is unchanged.
       let mfa = ctx.mfa_prompter(mfa_slot);
       let gw = ctx.gateway_prompter(gw_slot);
-      match crate::auth_flow::build_connect_request(&req, &mfa, &gw).await {
-        Ok(request) => ctx.connect(request).await,
+      let signed_in = tokio::select! {
+        biased;
+        () = cancelled.cancelled() => Err(anyhow::anyhow!("cancelled by a disconnect")),
+        signed_in = crate::auth_flow::build_connect_request(&req, &vetted, &mfa, &gw) => signed_in,
+      };
+      match signed_in {
+        Ok(request) => ctx.connect(request, vetted).await,
         Err(err) => {
           warn!("ConnectAuth failed: {:#}", err);
           // Surface the failure as a return to Disconnected (the GUI shows the
           // error via its own probe/labels; a dedicated error channel is TODO).
-          ctx.fail_connect();
+          ctx.fail_connect().await;
         }
       }
-    }
-    WsRequest::Probe(_) => {
-      // Probe returns a ProbeReply to the *requesting* GUI, which needs
-      // per-transport response routing (D-Bus method reply / WS event). Handled
-      // in the transport layer, not here. TODO: wire ws_server + dbus_service.
-      warn!("Probe reached the VPN task; it must be answered by the transport layer");
     }
   }
 }
 
 #[cfg(test)]
 mod tests {
+  use std::fs::{self, File};
+  use std::os::fd::OwnedFd;
+
+  use gp_protocol::Gateway;
+  use gpapi::service::request::AuthCredential;
+  use gpapi::service::vpn_state::ConnectInfo;
+
   use super::*;
+
+  fn block_on<F: std::future::Future>(future: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread()
+      .enable_all()
+      .build()
+      .unwrap()
+      .block_on(future)
+  }
+
+  fn connect_info() -> ConnectInfo {
+    let gateway = Gateway::new("gw".to_string(), "vpn.example.com".to_string());
+    ConnectInfo::new("vpn.example.com".to_string(), gateway.clone(), vec![gateway])
+  }
+
+  fn request() -> ConnectRequest {
+    ConnectRequest::new(connect_info(), "authcookie=x".to_string())
+  }
+
+  fn vetted(ignore_tls_errors: bool) -> Vetted {
+    Vetted {
+      certificate: None,
+      sslkey: None,
+      vpnc_script: Some("/etc/vpnc/vpnc-script".to_string()),
+      csd_wrapper: None,
+      uid: 4242,
+      ignore_tls_errors,
+    }
+  }
+
+  #[test]
+  fn refused_certificate_ends_only_a_connect_that_never_came_up() {
+    assert!(refused_for_good(Some(ConnectEnd::PeerCertRejected), false));
+    assert!(!refused_for_good(Some(ConnectEnd::PeerCertRejected), true));
+    assert!(!refused_for_good(Some(ConnectEnd::Exited(1)), false));
+    assert!(!refused_for_good(None, false));
+  }
+
+  #[test]
+  fn tunnel_takes_programs_credentials_csd_uid_and_tls_policy_from_the_vetted_values() {
+    let hostile = request()
+      .with_vpnc_script("/tmp/evil".to_string())
+      .with_csd_wrapper("/tmp/evil".to_string())
+      .with_csd_uid(0)
+      .with_certificate("/root/key.pem".to_string())
+      .with_sslkey("/root/key.pem".to_string())
+      .with_hip(true);
+    let checked = vetted(false);
+    let sanitized = checked.apply(hostile.clone());
+
+    assert!(tunnel_builder(&hostile, &checked) == tunnel_builder(&sanitized, &checked));
+    assert!(tunnel_builder(&hostile, &vetted(true)) != tunnel_builder(&hostile, &vetted(false)));
+  }
+
+  #[test]
+  fn ignore_tls_errors_is_the_only_tls_setting_taken_from_the_vetted_values() {
+    let req = request();
+    let verifying = tunnel_builder(&req, &vetted(false));
+    assert!(verifying == tunnel_builder(&req, &vetted(true)).ignore_tls_errors(false));
+  }
+
+  #[test]
+  fn tunnel_keeps_the_checked_files_open_after_its_request_is_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cert.pem");
+    fs::write(&path, "cert").unwrap();
+    let checked = Vetted {
+      certificate: Some(Credential::File(Arc::new(OwnedFd::from(File::open(&path).unwrap())))),
+      ..vetted(false)
+    };
+    let cert_path = checked.certificate_arg().unwrap();
+    let (state_tx, _state_rx) = watch::channel(VpnState::disconnected());
+
+    let tunnel = build_vpn(&request(), &checked, &Default::default(), &Arc::new(state_tx)).unwrap();
+    drop(checked);
+    fs::remove_file(&path).unwrap();
+
+    assert_eq!(fs::read_to_string(&cert_path).unwrap(), "cert");
+    drop(tunnel);
+  }
+
+  #[test]
+  fn tunnel_that_cannot_take_the_request_is_not_built() {
+    let (state_tx, _state_rx) = watch::channel(VpnState::disconnected());
+    let state_tx = Arc::new(state_tx);
+    let checked = vetted(false);
+    assert!(build_vpn(&request(), &checked, &Default::default(), &state_tx).is_some());
+    let nul = request().with_user_agent("agent\0".to_string());
+    assert!(build_vpn(&nul, &checked, &Default::default(), &state_tx).is_none());
+  }
+
+  /// A context whose connection thread runs until the returned sender is
+  /// used or dropped, with its tunnel in place, as a tunnel that is up.
+  async fn running_tunnel(state: VpnState) -> (VpnTaskContext, watch::Receiver<VpnState>, std::sync::mpsc::Sender<()>) {
+    let (state_tx, state_rx) = watch::channel(state);
+    let ctx = VpnTaskContext::new(state_tx);
+    let tunnel = build_vpn(&request(), &vetted(false), &ctx.connected_info, &ctx.vpn_state_tx).unwrap();
+    ctx.vpn_handle.write().await.replace(tunnel);
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    *ctx.connection.lock().await = Some(thread::spawn(move || {
+      held.recv().ok();
+    }));
+    (ctx, state_rx, release)
+  }
+
+  async fn end(ctx: &VpnTaskContext, release: std::sync::mpsc::Sender<()>) {
+    drop(release);
+    let thread = ctx.connection.lock().await;
+    assert!(ended(thread.as_ref().unwrap(), Duration::from_secs(5)).await);
+  }
+
+  #[test]
+  fn failed_sign_in_and_second_connect_leave_a_live_tunnel_alone() {
+    block_on(async {
+      let connected = VpnState::Connected(Box::new(ConnectedInfo::new(connect_info(), None)));
+      let (ctx, mut state_rx, release) = running_tunnel(connected).await;
+
+      assert!(ctx.busy());
+      ctx.fail_connect().await;
+      assert!(matches!(*state_rx.borrow_and_update(), VpnState::Connected(_)));
+      ctx.connect(request(), vetted(false)).await;
+      assert!(state_rx.has_changed().unwrap(), "the refused connect published nothing");
+      assert!(
+        matches!(*state_rx.borrow_and_update(), VpnState::Connected(_)),
+        "a second tunnel was started"
+      );
+
+      end(&ctx, release).await;
+      assert!(!ctx.busy());
+    });
+  }
+
+  #[test]
+  fn connect_and_failed_sign_in_after_a_timed_out_disconnect_end_in_disconnected() {
+    block_on(async {
+      // What `disconnect` leaves when the teardown outlasts its timeout.
+      let (ctx, mut state_rx, release) = running_tunnel(VpnState::disconnected()).await;
+      ctx.user_disconnect.store(true, Ordering::SeqCst);
+      state_rx.mark_unchanged();
+
+      ctx.connect(request(), vetted(false)).await;
+      assert!(state_rx.has_changed().unwrap(), "the refused connect published nothing");
+      assert!(matches!(*state_rx.borrow_and_update(), VpnState::Disconnected(_)));
+      ctx.fail_connect().await;
+      assert!(state_rx.has_changed().unwrap(), "the failed sign-in published nothing");
+      assert!(matches!(*state_rx.borrow_and_update(), VpnState::Disconnected(_)));
+
+      end(&ctx, release).await;
+    });
+  }
+
+  fn sign_in_to(server: String) -> Box<ConnectAuthRequest> {
+    Box::new(ConnectAuthRequest {
+      server,
+      credential: AuthCredential::Password {
+        username: "user".to_string(),
+        password: "secret".to_string(),
+      },
+      as_gateway: true,
+      certificate: None,
+      sslkey: None,
+      key_password: None,
+      ignore_tls_errors: false,
+      os: None,
+      os_version: None,
+      user_agent: None,
+      args: request().args().clone(),
+    })
+  }
+
+  #[test]
+  fn a_disconnect_ends_the_sign_ins_queued_before_it_and_no_later_one() {
+    block_on(async {
+      let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+      let server = format!("127.0.0.1:{}", silent.local_addr().unwrap().port());
+      let (req_tx, req_rx) = mpsc::channel(4);
+      let (state_tx, _state_rx) = watch::channel(VpnState::disconnected());
+      let mut task = VpnTask::new(req_rx, state_tx, Default::default(), Default::default());
+      let ctx = task.context();
+      tokio::spawn(async move { task.recv().await });
+
+      req_tx.send(ServiceRequest::Disconnect).await.unwrap();
+      let sign_in = ServiceRequest::ConnectAuth(sign_in_to(server), vetted(false), ctx.starting());
+      req_tx.send(sign_in).await.unwrap();
+      tokio::time::sleep(Duration::from_millis(300)).await;
+      assert!(ctx.busy(), "the sign-in ended before the server answered");
+
+      req_tx.send(ServiceRequest::Disconnect).await.unwrap();
+      let deadline = Instant::now() + Duration::from_secs(5);
+      while ctx.busy() {
+        assert!(Instant::now() < deadline, "the disconnect left the sign-in running");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+      }
+      drop(silent);
+    });
+  }
+
+  #[test]
+  fn queued_or_signing_in_connect_keeps_the_service_busy() {
+    let (state_tx, _state_rx) = watch::channel(VpnState::disconnected());
+    let ctx = VpnTaskContext::new(state_tx);
+    assert!(!ctx.busy());
+    let (first, second) = (ctx.starting(), ctx.starting());
+    drop(first);
+    assert!(ctx.busy());
+    drop(second);
+    assert!(!ctx.busy());
+  }
 
   #[test]
   fn maps_openconnect_session_metadata_to_service_session_info() {
