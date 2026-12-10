@@ -8,7 +8,7 @@ license.workspace = true
 
 [dependencies]
 common = { path = "../../crates/common" }
-gpapi = { path = "../../crates/gpapi", features = ["clap"] }
+gpapi = { path = "../../crates/gpapi", features = ["clap", "logger"] }
 
 auth = { path = "../../crates/auth", features = ["browser-auth"] }
 

@@ -1,6 +1,5 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use common::constants::GP_CLIENT_VERSION;
 use gpapi::{
   gateway::{SessionContext, SessionExtensionAuth, extend_session},
   gp_params::ClientOs,
@@ -24,7 +23,7 @@ pub(crate) struct SessionContextInput {
   pub(crate) user_agent: String,
   pub(crate) os: ClientOs,
   pub(crate) os_version: String,
-  pub(crate) client_version: Option<String>,
+  pub(crate) client_version: String,
   pub(crate) certificate: Option<String>,
   pub(crate) sslkey: Option<String>,
   pub(crate) key_password: Option<String>,
@@ -37,9 +36,7 @@ pub(crate) fn build_session_context(input: SessionContextInput) -> SessionContex
     .with_user_agent(Some(input.user_agent))
     .with_os(Some(input.os))
     .with_os_version(Some(input.os_version))
-    .with_client_version(Some(
-      input.client_version.unwrap_or_else(|| GP_CLIENT_VERSION.to_string()),
-    ))
+    .with_client_version(Some(input.client_version))
     .with_certificate(input.certificate)
     .with_sslkey(input.sslkey)
     .with_key_password(input.key_password)
@@ -187,7 +184,7 @@ mod tests {
       user_agent: "UA".to_string(),
       os: ClientOs::Mac,
       os_version: "macOS 15.0".to_string(),
-      client_version: Some("6.3.1-12".to_string()),
+      client_version: "6.3.1-12".to_string(),
       certificate: Some("/tmp/client.pem".to_string()),
       sslkey: Some("/tmp/client.key".to_string()),
       key_password: Some("secret".to_string()),

@@ -10,6 +10,7 @@ pub struct HipLauncher<'a> {
   md5: Option<&'a str>,
   client_os: Option<&'a str>,
   client_version: Option<&'a str>,
+  host_id: Option<&'a str>,
 }
 
 impl<'a> HipLauncher<'a> {
@@ -21,6 +22,7 @@ impl<'a> HipLauncher<'a> {
       md5: None,
       client_os: None,
       client_version: None,
+      host_id: None,
     }
   }
 
@@ -49,6 +51,11 @@ impl<'a> HipLauncher<'a> {
     self
   }
 
+  pub fn host_id(mut self, host_id: &'a str) -> Self {
+    self.host_id = Some(host_id);
+    self
+  }
+
   pub async fn launch(&self) -> anyhow::Result<String> {
     let mut cmd = Command::new(self.program);
 
@@ -66,6 +73,10 @@ impl<'a> HipLauncher<'a> {
 
     if let Some(client_os) = self.client_os {
       cmd.arg("--client-os").arg(client_os);
+    }
+
+    if let Some(host_id) = self.host_id {
+      cmd.arg("--host-id").arg(host_id);
     }
 
     if let Some(client_version) = self.client_version {

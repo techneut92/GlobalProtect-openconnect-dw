@@ -1,8 +1,42 @@
-use std::sync::RwLock;
+use std::{
+  borrow::Cow,
+  sync::{LazyLock, RwLock},
+};
 
 use redact_engine::{Pattern, Redaction as RedactEngine};
-use regex::Regex;
+use regex::{Captures, Regex};
 use url::{Url, form_urlencoded};
+use xmltree::{Element, EmitterConfig, XMLNode};
+
+const MASK: &str = "[**********]";
+
+/// The form and query parameters that carry a sign-in secret or the user name.
+static SECRET_PARAM: LazyLock<Regex> = LazyLock::new(|| {
+  Regex::new(
+    r"(^|[?&\s\x22'(,])(portal-prelogonuserauthcookie|portal-userauthcookie|prelogin-cookie|authcookie|passwd|token|user)=([^&;\s\x22'<>]*)",
+  )
+  .unwrap()
+});
+
+/// The same values as XML elements, as in a login or config response.
+static SECRET_ELEMENT: LazyLock<Regex> = LazyLock::new(|| {
+  Regex::new(
+    r"(?s)(<(?:portal-prelogonuserauthcookie|portal-userauthcookie|prelogin-cookie|authcookie|token|user|saml-username|username)>)(<!\[CDATA\[.*?\]\]>|[^<]*)",
+  )
+  .unwrap()
+});
+
+/// The same values in the JSON of a SAML result or a cached cookie.
+static SECRET_JSON: LazyLock<Regex> = LazyLock::new(|| {
+  Regex::new(
+    r#"("(?:preloginCookie|portalUserauthcookie|userAuthCookie|prelogonUserAuthCookie|token|username)"\s*:\s*")([^"]*)"#,
+  )
+  .unwrap()
+});
+
+/// openconnect logs the whole getconfig answer at debug level after this
+/// line, ESP session keys included.
+const GETCONFIG_DUMP: &str = "getconfig.esp response:";
 
 pub struct Redaction {
   redact_engine: RwLock<Option<RedactEngine>>,
@@ -16,7 +50,7 @@ impl Default for Redaction {
 
 impl Redaction {
   pub fn new() -> Self {
-    let redact_engine = RedactEngine::custom("[**********]")
+    let redact_engine = RedactEngine::custom(MASK)
       .add_pattern(Pattern {
         test: Regex::new("(((25[0-5]|(2[0-4]|1\\d|[1-9]|)\\d)\\.?\\b){4})").unwrap(),
         group: 1,
@@ -68,14 +102,183 @@ impl Redaction {
   }
 
   pub fn redact_str(&self, text: &str) -> String {
+    let text = redact_secrets(text);
     self
       .redact_engine
       .read()
       .expect("Failed to acquire read lock on redact engine")
       .as_ref()
       .expect("Failed to get redact engine")
-      .redact_str(text)
+      .redact_str(&text)
   }
+}
+
+/// Mask the sign-in cookies, the CAS token, the password and the user name
+/// wherever a log line carries them: as form or query parameters, XML
+/// elements or JSON fields, and in openconnect's dump of the getconfig answer.
+/// Positional, so a short value never masks the wrong part of the line.
+pub fn redact_secrets(text: &str) -> Cow<'_, str> {
+  let mut text = Cow::Borrowed(text);
+  if let Some(pos) = text.find(GETCONFIG_DUMP) {
+    let (head, body) = text.split_at(pos + GETCONFIG_DUMP.len());
+    text = Cow::Owned(format!("{head}\n{}", redact_xml(body.trim().as_bytes())));
+  }
+  for (pattern, group) in [(&*SECRET_PARAM, 3), (&*SECRET_ELEMENT, 2), (&*SECRET_JSON, 2)] {
+    if pattern.is_match(&text) {
+      let replaced = pattern.replace_all(&text, |caps: &Captures| mask_group(caps, group));
+      text = Cow::Owned(replaced.into_owned());
+    }
+  }
+  text
+}
+
+fn mask_group(caps: &Captures, group: usize) -> String {
+  let whole = caps.get(0).expect("a match has group 0");
+  let value = caps.get(group).expect("the secret group always takes part");
+  let start = value.start() - whole.start();
+  let end = value.end() - whole.start();
+  let whole = whole.as_str();
+  if value.as_str().is_empty() {
+    return whole.to_string();
+  }
+  format!("{}{MASK}{}", &whole[..start], &whole[end..])
+}
+
+const XML_REDACTED: &str = "[redacted]";
+const MAX_XML_BYTES: usize = 1024 * 1024;
+
+/// A portal or gateway response as it may be logged: the text of every element
+/// that holds a cookie, token, password, key, SAML message, challenge or user
+/// name replaced, and the queries of URLs dropped. Anything that is not one
+/// well-formed XML document is left out whole.
+pub fn redact_xml(body: &[u8]) -> String {
+  if body.len() > MAX_XML_BYTES {
+    return "[XML omitted: exceeds 1 MiB]".into();
+  }
+  let Ok(text) = std::str::from_utf8(body) else {
+    return "[XML omitted: invalid UTF-8]".into();
+  };
+  if text.to_ascii_lowercase().contains("<!doctype") {
+    return "[XML omitted: DTD]".into();
+  }
+  let Ok(nodes) = Element::parse_all(body) else {
+    return "[XML omitted: malformed or non-XML response]".into();
+  };
+  let mut roots = nodes.into_iter().filter_map(|node| match node {
+    XMLNode::Element(element) => Some(element),
+    _ => None,
+  });
+  let Some(mut root) = roots.next() else {
+    return "[XML omitted: no document element]".into();
+  };
+  if roots.next().is_some() || root.name.eq_ignore_ascii_case("html") {
+    return "[XML omitted: unsupported response document]".into();
+  }
+  redact_element(&mut root);
+  let mut output = Vec::new();
+  let config = EmitterConfig::new()
+    .perform_indent(true)
+    .write_document_declaration(false);
+  if root.write_with_config(&mut output, config).is_err() {
+    return "[XML omitted: serialization failed]".into();
+  }
+  String::from_utf8(output).unwrap_or_else(|_| "[XML omitted: serialization failed]".into())
+}
+
+fn sensitive_name(name: &str) -> bool {
+  let name: String = name
+    .chars()
+    .filter(char::is_ascii_alphanumeric)
+    .map(|c| c.to_ascii_lowercase())
+    .collect();
+  if name.ends_with("label") {
+    return false;
+  }
+  name.contains("cookie")
+    || name.contains("token")
+    || name.contains("password")
+    || name.contains("passphrase")
+    || name.contains("secret")
+    || name.starts_with("ekey")
+    || name.starts_with("akey")
+    || matches!(
+      name.as_str(),
+      "argument"
+        | "samlrequest"
+        | "samlresponse"
+        | "samlrequestid"
+        | "samlusername"
+        | "assertion"
+        | "encryptedassertion"
+        | "authnrequest"
+        | "challenge"
+        | "privatekey"
+        | "encryptionkey"
+        | "enckey"
+        | "hskey"
+        | "enchskey"
+        | "tunnelopaque"
+        | "nonce"
+        | "user"
+        | "username"
+        | "ccusername"
+        | "credential"
+    )
+}
+
+fn redact_element(element: &mut Element) {
+  let named_secret = matches!(element.name.as_str(), "field" | "param" | "property" | "setting")
+    && ["name", "key"]
+      .iter()
+      .any(|name| element.attributes.get(*name).is_some_and(|value| sensitive_name(value)));
+  let secret = sensitive_name(&element.name) || named_secret;
+  for (name, value) in &mut element.attributes {
+    if sensitive_name(name) || (secret && !(named_secret && matches!(name.as_str(), "name" | "key"))) {
+      *value = XML_REDACTED.into();
+    } else {
+      *value = redact_url(value);
+    }
+  }
+  if secret {
+    element.children = vec![XMLNode::Text(XML_REDACTED.into())];
+    return;
+  }
+  element
+    .children
+    .retain(|node| matches!(node, XMLNode::Element(_) | XMLNode::Text(_) | XMLNode::CData(_)));
+  for node in &mut element.children {
+    match node {
+      XMLNode::Element(child) => redact_element(child),
+      XMLNode::Text(value) | XMLNode::CData(value) => *value = redact_url(value),
+      _ => {}
+    }
+  }
+}
+
+fn redact_url(value: &str) -> String {
+  let Ok(mut url) = Url::parse(value) else {
+    return value.into();
+  };
+  if !matches!(url.scheme(), "http" | "https") {
+    return value.into();
+  }
+  if !url.username().is_empty() {
+    let _ = url.set_username(XML_REDACTED);
+  }
+  if url.password().is_some() {
+    let _ = url.set_password(Some(XML_REDACTED));
+  }
+  if url.query().is_some() {
+    let pairs: Vec<_> = url
+      .query_pairs()
+      .map(|(name, _)| (name.into_owned(), XML_REDACTED))
+      .collect();
+    url.query_pairs_mut().clear().extend_pairs(pairs);
+  }
+  if url.fragment().is_some() {
+    url.set_fragment(Some(XML_REDACTED));
+  }
+  url.to_string()
 }
 
 /// Redact a value by replacing all but the first and last character with asterisks,
@@ -305,5 +508,114 @@ mod tests {
 
     let uri = "https://[2001:db8::1]:8080/baz?qux=quux";
     assert_eq!(redact_uri(uri), "https://[**********]/baz?qux=q**********x");
+  }
+
+  #[test]
+  fn sign_in_parameters_are_masked_where_they_stand() {
+    let line = "POST body: user=al&passwd=x&prelogin-cookie=PC&portal-userauthcookie=empty&token=CAS1 \
+      Cookie: authcookie=AC; portal-prelogonuserauthcookie=PP";
+    assert_eq!(
+      redact_secrets(line),
+      "POST body: user=[**********]&passwd=[**********]&prelogin-cookie=[**********]&portal-userauthcookie=[**********]\
+&token=[**********] Cookie: authcookie=[**********]; portal-prelogonuserauthcookie=[**********]"
+    );
+
+    let short = "https://gw.example.test/ssl-vpn/login.esp?user=a&clientos=a";
+    assert_eq!(
+      redact_secrets(short),
+      "https://gw.example.test/ssl-vpn/login.esp?user=[**********]&clientos=a"
+    );
+  }
+
+  #[test]
+  fn names_that_only_end_in_a_secret_name_are_kept() {
+    for line in [
+      "clientgpversion=6.3.0&user-agent=PAN",
+      "Using client certificate 'pkcs11:token=PIV;id=%03'",
+      "pkcs11:id=%03;token=PIV",
+      "csrf_token=1&x-user=2",
+      "user=",
+    ] {
+      assert_eq!(redact_secrets(line), line);
+    }
+  }
+
+  #[test]
+  fn xml_and_json_secrets_are_masked() {
+    let xml = "<prelogin-response><saml-username><![CDATA[alice@corp]]></saml-username>\
+      <prelogin-cookie>PC</prelogin-cookie><region>NL</region></prelogin-response>";
+    assert_eq!(
+      redact_secrets(xml),
+      "<prelogin-response><saml-username>[**********]</saml-username>\
+      <prelogin-cookie>[**********]</prelogin-cookie><region>NL</region></prelogin-response>"
+    );
+
+    let json = r#"{"username": "alice", "preloginCookie":"PC", "token":"", "server":"vpn"}"#;
+    assert_eq!(
+      redact_secrets(json),
+      r#"{"username": "[**********]", "preloginCookie":"[**********]", "token":"", "server":"vpn"}"#
+    );
+  }
+
+  #[test]
+  fn the_getconfig_dump_is_redacted_as_xml() {
+    let line = "GlobalProtect getconfig.esp response:\n<response><user>alice</user>\
+      <ip-address>10.0.0.5</ip-address><ekey-v2>0011</ekey-v2></response>";
+    let redacted = redact_secrets(line);
+    assert!(redacted.starts_with("GlobalProtect getconfig.esp response:\n<response>"));
+    assert!(!redacted.contains("alice") && !redacted.contains("0011"), "{redacted}");
+    assert!(redacted.contains("<ip-address>10.0.0.5</ip-address>"), "{redacted}");
+
+    let redaction = Redaction::new();
+    assert!(!redaction.redact_str(line).contains("10.0.0.5"));
+  }
+
+  #[test]
+  fn redact_xml_masks_secret_elements_attributes_and_url_queries() {
+    let body = br#"<?xml version="1.0"?>
+<policy>
+  <portal-userauthcookie>PUC</portal-userauthcookie>
+  <saml-request>SR</saml-request>
+  <username-label>User</username-label>
+  <param name="clientcert-passphrase">hunter2</param>
+  <gateway url="https://u:p@gw.example.test/a?portal=1&amp;tok=2#f" token="T">GW</gateway>
+  <!-- note -->
+</policy>"#;
+    let redacted = redact_xml(body);
+    for secret in [
+      "PUC", "hunter2", ">T<", "\"T\"", "u:p", "portal=1", "tok=2", "#f", "note",
+    ] {
+      assert!(!redacted.contains(secret), "{secret} in {redacted}");
+    }
+    for kept in [
+      "<username-label>User</username-label>",
+      "name=\"clientcert-passphrase\"",
+      ">GW<",
+      "portal=",
+    ] {
+      assert!(redacted.contains(kept), "{kept} missing in {redacted}");
+    }
+  }
+
+  #[test]
+  fn redact_xml_leaves_out_what_is_not_one_xml_document() {
+    for (body, reason) in [
+      ("<!DOCTYPE x [<!ENTITY e \"v\">]><x>&e;</x>", "DTD"),
+      ("<a><b></a>", "malformed"),
+      ("<html><body>Sign in</body></html>", "unsupported"),
+      ("<a/><b/>", ""),
+      ("plain text", ""),
+    ] {
+      let redacted = redact_xml(body.as_bytes());
+      assert!(
+        redacted.starts_with("[XML omitted: ") && redacted.contains(reason),
+        "{redacted}"
+      );
+    }
+    assert_eq!(redact_xml(b"\xff\xfe<a/>"), "[XML omitted: invalid UTF-8]");
+    assert_eq!(
+      redact_xml(&vec![b' '; MAX_XML_BYTES + 1]),
+      "[XML omitted: exceeds 1 MiB]"
+    );
   }
 }

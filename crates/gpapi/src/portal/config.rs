@@ -9,9 +9,9 @@ use xmltree::Element;
 use crate::{
   credential::{AuthCookieCredential, Credential},
   error::{PortalError, request_error},
-  gateway::{Gateway, parse_gateways, parse_mfa},
+  gateway::{Gateway, GatewayLoginContext, GatewaySelection, parse_gateways, parse_mfa},
   gp_params::GpParams,
-  utils::{normalize_server, parse_gp_response, remove_url_scheme, xml::ElementExt},
+  utils::{normalize_server, parse_gp_response, redact::redact_xml, remove_url_scheme, xml::ElementExt},
 };
 
 #[derive(Debug, Serialize, Type)]
@@ -37,6 +37,12 @@ pub struct PortalConfig {
    * Whether the portal policy allows extending the gateway session.
    */
   allow_extend_session: Option<bool>,
+  /// Whether the gateways come from the internal list.
+  internal_gateways: bool,
+  /// `<default-browser>yes`: the portal lets its gateways use the system
+  /// browser for SAML.
+  default_browser: bool,
+  connect_method: Option<String>,
 }
 
 impl PortalConfig {
@@ -66,6 +72,35 @@ impl PortalConfig {
 
   pub fn allow_extend_session(&self) -> Option<bool> {
     self.allow_extend_session
+  }
+
+  pub fn default_browser(&self) -> bool {
+    self.default_browser
+  }
+
+  pub fn connect_method(&self) -> Option<&str> {
+    self.connect_method.as_deref()
+  }
+
+  /// Whether a gateway prelogin may ask for the system browser: the portal
+  /// allows it, or the user asked for it.
+  pub fn gateway_browser_allowed(&self, external_browser_requested: bool) -> bool {
+    self.default_browser || external_browser_requested
+  }
+
+  /// The portal's cookies for a gateway login, carrying the password the user
+  /// typed for the portal, in memory only, for a gateway that asks again.
+  pub fn gateway_credential(&self) -> Credential {
+    let auth_cookie = match self.config_cred.password() {
+      Some(password) => self.auth_cookie.clone().with_password(password),
+      None => self.auth_cookie.clone(),
+    };
+    Credential::AuthCookie(auth_cookie)
+  }
+
+  /// The portal facts a login to one of its gateways reports.
+  pub fn gateway_login_context(&self, gateway: &Gateway, selection: GatewaySelection) -> GatewayLoginContext {
+    GatewayLoginContext::new(gateway, self.internal_gateways, selection, self.connect_method.clone())
   }
 
   /// In-place sort the gateways by region
@@ -131,12 +166,12 @@ pub async fn retrieve_config(
   let url = format!("{}/global-protect/getconfig.esp", portal);
   let client = Client::try_from(gp_params)?;
 
-  let mut params = cred.to_params();
-  let extra_params = gp_params.to_params();
-
-  params.extend(extra_params);
-  params.insert("server", &server);
-  params.insert("host", &server);
+  let mut params = cred.to_params(gp_params);
+  params.extend(gp_params.login_params());
+  params.push(("host-id", gp_params.host_id().to_string()));
+  gp_params.apply_otp(&mut params);
+  params.push(("server", server.to_string()));
+  params.push(("host", server.to_string()));
 
   info!("Retrieve the portal config, user_agent: {}", gp_params.user_agent());
 
@@ -172,7 +207,7 @@ pub async fn retrieve_config(
     return Ok(PortalConfigResult::Mfa(message, input_str));
   }
 
-  debug!("Portal config response: {}", res_xml);
+  debug!("Portal config response: {}", redact_xml(res_xml.as_bytes()));
   let root = Element::parse(res_xml.as_bytes()).map_err(|e| PortalError::ConfigError(e.to_string()))?;
 
   let mut ihd_enabled = false;
@@ -182,9 +217,9 @@ pub async fn retrieve_config(
     prefer_internal = internal_host_detect(ihd_node)
   }
 
-  let mut gateways = parse_gateways(&root, prefer_internal).unwrap_or_else(|| {
+  let (mut gateways, internal_gateways) = parse_gateways(&root, prefer_internal).unwrap_or_else(|| {
     info!("No gateways found in portal config");
-    vec![]
+    (vec![], false)
   });
 
   let user_auth_cookie = root.descendant_text("portal-userauthcookie").unwrap_or_default();
@@ -200,6 +235,11 @@ pub async fn retrieve_config(
   let version = root.descendant_text("version").map(|s| s.to_string());
   info!("Detected portal version: {:?}", version);
   let allow_extend_session = parse_allow_extend_session(&root);
+  let default_browser = parse_yes(&root, "default-browser");
+  let connect_method = root
+    .descendant_text("connect-method")
+    .map(|value| value.trim().to_string())
+    .filter(|value| !value.is_empty());
 
   Ok(PortalConfigResult::Config(Box::new(PortalConfig {
     portal: server.to_string(),
@@ -210,7 +250,16 @@ pub async fn retrieve_config(
     internal_host_detection: if ihd_enabled { Some(prefer_internal) } else { None },
     version,
     allow_extend_session,
+    internal_gateways,
+    default_browser,
+    connect_method,
   })))
+}
+
+fn parse_yes(root: &Element, name: &str) -> bool {
+  root
+    .descendant_text(name)
+    .is_some_and(|value| value.trim().eq_ignore_ascii_case("yes"))
 }
 
 fn parse_allow_extend_session(root: &Element) -> Option<bool> {
@@ -283,6 +332,18 @@ mod tests {
     let root = parse_xml("<response></response>");
 
     assert_eq!(parse_allow_extend_session(&root), None);
+  }
+
+  #[test]
+  fn parses_default_browser_only_when_yes() {
+    for (xml, expected) in [
+      ("<policy><default-browser>yes</default-browser></policy>", true),
+      ("<policy><default-browser> YES </default-browser></policy>", true),
+      ("<policy><default-browser>no</default-browser></policy>", false),
+      ("<policy></policy>", false),
+    ] {
+      assert_eq!(parse_yes(&parse_xml(xml), "default-browser"), expected, "{xml}");
+    }
   }
 
   #[test]

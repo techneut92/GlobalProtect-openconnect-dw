@@ -3,11 +3,13 @@ use std::fmt::Display;
 use serde::{Deserialize, Serialize};
 use specta::Type;
 
+mod authentication;
 pub mod hip;
 mod login;
 mod parse_gateways;
 pub mod session;
 
+pub use authentication::*;
 pub use login::*;
 pub(crate) use parse_gateways::*;
 pub use session::*;
