@@ -71,6 +71,15 @@
   `PriorityRule`, `ClientOs`, `SessionInfo`, `SessionWarning` and
   `format_duration_secs`) instead of re-exporting them from gp-protocol, and no
   longer depends on gp-protocol.
+- **TLS errors say what went wrong.** When the TLS connection to a portal or
+  gateway fails, the error now says whether the server's certificate has
+  expired, is not valid yet, was issued by an untrusted authority or for
+  another host, whether the server requires a client certificate or did not
+  accept the configured one, or whether no secure connection could be agreed
+  on. `gpclient` and `gpauth` suggest `--ignore-tls-errors` only when the
+  server's certificate was refused. GP Client 1.6.1 now also shows its client
+  certificate hint when the server's TLS alert says a certificate is
+  required.
 
 ### Removed
 
@@ -114,6 +123,15 @@
   backend's logger and could wait forever for a lock that another thread held
   at that moment. The connection then hung with it, and a disconnect could not
   end it. That process now writes to its own error output.
+- **Smart-card errors say what went wrong.** A smart-card sign-in that fails
+  now says whether the PIN was incorrect, locked or rejected, whether the card
+  was removed, or whether it could not be read, instead of a generic login
+  failure. `gpclient` and the backend no longer try a PIN the card refused a
+  second time in the same connect; cards lock after a few wrong PINs. The
+  error for a missing PIN names `gpclient`'s `--key-password` option. When no
+  smart-card module could be loaded, the next sign-in tries again, so a
+  module installed after the backend started works without restarting it.
+  The module stays loaded while the backend runs, as the tunnel uses it too.
 
 ## 1.6.1 - 2026-12-04
 

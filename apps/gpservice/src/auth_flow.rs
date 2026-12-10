@@ -15,6 +15,7 @@ use gp_protocol::v5::{
 use gpapi::{
   auth::SamlAuthData,
   credential::{Credential, PasswordCredential},
+  error::{ServerTlsErrorKind, TokenError},
   gateway::{Gateway, GatewayLogin, gateway_login},
   gp_params::{ClientOs, GpParams},
   portal::{PortalConfig, PortalConfigResult, Prelogin, prelogin, retrieve_config},
@@ -353,7 +354,10 @@ async fn prelogin_reply(req: &ProbeRequest, vetted: &Vetted) -> ProbeReply {
     },
     Err(err) => {
       let message = err.to_string();
-      let cert_needed = message.to_lowercase().contains("certificate");
+      let cert_needed = match ServerTlsErrorKind::from_error(&err) {
+        Some(kind) => kind == ServerTlsErrorKind::ClientCertificateRequired,
+        None => message.to_lowercase().contains("certificate"),
+      };
       ProbeReply::Error { message, cert_needed }
     }
   }
@@ -477,12 +481,13 @@ async fn connect_via_portal(
   info!("Retrieving portal config for {}", req.server);
 
   // Region drives gateway preference; best-effort (an empty region falls back
-  // to the lowest-priority gateway).
-  let region = prelogin(&req.server, portal_params)
-    .await
-    .ok()
-    .map(|p| p.region().to_string())
-    .unwrap_or_default();
+  // to the lowest-priority gateway). A smart-card error ends the connect: the
+  // config retrieval would try a PIN the card refused again.
+  let region = match prelogin(&req.server, portal_params).await {
+    Ok(prelogin) => prelogin.region().to_string(),
+    Err(err) if TokenError::from_error(&err).is_some() => return Err(err),
+    Err(_) => String::new(),
+  };
 
   let mut portal_config = retrieve_config_mfa(&req.server, cred, portal_params, mfa).await?;
 

@@ -1,5 +1,11 @@
 use thiserror::Error;
 
+mod server_tls;
+pub(crate) use server_tls::request_error;
+pub use server_tls::{CertificateReason, ServerTlsError, ServerTlsErrorKind, is_legacy_renegotiation};
+
+pub use crate::utils::pkcs11::{TokenError, TokenErrorKind};
+
 #[derive(Error, Debug)]
 pub enum PortalError {
   #[error("Prelogin error: {0}")]
@@ -11,17 +17,18 @@ pub enum PortalError {
   #[error(transparent)]
   NetworkError(#[from] reqwest::Error),
 
+  /// A server certificate the embedded sign-in window or the tunnel refused.
   #[error("TLS error")]
   TlsError,
 }
 
 impl PortalError {
-  pub fn is_legacy_openssl_error(&self) -> bool {
-    format!("{:?}", self).contains("unsafe legacy renegotiation")
-  }
-
-  pub fn is_tls_error(&self) -> bool {
-    matches!(self, PortalError::TlsError) || format!("{:?}", self).contains("certificate verify failed")
+  fn tls_error_kind(&self) -> Option<ServerTlsErrorKind> {
+    match self {
+      Self::NetworkError(error) => server_tls::classify(error, false),
+      Self::TlsError => Some(ServerTlsErrorKind::ServerCertificate(CertificateReason::Invalid)),
+      _ => None,
+    }
   }
 }
 

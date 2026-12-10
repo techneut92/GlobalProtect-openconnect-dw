@@ -108,6 +108,10 @@ impl GpParams {
     self.ignore_tls_errors
   }
 
+  pub(crate) fn has_client_identity(&self) -> bool {
+    self.certificate.is_some()
+  }
+
   pub fn client_os(&self) -> &str {
     self.client_os.as_str()
   }

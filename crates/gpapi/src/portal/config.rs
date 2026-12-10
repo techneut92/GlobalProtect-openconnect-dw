@@ -8,7 +8,7 @@ use xmltree::Element;
 
 use crate::{
   credential::{AuthCookieCredential, Credential},
-  error::PortalError,
+  error::{PortalError, request_error},
   gateway::{Gateway, parse_gateways, parse_mfa},
   gp_params::GpParams,
   utils::{normalize_server, parse_gp_response, remove_url_scheme, xml::ElementExt},
@@ -140,10 +140,12 @@ pub async fn retrieve_config(
 
   info!("Retrieve the portal config, user_agent: {}", gp_params.user_agent());
 
-  let res = client.post(&url).form(&params).send().await.map_err(|e| {
-    warn!("Network error: {:?}", e);
-    anyhow::anyhow!(PortalError::NetworkError(e))
-  })?;
+  let res = client
+    .post(&url)
+    .form(&params)
+    .send()
+    .await
+    .map_err(|e| request_error(&server, e, gp_params.has_client_identity()))?;
 
   let res_xml = parse_gp_response(res).await.or_else(|err| {
     if err.status == StatusCode::NOT_FOUND {
