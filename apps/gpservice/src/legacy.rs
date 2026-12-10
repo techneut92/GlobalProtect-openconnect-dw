@@ -345,6 +345,7 @@ fn said(message: &str, cert_needed: bool) -> FailureKind {
     ),
     ("A secure connection to the server", FailureKind::TlsHandshake),
     ("did not finish within", FailureKind::Network),
+    ("Unsupported SAML binding", FailureKind::Protocol),
     ("Too many probes", FailureKind::Internal),
   ];
   const CERTIFICATE: &[(&str, CertificateReason)] = &[
@@ -917,6 +918,7 @@ mod tests {
       ),
       ("handshake failure", true, FailureKind::ClientCertificateRequired),
       ("Prelogin error: x", false, FailureKind::Protocol),
+      ("Unsupported SAML binding: ARTIFACT", false, FailureKind::Protocol),
       (
         "The probe of vpn.example.com did not finish within 30 seconds",
         false,
