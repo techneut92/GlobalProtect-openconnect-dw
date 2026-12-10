@@ -13,7 +13,7 @@ use gpapi::{
   clap::{ToVerboseArg, args::Os},
   cookie_store,
   credential::{Credential, PasswordCredential},
-  error::PortalError,
+  error::{PortalError, TokenError},
   gateway::{GatewayLogin, SessionExtensionAuth, gateway_login},
   gp_params::{ClientOs, GpParams},
   portal::{PortalConfig, PortalConfigResult, Prelogin, StandardPrelogin, prelogin, retrieve_config},
@@ -320,7 +320,7 @@ impl<'a> ConnectHandler<'a> {
     };
 
     warn!("Failed to connect portal with prelogin: {}", err);
-    if err.root_cause().downcast_ref::<PortalError>().is_some() {
+    if may_fall_back(&err) && err.root_cause().downcast_ref::<PortalError>().is_some() {
       info!("Trying the gateway authentication workflow...");
       self
         .connect_gateway_with_prelogin(server, server, self.args.client_version.as_deref(), false)
@@ -352,6 +352,7 @@ impl<'a> ConnectHandler<'a> {
 
     let login_session = match self.login_gateway(&stored.last_gateway, &cred, &gp_params).await {
       Ok(s) => s,
+      Err(err) if !may_fall_back(&err) => return Some(Err(err)),
       Err(err) => {
         warn!(
           "Cached cookie rejected by gateway {}: {}. Clearing cache and falling back to SAML.",
@@ -430,6 +431,7 @@ impl<'a> ConnectHandler<'a> {
 
     let login_session = match self.login_gateway(gateway, &cred, &gp_params).await {
       Ok(login_session) => login_session,
+      Err(err) if !may_fall_back(&err) => return Err(err),
       Err(err) => {
         info!("Gateway login failed: {}", err);
         let client_version = self.args.client_version.as_deref().or_else(|| portal_config.version());
@@ -812,14 +814,40 @@ fn tunnel_cert_refused(gateway: &str) -> anyhow::Error {
   anyhow::Error::new(TunnelCertRefused(gateway.to_string())).context(PortalError::TlsError)
 }
 
+/// Whether a failed sign-in may fall back to another way in. Not after a
+/// smart-card error: the fallback would use the card again with the same PIN,
+/// and a card locks after a few wrong ones.
+fn may_fall_back(err: &anyhow::Error) -> bool {
+  TokenError::from_error(err).is_none()
+}
+
 #[cfg(test)]
 mod tests {
+  use gpapi::error::{CertificateReason, ServerTlsErrorKind, TokenErrorKind};
+
   use super::*;
+
+  #[test]
+  fn a_smart_card_error_ends_the_connect_instead_of_falling_back() {
+    let pin_incorrect = || TokenError::new(TokenErrorKind::PinIncorrect, "C_Login returned PinIncorrect");
+    for err in [
+      anyhow::Error::new(pin_incorrect()),
+      anyhow::Error::new(PortalError::TlsError).context(pin_incorrect()),
+      anyhow::Error::new(pin_incorrect()).context("gateway login failed"),
+    ] {
+      assert!(!may_fall_back(&err), "{err:?}");
+    }
+    assert!(may_fall_back(&anyhow::anyhow!("the gateway rejected the cookie")));
+    assert!(may_fall_back(&anyhow::Error::new(PortalError::TlsError)));
+  }
 
   #[test]
   fn refused_tunnel_certificate_suggests_ignoring_tls_errors_without_another_login() {
     let err = tunnel_cert_refused("vpn.example.com");
-    assert!(err.downcast_ref::<PortalError>().is_some_and(PortalError::is_tls_error));
+    assert_eq!(
+      ServerTlsErrorKind::from_error(&err),
+      Some(ServerTlsErrorKind::ServerCertificate(CertificateReason::Invalid))
+    );
     assert!(err.root_cause().downcast_ref::<PortalError>().is_none());
     assert!(err.is::<TunnelCertRefused>());
   }

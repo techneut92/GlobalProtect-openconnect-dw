@@ -6,9 +6,9 @@ use specta::Type;
 use xmltree::Element;
 
 use crate::{
-  error::PortalError,
+  error::{PortalError, request_error},
   gp_params::GpParams,
-  utils::{base64, normalize_server, parse_gp_response, xml::ElementExt},
+  utils::{base64, normalize_server, parse_gp_response, remove_url_scheme, xml::ElementExt},
 };
 
 const REQUIRED_PARAMS: [&str; 8] = [
@@ -116,10 +116,12 @@ pub async fn prelogin(portal: &str, gp_params: &GpParams) -> anyhow::Result<Prel
 
   let client = Client::try_from(gp_params)?;
 
-  let res = client.post(&prelogin_url).form(&params).send().await.map_err(|e| {
-    warn!("Network error: {:?}", e);
-    anyhow::anyhow!(PortalError::NetworkError(e))
-  })?;
+  let res = client
+    .post(&prelogin_url)
+    .form(&params)
+    .send()
+    .await
+    .map_err(|e| request_error(&remove_url_scheme(&portal), e, gp_params.has_client_identity()))?;
 
   let res_xml = parse_gp_response(res).await.or_else(|err| {
     if err.status == StatusCode::NOT_FOUND {

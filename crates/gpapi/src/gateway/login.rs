@@ -8,7 +8,7 @@ use xmltree::Element;
 
 use crate::{
   credential::Credential,
-  error::PortalError,
+  error::request_error,
   gp_params::GpParams,
   utils::{normalize_server, parse_gp_response, remove_url_scheme, xml::ElementExt},
 };
@@ -46,10 +46,12 @@ async fn gateway_login_with_options(
 
   info!("Perform gateway login, user_agent: {}", gp_params.user_agent());
 
-  let res = client.post(&login_url).form(&params).send().await.map_err(|e| {
-    warn!("Network error: {:?}", e);
-    anyhow::anyhow!(PortalError::NetworkError(e))
-  })?;
+  let res = client
+    .post(&login_url)
+    .form(&params)
+    .send()
+    .await
+    .map_err(|e| request_error(&gateway, e, gp_params.has_client_identity()))?;
 
   let res = parse_gp_response(res).await.map_err(|err| {
     warn!("{err}");
