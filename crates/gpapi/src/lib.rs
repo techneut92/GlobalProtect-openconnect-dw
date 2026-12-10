@@ -9,6 +9,9 @@ pub mod process;
 pub mod session;
 pub mod utils;
 
+#[cfg(test)]
+mod test_support;
+
 #[cfg(feature = "logger")]
 pub mod logger;
 

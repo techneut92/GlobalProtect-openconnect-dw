@@ -148,19 +148,19 @@ async fn gateway_login_mfa(
   params: &GpParams,
   mfa: &MfaPrompter,
 ) -> anyhow::Result<String> {
-  let mut result = gateway_login(server, cred, params)
+  let mut result = gateway_login(server, cred, params, None)
     .await
     .context("gateway login failed")?;
   loop {
     match result {
-      GatewayLogin::Cookie(cookie) => return Ok(cookie),
+      GatewayLogin::Authenticated(authentication) => return Ok(authentication.into_cookie()),
       GatewayLogin::Mfa(message, input_str) => {
         info!("Gateway issued an MFA challenge; prompting the user for a code");
         let code = mfa.prompt(message).await.context("MFA challenge cancelled")?;
         let mut p = params.clone();
         p.set_input_str(&input_str);
         p.set_otp(&code);
-        result = gateway_login(server, cred, &p)
+        result = gateway_login(server, cred, &p, None)
           .await
           .context("MFA gateway login failed")?;
       }

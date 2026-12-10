@@ -1,14 +1,14 @@
-use std::collections::HashMap;
 use std::time::Duration;
 
-use common::constants::GP_USER_AGENT;
+use common::constants::{GP_CLIENT_VERSION_LINUX, GP_CLIENT_VERSION_MACOS, GP_CLIENT_VERSION_WINDOWS, GP_USER_AGENT};
 use log::info;
-use reqwest::Client;
+use reqwest::{Client, ClientBuilder};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 
+use crate::portal::PreloginBrowserMode;
 use crate::utils::host_utils;
-use crate::utils::request::create_identity;
+use crate::utils::request::{ClientCertificateData, create_identity, create_identity_from_bytes};
 
 /// Client OS reported to the portal/gateway and carried in connect requests.
 #[derive(Debug, Serialize, Deserialize, Clone, Type, Default)]
@@ -38,6 +38,34 @@ impl ClientOs {
       Self::Mac => "mac-intel",
     }
   }
+
+  /// The GlobalProtect version the official client of this OS reports, for
+  /// when no version is configured.
+  pub fn default_client_version(&self) -> &'static str {
+    match self {
+      Self::Linux => GP_CLIENT_VERSION_LINUX,
+      Self::Windows => GP_CLIENT_VERSION_WINDOWS,
+      Self::Mac => GP_CLIENT_VERSION_MACOS,
+    }
+  }
+
+  /// The password a SAML or cookie login sends, as the official client of
+  /// this OS does.
+  pub(crate) fn saml_password(&self) -> &'static str {
+    match self {
+      Self::Linux => "SAMLPASS",
+      Self::Windows | Self::Mac => "",
+    }
+  }
+
+  /// The prelogin `default-browser` value asking for the system browser.
+  pub(crate) fn external_browser_value(&self) -> &'static str {
+    match self {
+      Self::Linux => "4",
+      Self::Mac => "3",
+      Self::Windows => "2",
+    }
+  }
 }
 
 impl From<&str> for ClientOs {
@@ -65,10 +93,18 @@ pub struct GpParams {
   // cookie and the gateway then rejects SAML with saml-auth-status=-1.
   #[serde(default = "default_host_id")]
   host_id: String,
+  /// The device serial number a gateway login reports; empty unless set.
+  #[serde(default)]
+  serialno: String,
+  #[serde(default)]
+  prelogin_browser_mode: PreloginBrowserMode,
   ignore_tls_errors: bool,
   certificate: Option<String>,
   sslkey: Option<String>,
   key_password: Option<String>,
+  /// A client certificate handed over as bytes, never written to the wire.
+  #[serde(skip)]
+  certificate_data: Option<ClientCertificateData>,
   /// The local user whose PKCS#11 token logins the requests may reuse; this
   /// process's user when unset.
   #[serde(skip)]
@@ -109,11 +145,37 @@ impl GpParams {
   }
 
   pub(crate) fn has_client_identity(&self) -> bool {
-    self.certificate.is_some()
+    self.certificate.is_some() || self.certificate_data.is_some()
   }
 
   pub fn client_os(&self) -> &str {
     self.client_os.as_str()
+  }
+
+  pub(crate) fn os(&self) -> &ClientOs {
+    &self.client_os
+  }
+
+  pub(crate) fn saml_password(&self) -> &'static str {
+    self.client_os.saml_password()
+  }
+
+  /// The host ID every prelogin and login sends, which a saved sign-in is
+  /// bound to and the tunnel's getconfig and HIP report repeat.
+  pub fn host_id(&self) -> &str {
+    &self.host_id
+  }
+
+  pub(crate) fn serialno(&self) -> &str {
+    &self.serialno
+  }
+
+  pub fn prelogin_browser_mode(&self) -> PreloginBrowserMode {
+    self.prelogin_browser_mode
+  }
+
+  pub fn set_prelogin_browser_mode(&mut self, mode: PreloginBrowserMode) {
+    self.prelogin_browser_mode = mode;
   }
 
   pub fn os_version(&self) -> Option<&str> {
@@ -132,37 +194,39 @@ impl GpParams {
     self.otp = Some(otp.to_string());
   }
 
-  pub(crate) fn to_params(&self) -> HashMap<&str, &str> {
-    let mut params: HashMap<&str, &str> = HashMap::new();
-    let client_os = self.client_os.as_str();
-
-    // Common params
-    params.insert("prot", "https:");
-    params.insert("jnlpReady", "jnlpReady");
-    params.insert("ok", "Login");
-    params.insert("direct", "yes");
-    params.insert("ipv6-support", "yes");
-    params.insert("clientVer", "4100");
-    params.insert("clientos", client_os);
-    params.insert("computer", &self.computer);
-    params.insert("host-id", &self.host_id);
-
-    // MFA
-    params.insert("inputStr", self.input_str.as_deref().unwrap_or_default());
-    if let Some(otp) = &self.otp {
-      params.insert("passwd", otp);
-    }
-
+  /// The client fields every getconfig and gateway login form carries, in
+  /// the official client's order.
+  pub(crate) fn login_params(&self) -> Vec<(&'static str, String)> {
+    let mut params = vec![
+      ("prot", "https:".to_string()),
+      ("jnlpReady", "jnlpReady".to_string()),
+      ("ok", "Login".to_string()),
+      ("direct", "yes".to_string()),
+      ("ipv6-support", "yes".to_string()),
+      ("clientVer", "4100".to_string()),
+      ("clientos", self.client_os.as_str().to_string()),
+      ("computer", self.computer.clone()),
+      ("inputStr", self.input_str.clone().unwrap_or_default()),
+    ];
     if let Some(os_version) = &self.os_version {
-      params.insert("os-version", os_version);
+      params.push(("os-version", os_version.clone()));
     }
-
-    // NOTE: Do not include clientgpversion for now
-    // if let Some(client_version) = &self.client_version {
-    //   params.insert("clientgpversion", client_version);
-    // }
-
     params
+  }
+
+  /// An MFA answer goes in `passwd`, in place of the credential's.
+  pub(crate) fn apply_otp(&self, params: &mut Vec<(&'static str, String)>) {
+    if let Some(otp) = &self.otp {
+      set_param(params, "passwd", otp);
+    }
+  }
+}
+
+/// Replace the value of `key` in an ordered form, or append it.
+pub(crate) fn set_param(params: &mut Vec<(&'static str, String)>, key: &'static str, value: &str) {
+  match params.iter_mut().find(|(name, _)| *name == key) {
+    Some((_, current)) => *current = value.to_string(),
+    None => params.push((key, value.to_string())),
   }
 }
 
@@ -174,10 +238,13 @@ pub struct GpParamsBuilder {
   client_version: Option<String>,
   computer: String,
   host_id: String,
+  serialno: String,
+  prelogin_browser_mode: PreloginBrowserMode,
   ignore_tls_errors: bool,
   certificate: Option<String>,
   sslkey: Option<String>,
   key_password: Option<String>,
+  certificate_data: Option<ClientCertificateData>,
   pkcs11_user: Option<u32>,
 }
 
@@ -193,10 +260,13 @@ impl GpParamsBuilder {
       client_version: Default::default(),
       computer,
       host_id: default_host_id(),
+      serialno: Default::default(),
+      prelogin_browser_mode: Default::default(),
       ignore_tls_errors: false,
       certificate: Default::default(),
       sslkey: Default::default(),
       key_password: Default::default(),
+      certificate_data: Default::default(),
       pkcs11_user: Default::default(),
     }
   }
@@ -236,6 +306,18 @@ impl GpParamsBuilder {
     self
   }
 
+  pub fn serialno(&mut self, serialno: &str) -> &mut Self {
+    self.serialno = serialno.to_string();
+    self
+  }
+
+  /// The `default-browser` the prelogins ask for; [`PreloginBrowserMode::Legacy`]
+  /// unless set.
+  pub fn prelogin_browser_mode(&mut self, mode: PreloginBrowserMode) -> &mut Self {
+    self.prelogin_browser_mode = mode;
+    self
+  }
+
   pub fn ignore_tls_errors(&mut self, ignore_tls_errors: bool) -> &mut Self {
     self.ignore_tls_errors = ignore_tls_errors;
     self
@@ -256,6 +338,13 @@ impl GpParamsBuilder {
     self
   }
 
+  /// A client certificate and key as bytes, used instead of a `certificate`
+  /// path; the key password still comes from `key_password`.
+  pub fn certificate_data(&mut self, data: Option<ClientCertificateData>) -> &mut Self {
+    self.certificate_data = data;
+    self
+  }
+
   /// Make the PKCS#11 token logins for `uid`, for a service acting for it.
   pub fn pkcs11_user(&mut self, uid: u32) -> &mut Self {
     self.pkcs11_user = Some(uid);
@@ -271,10 +360,13 @@ impl GpParamsBuilder {
       client_version: self.client_version.clone(),
       computer: self.computer.clone(),
       host_id: self.host_id.clone(),
+      serialno: self.serialno.clone(),
+      prelogin_browser_mode: self.prelogin_browser_mode,
       ignore_tls_errors: self.ignore_tls_errors,
       certificate: self.certificate.clone(),
       sslkey: self.sslkey.clone(),
       key_password: self.key_password.clone(),
+      certificate_data: self.certificate_data.clone(),
       pkcs11_user: self.pkcs11_user,
       input_str: Default::default(),
       otp: Default::default(),
@@ -302,14 +394,25 @@ impl TryFrom<&GpParams> for Client {
   }
 }
 
-fn build_client(value: &GpParams, connect_timeout: Duration, timeout: Duration) -> anyhow::Result<Client> {
-  let mut builder = Client::builder()
+/// The settings every client shares, whatever TLS backend it gets. TLS info
+/// carries the certificate a gateway login was made over.
+fn client_builder(value: &GpParams, connect_timeout: Duration, timeout: Duration) -> ClientBuilder {
+  Client::builder()
     .connect_timeout(connect_timeout)
     .timeout(timeout)
     .tls_danger_accept_invalid_certs(value.ignore_tls_errors)
-    .user_agent(&value.user_agent);
+    .tls_info(true)
+    .user_agent(&value.user_agent)
+}
 
-  if let Some(cert) = value.certificate.as_deref() {
+fn build_client(value: &GpParams, connect_timeout: Duration, timeout: Duration) -> anyhow::Result<Client> {
+  let mut builder = client_builder(value, connect_timeout, timeout);
+
+  if let Some(data) = value.certificate_data.as_ref() {
+    info!("Using client certificate authentication...");
+    let identity = create_identity_from_bytes(data.certificate(), data.key(), value.key_password.as_deref())?;
+    builder = builder.identity(identity);
+  } else if let Some(cert) = value.certificate.as_deref() {
     if crate::utils::pkcs11::is_pkcs11_uri(cert) {
       info!("Using PKCS#11 (smart-card) client certificate authentication...");
       let tls = crate::utils::pkcs11::create_pkcs11_client_config(
@@ -337,9 +440,56 @@ fn build_client(value: &GpParams, connect_timeout: Duration, timeout: Duration) 
 
 #[cfg(test)]
 mod tests {
-  use std::net::TcpListener;
+  use std::{net::TcpListener, sync::Arc};
+
+  use reqwest::tls::TlsInfo;
+  use rustls::{
+    pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
+    sign::CertifiedKey,
+  };
 
   use super::*;
+  use crate::{
+    test_support::{http_response, issue, serve_tls},
+    utils::pkcs11::build_client_config,
+  };
+
+  #[test]
+  fn each_client_os_reports_its_own_client_version() {
+    assert_eq!(ClientOs::Linux.default_client_version(), "6.3.3-619");
+    assert_eq!(ClientOs::Windows.default_client_version(), "6.3.3-650");
+    assert_eq!(ClientOs::Mac.default_client_version(), "6.3.3-915");
+  }
+
+  /// The smart-card and Windows signers hand reqwest a rustls configuration
+  /// of their own; the certificate the server presented must still come back.
+  #[tokio::test]
+  async fn a_preconfigured_rustls_client_reports_the_server_certificate() {
+    let server = issue("localhost", (-1, 1), None, false);
+    let address = serve_tls(&server, |_| {}, http_response("200 OK", "ok"));
+    let client = issue("client", (-1, 1), None, false);
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(client.key.private_key_to_pkcs8().unwrap()));
+    let certified = CertifiedKey::new(
+      vec![CertificateDer::from(client.cert.to_der().unwrap())],
+      rustls::crypto::ring::sign::any_supported_type(&key).unwrap(),
+    );
+    let tls = build_client_config(Arc::new(certified), true).unwrap();
+
+    let res = client_builder(&GpParams::builder().build(), CONNECT_TIMEOUT, REQUEST_TIMEOUT)
+      .tls_backend_preconfigured(tls)
+      .build()
+      .unwrap()
+      .get(format!("https://localhost:{}/", address.port()))
+      .send()
+      .await
+      .unwrap();
+
+    let der = server.cert.to_der().unwrap();
+    assert_eq!(
+      res.extensions().get::<TlsInfo>().and_then(TlsInfo::peer_certificate),
+      Some(der.as_slice())
+    );
+  }
 
   /// What [`build_client`] gives a server that accepts the connection and never
   /// answers, at `url` on its port, or `None` if it waits on.

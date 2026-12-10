@@ -23,6 +23,11 @@ pub fn get_non_root_user() -> anyhow::Result<User> {
   Ok(user)
 }
 
+/// Whether this process runs with root's rights.
+pub fn running_as_root() -> bool {
+  uzers::get_effective_uid() == 0
+}
+
 pub fn get_current_user() -> anyhow::Result<User> {
   let current_user = whoami::username()?;
   get_user_by_name(&current_user)

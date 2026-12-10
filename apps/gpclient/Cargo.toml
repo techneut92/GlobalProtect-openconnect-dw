@@ -8,7 +8,7 @@ license.workspace = true
 
 [dependencies]
 common = { path = "../../crates/common" }
-gpapi = { path = "../../crates/gpapi", features = ["clap"] }
+gpapi = { path = "../../crates/gpapi", features = ["clap", "logger"] }
 openconnect = { path = "../../crates/openconnect" }
 
 anyhow.workspace = true
@@ -18,7 +18,7 @@ clap.workspace = true
 env_logger.workspace = true
 inquire = "0.9"
 log.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "process", "time"] }
 sysinfo.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -5,6 +5,8 @@ use gpapi::{
   auth::{SamlAuthData, SamlAuthResult},
   clap::{Args, InfoLevelVerbosity, args::Os, handle_error},
   gp_params::{ClientOs, GpParams},
+  logger,
+  portal::PreloginBrowserMode,
   utils::{normalize_server, openssl},
 };
 use log::info;
@@ -124,12 +126,13 @@ impl Cli {
       .os_version(self.os_version.clone())
       .ignore_tls_errors(self.ignore_tls_errors)
       .is_gateway(self.gateway)
+      .prelogin_browser_mode(PreloginBrowserMode::External)
       .build()
   }
 }
 
 fn init_logger(cli: &Cli) {
-  env_logger::builder()
+  logger::redacting_builder()
     .filter_level(cli.verbose.log_level_filter())
     .init();
 }

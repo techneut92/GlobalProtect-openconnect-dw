@@ -36,12 +36,37 @@ impl PortalError {
 pub enum AuthDataParseError {
   #[error("No auth data found")]
   NotFound,
+  /// The identity provider refused the sign-in: `saml-auth-status` other than 1.
+  #[error("Authentication failed (SAML status: {0})")]
+  AuthenticationFailed(String),
   #[error(transparent)]
   Invalid(#[from] anyhow::Error),
 }
 
 impl AuthDataParseError {
   pub fn is_invalid(&self) -> bool {
-    matches!(self, AuthDataParseError::Invalid(_))
+    matches!(
+      self,
+      AuthDataParseError::Invalid(_) | AuthDataParseError::AuthenticationFailed(_)
+    )
   }
+}
+
+/// The server answered with something the protocol does not allow, so asking
+/// again, or with other credentials, would end the same way.
+#[derive(Error, Debug, PartialEq, Eq)]
+pub enum ProtocolError {
+  #[error("Unsupported SAML binding: {0}")]
+  UnsupportedSamlBinding(String),
+  #[error("Gateway login returned an invalid session configuration")]
+  InvalidGatewayLogin,
+}
+
+/// A gateway that signed the user in but offers no tunnel, such as an internal
+/// gateway reached from the office network. The session it issued is still
+/// open until the caller logs it out.
+#[derive(Error, Debug, PartialEq, Eq)]
+#[error("The gateway offers no tunnel (connection type {connection_type})")]
+pub struct NonTunnelGateway {
+  pub connection_type: String,
 }

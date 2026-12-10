@@ -2,10 +2,12 @@ use askama::Template;
 use clap::Args;
 use gpapi::{clap::args::Os, utils::host_utils};
 use log::debug;
-use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::process::Command;
 use xmltree::Element;
+
+mod detectors;
+
+use detectors::{BitdefenderInfo, ClamAvInfo, DefenderInfo, Products, SentinelInfo, UfwInfo};
 
 #[derive(Template)]
 #[template(path = "hip_report.xml")]
@@ -18,25 +20,6 @@ struct HipReportTemplate<'a> {
   user_name: &'a str,
   host_info: HostInfo<'a>,
   md5: &'a str,
-}
-
-/// Information about Microsoft Defender (mdatp) installation and status
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct DefenderInfo {
-  #[serde(rename = "appVersion")]
-  app_version: String,
-  #[serde(rename = "engineVersion")]
-  engine_version: String,
-  #[serde(rename = "definitionsVersion")]
-  definitions_version: String,
-  #[serde(rename = "realTimeProtectionEnabled")]
-  real_time_protection_enabled: RealTimeProtection,
-}
-
-/// Wrapper for realTimeProtectionEnabled field which has a nested structure
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct RealTimeProtection {
-  value: bool,
 }
 
 /// Host information for HIP reporting
@@ -53,11 +36,37 @@ struct HostInfo<'a> {
   software_version: &'a str,
   domain: String,
   network_interfaces: Vec<NetworkInterface>,
-  /// Linux only: Microsoft Defender (mdatp) information if available
   defender: Option<DefenderInfo>,
+  clamav: Option<ClamAvInfo>,
+  ufw: Option<UfwInfo>,
+  sentinel: Option<SentinelInfo>,
+  bitdefender: Option<BitdefenderInfo>,
 }
 
 impl<'a> HostInfo<'a> {
+  fn new(
+    os_vendor: &'a str,
+    os_version: &'a str,
+    host_id: String,
+    software_version: &'a str,
+    network_interfaces: Vec<NetworkInterface>,
+  ) -> Self {
+    Self {
+      os_vendor,
+      os_version,
+      host_id,
+      host_name: device_name(),
+      software_version,
+      domain: String::new(),
+      network_interfaces,
+      defender: None,
+      clamav: None,
+      ufw: None,
+      sentinel: None,
+      bitdefender: None,
+    }
+  }
+
   /// Get the first available IPv4 address from network interfaces
   pub fn default_ipv4(&self) -> &str {
     self
@@ -129,6 +138,9 @@ pub(crate) struct HipArgs {
   #[arg(long, help = "The OS version string, e.g., Apple Mac OS X 10.15.7")]
   os_version: String,
 
+  #[arg(long, help = "The host ID the sign-in sent, which the report repeats")]
+  host_id: Option<String>,
+
   #[arg(long, help = "The authentication cookie")]
   cookie: String,
 
@@ -153,7 +165,7 @@ impl<'a> HipHandler<'a> {
 
   pub(crate) async fn handle(&self) -> anyhow::Result<()> {
     let cookie_params = self.parse_cookie();
-    let report = self.generate_hip_report(&cookie_params)?;
+    let report = self.generate_hip_report(&cookie_params).await?;
 
     debug!("Generated HIP report:\n{}", report);
     println!("{}", report);
@@ -167,36 +179,30 @@ impl<'a> HipHandler<'a> {
   }
 
   /// Generate the complete HIP report XML
-  fn generate_hip_report(&self, cookie_params: &HashMap<String, String>) -> anyhow::Result<String> {
-    let (generate_time, day, month, year) = get_current_time_components();
+  async fn generate_hip_report(&self, cookie_params: &HashMap<String, String>) -> anyhow::Result<String> {
     let user_name = cookie_params.get("user").map(|s| s.as_str()).unwrap_or("");
-    let host_info = self.collect_host_info(cookie_params);
-
-    let template = HipReportTemplate {
-      client_version: &self.args.client_version,
-      generate_time,
-      day,
-      month,
-      year,
-      user_name,
-      host_info,
-      md5: &self.args.md5,
-    };
-
-    let report = template.render()?;
-    format_xml(&report)
-  }
-
-  /// Collect host information based on the client OS
-  fn collect_host_info(&self, cookie_params: &'a HashMap<String, String>) -> HostInfo<'a> {
     let collector = HostInfoCollector::new(self.args, cookie_params);
-
-    match self.args.client_os {
-      Os::Linux => collector.collect_linux(),
-      Os::Mac => collector.collect_macos(),
-      Os::Windows => collector.collect_windows(),
-    }
+    let host_info = collector.collect().await;
+    render_hip_report(self.args, user_name, host_info)
   }
+}
+
+fn render_hip_report(args: &HipArgs, user_name: &str, host_info: HostInfo<'_>) -> anyhow::Result<String> {
+  let (generate_time, day, month, year) = get_current_time_components();
+
+  let template = HipReportTemplate {
+    client_version: &args.client_version,
+    generate_time,
+    day,
+    month,
+    year,
+    user_name,
+    host_info,
+    md5: &args.md5,
+  };
+
+  let report = template.render()?;
+  format_xml(&report)
 }
 
 // ============================================================================
@@ -214,13 +220,44 @@ impl<'a> HostInfoCollector<'a> {
     Self { args, cookie_params }
   }
 
-  /// Get domain from cookie parameters
-  fn get_domain(&self) -> String {
-    self
-      .cookie_params
-      .get("domain")
-      .map(|s| s.to_string())
-      .unwrap_or_default()
+  /// Collect host information based on the client OS
+  async fn collect(&self) -> HostInfo<'a> {
+    // Read from the host only where the report describes the host itself.
+    let native = cfg!(target_os = "linux") && matches!(self.args.client_os, Os::Linux);
+    let (domain, products) = if native {
+      tokio::join!(detectors::domain(), detectors::detect())
+    } else {
+      (self.emulated_domain(), Products::default())
+    };
+    self.host_info(domain, products)
+  }
+
+  fn host_info(&self, domain: String, products: Products) -> HostInfo<'a> {
+    let mut host_info = match self.args.client_os {
+      Os::Linux => self.collect_linux(),
+      Os::Mac => self.collect_macos(),
+      Os::Windows => self.collect_windows(),
+    };
+    if let Some(host_id) = &self.args.host_id {
+      host_info.host_id = host_id.clone();
+    }
+    host_info.domain = domain;
+    host_info.defender = products.defender;
+    host_info.clamav = products.clamav;
+    host_info.ufw = products.ufw;
+    host_info.sentinel = products.sentinel;
+    host_info.bitdefender = products.bitdefender;
+    host_info
+  }
+
+  /// The domain of a report for another OS: the sign-in's, as such a host
+  /// would be joined to it.
+  fn emulated_domain(&self) -> String {
+    let domain = match self.args.client_os {
+      Os::Linux => "",
+      Os::Mac | Os::Windows => self.cookie_params.get("domain").map(String::as_str).unwrap_or_default(),
+    };
+    format!("{domain}.internal")
   }
 
   /// Collect network interface information with fallback
@@ -261,19 +298,13 @@ impl<'a> HostInfoCollector<'a> {
       ipv6: iface.ipv6,
     };
 
-    // Try to detect Microsoft Defender on Linux
-    let defender = detect_microsoft_defender_blocking();
-
-    HostInfo {
-      os_vendor: "Linux",
-      os_version: &self.args.os_version,
-      host_id: host_utils::derive_uuid(&[]),
-      host_name: device_name(),
-      software_version: "",
-      domain: String::new(),
-      network_interfaces: vec![iface],
-      defender,
-    }
+    HostInfo::new(
+      "Linux",
+      &self.args.os_version,
+      host_utils::derive_uuid(&[]),
+      "",
+      vec![iface],
+    )
   }
 
   /// Collect macOS-specific host information
@@ -303,16 +334,13 @@ impl<'a> HostInfoCollector<'a> {
       ipv6: iface.ipv6,
     };
 
-    HostInfo {
-      os_vendor: "Apple",
-      os_version: &self.args.os_version,
+    HostInfo::new(
+      "Apple",
+      &self.args.os_version,
       host_id,
-      host_name: device_name(),
-      software_version: host_utils::get_macos_version(),
-      domain: self.get_domain(),
-      network_interfaces: vec![iface],
-      defender: None,
-    }
+      host_utils::get_macos_version(),
+      vec![iface],
+    )
   }
 
   /// Collect Windows-specific host information
@@ -354,46 +382,14 @@ impl<'a> HostInfoCollector<'a> {
 
     let ifaces = vec![iface, loopback_iface];
 
-    HostInfo {
-      os_vendor: "Microsoft",
-      os_version: &self.args.os_version,
+    HostInfo::new(
+      "Microsoft",
+      &self.args.os_version,
       host_id,
-      host_name: device_name(),
-      software_version: host_utils::get_windows_version(),
-      domain: self.get_domain(),
-      network_interfaces: ifaces,
-      defender: None,
-    }
+      host_utils::get_windows_version(),
+      ifaces,
+    )
   }
-}
-
-// ============================================================================
-// Microsoft Defender Detection
-// ============================================================================
-
-/// Detect Microsoft Defender (mdatp) on Linux systems
-/// Executes 'mdatp health --output json' and parses the result
-fn detect_microsoft_defender_blocking() -> Option<DefenderInfo> {
-  // Try to execute 'mdatp health --output json'
-  let output = Command::new("mdatp")
-    .arg("health")
-    .arg("--output")
-    .arg("json")
-    .output()
-    .ok()?;
-
-  // Check if command executed successfully
-  if !output.status.success() {
-    debug!("mdatp health command failed");
-    return None;
-  }
-
-  // Parse JSON output
-  let json_str = String::from_utf8(output.stdout).ok()?;
-  let defender_info: DefenderInfo = serde_json::from_str(&json_str).ok()?;
-
-  debug!("Detected Microsoft Defender: {:?}", defender_info);
-  Some(defender_info)
 }
 
 // ============================================================================
@@ -435,4 +431,133 @@ fn derive_windows_network_name(iface: &NetworkInterface) -> String {
   ];
 
   format!("{{{}}}", host_utils::derive_uuid(&seeds).to_uppercase())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn args(client_os: Os, host_id: Option<&str>) -> HipArgs {
+    HipArgs {
+      client_version: "6.3.0-33".into(),
+      client_os,
+      os_version: "Linux Fedora 44".into(),
+      host_id: host_id.map(str::to_string),
+      cookie: "authcookie=A&user=alice&domain=corp".into(),
+      client_ip: Some("192.0.2.2".into()),
+      client_ipv6: None,
+      md5: "0123456789abcdef".into(),
+    }
+  }
+
+  fn cookie(args: &HipArgs) -> HashMap<String, String> {
+    HipHandler::new(args).parse_cookie()
+  }
+
+  fn child_text(root: &Element, name: &str) -> Option<String> {
+    root
+      .get_child(name)
+      .and_then(|e| e.get_text())
+      .map(|text| text.into_owned())
+  }
+
+  /// Whether some `Prod` element carries every attribute of `wanted`.
+  fn has_product(root: &Element, wanted: &[(&str, &str)]) -> bool {
+    let mut stack = vec![root];
+    while let Some(element) = stack.pop() {
+      if element.name == "Prod"
+        && wanted
+          .iter()
+          .all(|(name, value)| element.attributes.get(*name).is_some_and(|v| v == value))
+      {
+        return true;
+      }
+      stack.extend(element.children.iter().filter_map(|node| node.as_element()));
+    }
+    false
+  }
+
+  #[test]
+  fn the_host_id_option_replaces_the_derived_one() {
+    for os in [Os::Linux, Os::Mac, Os::Windows] {
+      let args = args(os, Some("host-1"));
+      let params = cookie(&args);
+      let host_info = HostInfoCollector::new(&args, &params).host_info(String::new(), Products::default());
+      assert_eq!(host_info.host_id, "host-1");
+    }
+
+    let args = args(Os::Linux, None);
+    let params = cookie(&args);
+    let host_info = HostInfoCollector::new(&args, &params).host_info(String::new(), Products::default());
+    assert_eq!(host_info.host_id, host_utils::derive_uuid(&[]));
+  }
+
+  #[test]
+  fn an_emulated_host_takes_the_sign_in_domain() {
+    for (os, expected) in [
+      (Os::Windows, "corp.internal"),
+      (Os::Mac, "corp.internal"),
+      (Os::Linux, ".internal"),
+    ] {
+      let args = args(os, None);
+      let params = cookie(&args);
+      assert_eq!(HostInfoCollector::new(&args, &params).emulated_domain(), expected);
+    }
+  }
+
+  #[test]
+  fn a_linux_report_lists_the_detected_products() {
+    let args = args(Os::Linux, Some("host-1"));
+    let params = cookie(&args);
+    let products = Products {
+      defender: None,
+      clamav: Some(ClamAvInfo {
+        version: "1.0.7".into(),
+        definitions_version: Some("27480".into()),
+        real_time_protection: true,
+      }),
+      ufw: Some(UfwInfo {
+        version: "0.36.2".into(),
+        is_enabled: false,
+      }),
+      sentinel: Some(SentinelInfo {
+        version: "25.2.2.14".into(),
+        real_time_protection: true,
+      }),
+      bitdefender: Some(BitdefenderInfo {
+        version: "7.10.0".into(),
+        engine_version: None,
+        real_time_protection: None,
+      }),
+    };
+    let host_info = HostInfoCollector::new(&args, &params).host_info("corp.example.test".into(), products);
+
+    let report = render_hip_report(&args, "alice", host_info).unwrap();
+    let root = Element::parse(report.as_bytes()).unwrap();
+
+    assert_eq!(child_text(&root, "domain").as_deref(), Some("corp.example.test"));
+    assert_eq!(child_text(&root, "host-id").as_deref(), Some("host-1"));
+    for product in [
+      &[("name", "Sentinel Agent"), ("version", "25.2.2.14")][..],
+      &[("name", "ClamAV"), ("version", "1.0.7"), ("defver", "27480")],
+      &[("name", "Bitdefender Endpoint Security Tools"), ("version", "7.10.0")],
+      &[("name", "UFW"), ("version", "0.36.2")],
+    ] {
+      assert!(has_product(&root, product), "{product:?} missing in {report}");
+    }
+  }
+
+  #[test]
+  fn a_linux_report_without_products_lists_none() {
+    let args = args(Os::Linux, None);
+    let params = cookie(&args);
+    let host_info = HostInfoCollector::new(&args, &params).host_info(String::new(), Products::default());
+    let report = render_hip_report(&args, "alice", host_info).unwrap();
+
+    let root = Element::parse(report.as_bytes()).unwrap();
+    assert_eq!(child_text(&root, "domain"), None);
+    assert!(!has_product(&root, &[("name", "ClamAV")]));
+    assert!(!has_product(&root, &[("name", "UFW")]));
+    assert!(has_product(&root, &[("name", "IPTables")]));
+  }
 }

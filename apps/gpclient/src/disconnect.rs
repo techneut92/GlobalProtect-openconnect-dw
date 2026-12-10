@@ -1,6 +1,5 @@
 use crate::GP_CLIENT_LOCK_FILE;
 use clap::Args;
-use gpapi::utils::lock_file::gpservice_lock_info;
 use log::{info, warn};
 use std::{fs, str::FromStr, thread, time::Duration};
 use sysinfo::{Pid, Signal, System};
@@ -32,14 +31,7 @@ impl<'a> DisconnectHandler<'a> {
       });
     };
 
-    // Try to disconnect the GUI service
-    if let Ok(c) = gpservice_lock_info().await {
-      send_signal(&c.pid.to_string(), Signal::User1).unwrap_or_else(|err| {
-        warn!("Failed to send signal to service: {}", err);
-      });
-    };
-
-    // sleep, to give the client and service time to disconnect
+    // sleep, to give the client time to disconnect
     if let Some(wait) = self.args.wait {
       thread::sleep(Duration::from_secs(wait));
     }

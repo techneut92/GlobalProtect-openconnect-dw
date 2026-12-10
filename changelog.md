@@ -39,6 +39,24 @@
   the sign-in verified. Only a whole SHA-256 hash is taken as a pin.
 - `scripts/cargo-serial` runs cargo under a per-user lock, so only one build
   runs on the machine at a time.
+- **Browser modes and CAS in the prelogin.** The prelogin can ask for the
+  embedded or the default browser as the official client does, and a CAS
+  sign-in, whose token the browser returns, is accepted. `gpclient` and
+  `gpauth` ask for the default browser they open; the backend still sends the
+  1.6.1 prelogin.
+- **The tunnel trusts the gateway certificate of the sign-in.** `gpclient
+  connect` gives the tunnel the `pin-sha256:` hash of the certificate its
+  gateway login was made over, and the host ID that login sent.
+- **More security products in the Linux HIP report.** Besides Microsoft
+  Defender, the report now lists ClamAV, UFW, SentinelOne and Bitdefender
+  when they are installed. They are read without sudo, from root-owned tools
+  in the system directories, and a tool that does not answer within 5 seconds
+  is left out. The report names the computer's realm or DNS domain instead of
+  `.internal`. `gpclient hip --host-id` repeats the host ID the sign-in sent.
+- `gpapi` builds a client identity from certificate and key bytes, and gives
+  the backend the prelogin's browser policy and SAML binding, the gateway
+  session with its connection type and certificate, the gateway login context
+  and a gateway logout.
 
 ### Changed
 
@@ -83,14 +101,60 @@
 - **Building needs Rust 1.95.** Building from source now needs Rust 1.95 or
   newer instead of 1.89, as the newest releases of the backend's dependencies
   require it.
+- **Sign-ins send what the official client sends.** Every gateway login now
+  also sends `serialno`, `preferred-ip` and `preferred-ipv6`. Gateway logins
+  and the portal configuration request now send the portal cookies with
+  `empty` for one the portal did not give, `SAMLPASS` as the password after a
+  SAML sign-in on Linux, the `portal-userauthcookie` a SAML sign-in returned,
+  and always `token`. When `gpclient connect` takes a gateway from the portal,
+  the login also names that gateway and how it was chosen (`host`, `gw`,
+  `gateway-name`, `internal`, `selection-type`, `connect-method`,
+  `client-ip`), sends the gateway's IPv4 address as `server`, and forwards the
+  password of a password sign-in.
+- **`gpclient` reports the client version of the OS it emulates.** Unless
+  `--client-version` or the portal names a version, `gpclient` reports
+  GlobalProtect 6.3.3-619 for Linux, 6.3.3-650 for Windows and 6.3.3-915 for
+  macOS, as upstream does, instead of 6.3.0-33 for every OS: in its user
+  agent, in the tunnel's configuration request and in the HIP report. The
+  `common` crate has a constant per OS in place of `GP_CLIENT_VERSION`.
+- **SAML answers are checked.** A prelogin that asks for a SAML binding other
+  than REDIRECT or POST is refused, with the binding named. A sign-in whose
+  SAML status is not 1 fails as refused by the identity provider, with that
+  status, instead of as missing sign-in data.
+- **The cookie cache of `gpclient connect` is opt-in and bound to the
+  computer.** The portal cookie is kept only with `--cookie-cache[=PATH]` or
+  `--cookie-file PATH`; 1.6.1 kept it unless `--no-cookie-cache` was given,
+  which is still accepted. The cache records the host ID and the user, is
+  used only with the same host ID and, with `--user`, the same user, and is
+  written only after a gateway accepted the cookie and offered a tunnel. A
+  network error keeps it; a password is never written. A cache written by
+  1.6.1 is not used. The cache's directory must belong to the user running
+  `gpclient` or to root and be writable only by its owner; any other is
+  refused and left as it is. A missing one is created private.
+- **A gateway that offers no tunnel is recognised.** When a gateway login
+  returns a session that is not a tunnel, `gpclient` logs that session out
+  and says so instead of starting openconnect with it. A login answer that
+  is not a usable session, such as one without a user or connection type, is
+  reported as invalid, and a session it issued is logged out. When the
+  program that asked for a gateway login stops waiting after the request went
+  out, the login is still read to the end and a session it issued is logged
+  out.
 
 ### Removed
 
 - `gpapi::service`, which re-exported the wire types and held the unused
   `LaunchGuiRequest` and `UpdateGuiRequest`.
+- **`gpclient disconnect` no longer signals the backend.** It looked for a
+  backend lock file that is never written; it now stops only a running
+  `gpclient connect`. `gpapi::utils::lock_file` and the
+  `GP_SERVICE_LOCK_FILE` constant are gone with it.
 
 ### Fixed
 
+- **`gpclient connect` no longer makes the directory of its cookie cache
+  private.** With a cache path such as `--cookie-file /tmp/cookie.json`,
+  1.6.1 run as root changed that directory to mode 0700, so `/tmp` was closed
+  to every other user. An existing directory is now left as it is.
 - **ESP leaves by the same network as the TLS connection.** With more than one
   uplink, such as Wi-Fi and Ethernet, ESP packets were sometimes sent from
   another address than the HTTPS connection, the gateway dropped them and the
@@ -135,6 +199,9 @@
   smart-card module could be loaded, the next sign-in tries again, so a
   module installed after the backend started works without restarting it.
   The module stays loaded while the backend runs, as the tunnel uses it too.
+- **HIP reports during a `gpclient connect` session.** `gpclient hip`, which
+  the HIP wrapper runs while the tunnel is up, no longer refuses to start
+  because `gpclient connect` is running.
 
 ### Security
 
@@ -146,6 +213,14 @@
   dependency is on its newest release, which fixes the advisories that
   affected 1.6.1 in rustls and rustls-webpki (TLS), h2, serde_json, url,
   webbrowser and cryptoki (smart cards).
+- **Sign-in secrets are masked in the logs.** Portal and gateway answers are
+  logged with every cookie, token, password, key, SAML message and user name
+  replaced and the queries of URLs masked; an answer that is not one XML
+  document is left out. `gpclient`, `gpauth` and the backend mask the values
+  of `authcookie`, `portal-userauthcookie`, `portal-prelogonuserauthcookie`,
+  `prelogin-cookie`, `token`, `user` and `passwd` in every log line, also in
+  openconnect's dump of the gateway configuration, and `gpclient` and `gpauth`
+  mask a smart-card PIN too. SAML sign-in data is logged by length only.
 
 ## 1.6.1 - 2026-12-04
 

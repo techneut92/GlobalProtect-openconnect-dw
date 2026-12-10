@@ -22,7 +22,7 @@ xmltree.workspace = true
 serde.workspace = true
 specta = { workspace = true, features = ["derive"] }
 urlencoding.workspace = true
-tokio = { workspace = true, features = ["process", "signal", "macros"] }
+tokio = { workspace = true, features = ["process", "signal", "macros", "net", "rt", "sync", "time"] }
 serde_json.workspace = true
 whoami.workspace = true
 tempfile.workspace = true
@@ -54,6 +54,9 @@ os_info = { version = "3", default-features = false }
 # Dependencies for Linux and other OSes only
 [target.'cfg(not(any(target_os="macos", target_os="windows")))'.dependencies]
 gtk = { version = "0.19", optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread"] }
 
 [features]
 tauri = ["dep:tauri", "dep:gtk"]
