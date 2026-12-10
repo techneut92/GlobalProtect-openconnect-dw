@@ -29,7 +29,7 @@ use std::time::Duration;
 use tokio::sync::{oneshot, watch};
 
 use crate::compat_v5;
-use crate::dbus_service::Probing;
+use crate::dbus::Probing;
 use crate::guard::Vetted;
 
 /// How long a probe may take, so neither a server that never answers nor a

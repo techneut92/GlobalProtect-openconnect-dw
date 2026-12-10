@@ -517,7 +517,7 @@ pub(crate) enum FileFault {
 
 /// A client certificate or key the request may use.
 #[derive(Clone)]
-pub(crate) enum Credential {
+pub enum Credential {
   Pkcs11(String),
   /// A sealed in-memory copy of a caller file, read when it was checked.
   File(Arc<OwnedFd>),
@@ -549,7 +549,7 @@ impl Credential {
 /// pinned descriptors, which stay open while any clone (e.g. the stored
 /// request a tunnel is rebuilt from) is alive.
 #[derive(Debug, Clone)]
-pub(crate) struct Vetted {
+pub struct Vetted {
   pub certificate: Option<Credential>,
   pub sslkey: Option<Credential>,
   /// Canonical path; `None` keeps openconnect's default script.
@@ -564,7 +564,7 @@ pub(crate) struct Vetted {
 }
 
 impl Vetted {
-  pub fn probe(req: &ProbeRequest, caller: Caller) -> Result<Self, Rejection> {
+  pub(crate) fn probe(req: &ProbeRequest, caller: Caller) -> Result<Self, Rejection> {
     plain_prelogin(
       &req.server,
       req.key_password.as_deref(),
@@ -581,7 +581,7 @@ impl Vetted {
   /// The pre-handoff Connect carries no TLS policy, so a server certificate
   /// that fails verification is always refused. Returns the request with the
   /// vetted values in place of the caller's.
-  pub fn connect(req: ConnectRequest, caller: Caller) -> Result<(ConnectRequest, Self), Rejection> {
+  pub(crate) fn connect(req: ConnectRequest, caller: Caller) -> Result<(ConnectRequest, Self), Rejection> {
     plain_text([("gateway address", Some(req.gateway().server()))])?;
     let args = req.args();
     let (certificate, sslkey) = (args.certificate(), args.sslkey());
@@ -593,7 +593,7 @@ impl Vetted {
     Ok((vetted.apply(req), vetted))
   }
 
-  pub fn connect_auth(req: &ConnectAuthRequest, caller: Caller) -> Result<Self, Rejection> {
+  pub(crate) fn connect_auth(req: &ConnectAuthRequest, caller: Caller) -> Result<Self, Rejection> {
     plain_prelogin(
       &req.server,
       req.key_password.as_deref(),

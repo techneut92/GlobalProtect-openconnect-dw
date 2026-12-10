@@ -18,13 +18,13 @@ serde.workspace = true
 serde_json.workspace = true
 env_logger.workspace = true
 log.workspace = true
-compile-time.workspace = true
 # D-Bus system-service front-end (Flatpak transport) + polkit authorization.
 zbus = "6"
 zbus_polkit = "7"
 libc = "0.2"
 thiserror.workspace = true
 uzers.workspace = true
+urlencoding.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

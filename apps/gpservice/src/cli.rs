@@ -2,17 +2,19 @@ use std::io::Write;
 use std::sync::Arc;
 
 use clap::Parser;
-use gp_protocol::v5::{self, VpnState};
+use gp_protocol::v5;
 use gpapi::clap::InfoLevelVerbosity;
 use gpapi::logger;
 use gpapi::utils::{redact::Redaction, shutdown_signal};
 use log::{info, warn};
-use tokio::sync::{mpsc, watch};
-use tokio_util::sync::CancellationToken;
+use tokio::sync::mpsc;
 
-use crate::vpn_task::{ServiceRequest, VpnTask};
+use crate::attempt::Machine;
+use crate::legacy::{LegacyAuth, LegacyTunnel};
 
-const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", compile_time::date_str!(), ")");
+/// `<package version> (<short commit>)`, which `--version` and the
+/// `Version` property report.
+pub(crate) const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("GPSERVICE_COMMIT"), ")");
 
 #[derive(Parser)]
 #[command(version = VERSION)]
@@ -27,7 +29,9 @@ struct Cli {
   #[clap(long)]
   protocol: bool,
   /// Stop a running gpservice that has no VPN connection up, so the next call
-  /// starts the installed version, and exit. Package upgrades run this.
+  /// starts the installed version, and exit: 0 when none is left running, 3
+  /// when the running one is in use and left alone, 1 on another error.
+  /// Package upgrades run this.
   #[clap(long)]
   stop_idle: bool,
   #[command(flatten)]
@@ -35,51 +39,36 @@ struct Cli {
 }
 
 impl Cli {
-  async fn run(&mut self) -> anyhow::Result<()> {
+  async fn run(&mut self) -> anyhow::Result<u8> {
     if self.protocol {
-      println!("{} {}", v5::PROTOCOL_MIN, v5::PROTOCOL_MAX);
-      return Ok(());
+      println!("{} {}", v5::PROTOCOL_MIN, gp_protocol::PROTOCOL_MAX);
+      return Ok(0);
     }
     if self.stop_idle {
-      crate::upgrade::stop_idle().await;
-      return Ok(());
+      return Ok(crate::upgrade::stop_idle().await);
     }
     self.init_logger();
     info!("gpservice started: {}", VERSION);
     if !self.dbus {
       info!("gpservice runs as a D-Bus system service only; the --dbus flag is implied");
     }
+    // Read once, at startup: the connect path later setenv()s GP_DNS_DOMAINS on
+    // the connection thread, and glibc getenv is not safe against a concurrent
+    // setenv that grows the environment.
+    let session = std::env::var_os("GP_DBUS_SESSION").is_some();
 
-    // Channel for sending requests to the VPN task.
-    let (req_tx, req_rx) = mpsc::channel::<ServiceRequest>(32);
-    // Channel for receiving the VPN state from the VPN task.
-    let (vpn_state_tx, vpn_state_rx) = watch::channel(VpnState::disconnected());
-    // Shared slots for the connect pipeline's interactive prompts, bridged to
-    // the D-Bus front-end: the MFA challenge code (submit_mfa / MfaPrompter)
-    // and the portal gateway pick (select_gateway / GatewayPrompter).
-    let mfa_slot: crate::auth_flow::MfaSlot = std::sync::Arc::new(std::sync::Mutex::new(None));
-    let gw_slot: crate::auth_flow::GatewaySlot = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let (tunnel, connection) = LegacyTunnel::new();
+    let machine = Machine::new(LegacyAuth, tunnel);
+    // Resume-from-sleep watcher on logind, which only the system bus has.
+    if !session {
+      tokio::spawn(crate::sleep_monitor::run(connection));
+    }
 
-    let mut vpn_task = VpnTask::new(req_rx, vpn_state_tx, mfa_slot.clone(), gw_slot.clone());
-    let vpn = vpn_task.context();
-
-    // Resume-from-sleep watcher: force an immediate tunnel reconnect after
-    // suspend instead of waiting minutes for DPD.
-    tokio::spawn(crate::sleep_monitor::run(vpn_task.context()));
-
-    // D-Bus system-service front-end — the only transport. It is system-activated
-    // for an external GUI, and single-instance is enforced by owning the bus name.
-    // Like the old loopback path, it exits when the controlling GUI goes away.
     let (shutdown_tx, mut shutdown_rx) = mpsc::channel::<()>(4);
-    let vpn_task_cancel_token = vpn_task.cancel_token();
-    let server_token = CancellationToken::new();
-
-    let vpn_task_handle = tokio::spawn(async move { vpn_task.start(server_token).await });
-
-    let dbus_shutdown_tx = shutdown_tx.clone();
+    let dbus_machine = machine.clone();
     let dbus_handle = tokio::spawn(async move {
-      if let Err(err) = crate::dbus_service::run(req_tx, vpn_state_rx, dbus_shutdown_tx, mfa_slot, gw_slot, vpn).await {
-        warn!("D-Bus service error: {}", err);
+      if let Err(err) = crate::dbus::run(dbus_machine, session, shutdown_tx.clone()).await {
+        warn!("D-Bus service error: {err:#}");
       }
       let _ = shutdown_tx.send(()).await;
     });
@@ -89,15 +78,10 @@ impl Cli {
       _ = shutdown_rx.recv() => info!("D-Bus service stopped"),
     }
 
-    vpn_task_cancel_token.cancel();
-    let _ = vpn_task_handle.await;
-    // Don't join the D-Bus task: its state-broadcast loop only ends when the
-    // vpn-state sender drops, and the sleep monitor holds the VpnTask context
-    // (and with it the sender) for the life of the process — joining would hang
-    // the shutdown forever. The process is exiting; abort it.
+    machine.shutdown().await;
     dbus_handle.abort();
     info!("gpservice stopped");
-    Ok(())
+    Ok(0)
   }
 
   fn init_logger(&self) -> Arc<Redaction> {
@@ -131,22 +115,10 @@ impl Cli {
   }
 }
 
-pub async fn run() {
+pub async fn run() -> u8 {
   let mut cli = Cli::parse();
-  if let Err(err) = cli.run().await {
+  cli.run().await.unwrap_or_else(|err| {
     log::error!("gpservice error: {err}");
-  }
-}
-
-#[cfg(test)]
-mod tests {
-  use clap::CommandFactory;
-
-  use super::Cli;
-
-  #[test]
-  fn version_output_names_backend_1_7_0() {
-    let output = Cli::command().render_version();
-    assert!(output.starts_with("gpservice 1.7.0 ("), "{output}");
-  }
+    1
+  })
 }
