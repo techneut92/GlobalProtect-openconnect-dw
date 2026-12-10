@@ -8,7 +8,7 @@ use serde_json::Value;
 use zbus::fdo::DBusProxy;
 use zbus::names::BusName;
 
-use crate::dbus_service::{BUS_NAME, INTERFACE, OBJ_PATH, STOP_IF_IDLE};
+use crate::dbus::{BUS_NAME, INTERFACE_V5 as INTERFACE, OBJ_PATH, STOP_IF_IDLE};
 
 const TIMEOUT: Duration = Duration::from_secs(15);
 const STOP_WAIT: Duration = Duration::from_secs(10);
@@ -21,32 +21,52 @@ enum Outcome {
   StillRunning,
 }
 
-/// Never fails: an upgrade must not break on it. Prints what the user has to
-/// do when the old version keeps running.
-pub async fn stop_idle() {
+/// Prints what the user has to do when the old version keeps running, and
+/// returns the exit code: 0 when none is left running, 3 when the running
+/// one is in use and left alone, 1 otherwise. Packaging ignores it, so an
+/// upgrade never breaks on it.
+pub async fn stop_idle() -> u8 {
   let restart = "Disconnect the VPN, then run 'gpservice --stop-idle' as root or reboot to finish the update.";
   match tokio::time::timeout(TIMEOUT, stop()).await {
-    Ok(Ok(Outcome::NotRunning)) => {}
+    Ok(Ok(Outcome::NotRunning)) => 0,
     Ok(Ok(Outcome::Stopped)) => {
-      println!("Stopped the running gpservice; the next connection starts the updated version.")
+      println!("Stopped the running gpservice; the next connection starts the updated version.");
+      0
     }
     Ok(Ok(Outcome::InUse)) => {
-      println!("gpservice keeps running the previous version while a VPN connection is up or being set up. {restart}")
+      println!("gpservice keeps running the previous version while a VPN connection is up or being set up. {restart}");
+      3
     }
     Ok(Ok(Outcome::UnknownState)) => {
       println!(
         "gpservice keeps running the previous version: it reported a state this version does not know. {restart}"
-      )
+      );
+      1
     }
-    Ok(Ok(Outcome::StillRunning)) => println!("The running gpservice did not stop in time. {restart}"),
-    Ok(Err(err)) => println!("Could not stop the running gpservice ({err}). {restart}"),
-    Err(_) => println!("The running gpservice did not answer in time. {restart}"),
+    Ok(Ok(Outcome::StillRunning)) => {
+      println!("The running gpservice did not stop in time. {restart}");
+      1
+    }
+    Ok(Err(err)) => {
+      println!("Could not stop the running gpservice ({err}). {restart}");
+      1
+    }
+    Err(_) => {
+      println!("The running gpservice did not answer in time. {restart}");
+      1
+    }
   }
 }
 
 async fn stop() -> zbus::Result<Outcome> {
-  // No system bus, e.g. in an image build: nothing can be running.
-  let Ok(conn) = zbus::Connection::system().await else {
+  // The bus the service runs on; without one, e.g. in an image build,
+  // nothing can be running.
+  let conn = if std::env::var_os("GP_DBUS_SESSION").is_some() {
+    zbus::Connection::session().await
+  } else {
+    zbus::Connection::system().await
+  };
+  let Ok(conn) = conn else {
     return Ok(Outcome::NotRunning);
   };
   let dbus = DBusProxy::new(&conn).await?;
@@ -113,8 +133,13 @@ async fn gone(dbus: &DBusProxy<'_>, name: BusName<'_>) -> zbus::Result<Outcome> 
   Ok(Outcome::StillRunning)
 }
 
+/// zbus turns an error reply it knows by name into [`zbus::Error::FDO`].
 fn unknown_method(err: &zbus::Error) -> bool {
-  matches!(err, zbus::Error::MethodError(name, ..) if name.as_str() == "org.freedesktop.DBus.Error.UnknownMethod")
+  match err {
+    zbus::Error::FDO(err) => matches!(**err, zbus::fdo::Error::UnknownMethod(_)),
+    zbus::Error::MethodError(name, ..) => name.as_str() == "org.freedesktop.DBus.Error.UnknownMethod",
+    _ => false,
+  }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -203,6 +228,11 @@ mod tests {
     assert!(unknown_method(&error("org.freedesktop.DBus.Error.UnknownMethod")));
     assert!(!unknown_method(&error("org.freedesktop.DBus.Error.AccessDenied")));
     assert!(!unknown_method(&zbus::Error::Failure("x".to_string())));
+    let fdo = |err: zbus::fdo::Error| zbus::Error::from(err);
+    assert!(unknown_method(&fdo(zbus::fdo::Error::UnknownMethod(
+      "StopIfIdle".into()
+    ))));
+    assert!(!unknown_method(&fdo(zbus::fdo::Error::AccessDenied("no".into()))));
   }
 
   fn repo() -> PathBuf {

@@ -57,6 +57,20 @@
   the backend the prelogin's browser policy and SAML binding, the gateway
   session with its connection type and certificate, the gateway login context
   and a gateway logout.
+- **Protocol 6 for GP Client 2.0.** The backend now also serves
+  `io.github.techneut92.GPService2`, on the same object as `GPService1`. Both
+  share one connection attempt and one authorisation check, so GP Client 1.6.1
+  keeps working unchanged next to it. Protocol 6 names each prompt, so a late
+  or repeated answer is refused instead of answering the next prompt; only the
+  client that started a connection answers its prompts; each error has its own
+  name under `io.github.techneut92.GPService2.Error`; a disconnect from another
+  client is reported as one; and the state, the tunnel's traffic counters and
+  the vpnc-scripts a request may name can be read without a password prompt.
+  As with protocol 5, the backend serves one user at a time: state changes go
+  only to the programs of the user whose connection it is, and other users,
+  except root, read no connection and no traffic counters. Reading the state,
+  the counters or the vpnc-scripts is not an authorised call, so it does not
+  keep the backend running.
 
 ### Changed
 
@@ -81,10 +95,9 @@
 - **openconnect is always built with GnuTLS and its own JSON parser.** The build
   fails instead of falling back to OpenSSL or linking a system json-parser.
 - The backend builds on gp-protocol 1.7.0 and speaks to GP Client 1.6.1
-  through its frozen protocol 5 types, so every request it accepts and every
-  state and reply it sends are unchanged. A test compares the state changes
-  and status replies of a whole portal connect byte for byte with what backend
-  1.6.1 sent.
+  through its frozen protocol 5 types. A test runs a whole portal connect as
+  GP Client 1.6.1 does and checks that the client shows the same states as
+  with backend 1.6.1. The protocol 5 changes are listed below.
 - `gpapi` now owns its gateway, client OS and session types (`Gateway`,
   `PriorityRule`, `ClientOs`, `SessionInfo`, `SessionWarning` and
   `format_duration_secs`) instead of re-exporting them from gp-protocol, and no
@@ -139,6 +152,22 @@
   program that asked for a gateway login stops waiting after the request went
   out, the login is still read to the end and a session it issued is logged
   out.
+- `gpservice --version` names the commit, as `gpservice 1.7.0 (abcdef123)`,
+  and `gpservice --protocol` prints `5 6`.
+- `gpservice --stop-idle` exits with 0 when no backend is left running, 3 when
+  the running one has a connection and was left alone, and 1 on any other
+  error. Before, it always exited with 0.
+- **Protocol 5 changes.** `ConnectAuth` refuses a certificate-only sign-in
+  (`CertOnly`), which no released GP Client sends. It also refuses a client
+  certificate or key file larger than 64 KiB, where 1.6.1 took up to 1 MiB;
+  the error names the file and the limit, and GP Client 1.6.1 shows it.
+  `SelectGateway` with a gateway that was not offered is refused and the
+  gateway list stays, where 1.6.1 ended the sign-in. During a connect the
+  state passes through `connecting` after each answered prompt, and
+  `connecting` no longer lists the portal's gateways. A disconnect during the
+  sign-in now passes through `disconnecting` as well. A `Connect` or
+  `ConnectAuth` sent while the previous connection is still being torn down
+  is answered once the teardown has ended, and the new connection starts then.
 
 ### Removed
 
