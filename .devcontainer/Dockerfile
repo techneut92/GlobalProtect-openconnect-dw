@@ -1,4 +1,4 @@
-FROM ubuntu:22.04
+FROM ubuntu:26.04
 
 ARG USERNAME=vscode
 ARG USER_UID=1000
@@ -7,7 +7,7 @@ ARG USER_GID=$USER_UID
 ENV RUSTUP_HOME=/usr/local/rustup \
     CARGO_HOME=/usr/local/cargo \
     PATH=/usr/local/cargo/bin:$PATH \
-    RUST_VERSION=1.89.0 \
+    RUST_VERSION=1.100.1 \
     DEBIAN_FRONTEND=noninteractive
 
 # Install all system dependencies in a single layer and clean up apt cache
@@ -56,9 +56,8 @@ RUN set -eux; \
 
 # Install Node.js and global npm packages
 RUN set -eux; \
-  curl -fsSL https://deb.nodesource.com/setup_20.x | bash -; \
+  curl -fsSL https://deb.nodesource.com/setup_26.x | bash -; \
   apt-get install -y --no-install-recommends nodejs; \
-  corepack enable; \
   npm install -g diff-so-fancy; \
   # Clean up apt cache
   apt-get clean; \
@@ -67,7 +66,7 @@ RUN set -eux; \
 USER $USERNAME
 
 # Install Oh My Zsh
-RUN sh -c "$(wget -O- https://github.com/deluan/zsh-in-docker/releases/download/v1.1.5/zsh-in-docker.sh)" -- \
+RUN sh -c "$(wget -O- https://github.com/deluan/zsh-in-docker/releases/download/v1.2.1/zsh-in-docker.sh)" -- \
     -t https://github.com/denysdovhan/spaceship-prompt \
     -a 'SPACESHIP_PROMPT_ADD_NEWLINE="false"' \
     -a 'SPACESHIP_PROMPT_SEPARATE_LINE="false"' \

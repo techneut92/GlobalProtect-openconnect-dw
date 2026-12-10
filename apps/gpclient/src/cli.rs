@@ -93,7 +93,9 @@ impl Cli {
       return false;
     };
 
-    let s = System::new_all();
+    let Ok(s) = System::new_all() else {
+      return false;
+    };
     let Some(p) = s.process(pid) else {
       return false;
     };

@@ -93,11 +93,11 @@ impl AuthMessenger {
     };
 
     // Return if the previous raise window task is still running
-    if let Some(token) = guard.as_ref() {
-      if !token.is_cancelled() {
-        info!("Raise window task is still running, skipping...");
-        return;
-      }
+    if let Some(token) = guard.as_ref()
+      && !token.is_cancelled()
+    {
+      info!("Raise window task is still running, skipping...");
+      return;
     }
 
     let cancel_token = CancellationToken::new();
@@ -125,10 +125,10 @@ impl AuthMessenger {
   }
 
   pub fn cancel_raise_window(&self) {
-    if let Ok(mut cancel_token) = self.raise_window_cancel_token.try_write() {
-      if let Some(token) = cancel_token.take() {
-        token.cancel();
-      }
+    if let Ok(mut cancel_token) = self.raise_window_cancel_token.try_write()
+      && let Some(token) = cancel_token.take()
+    {
+      token.cancel();
     }
   }
 

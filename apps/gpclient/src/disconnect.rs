@@ -49,7 +49,7 @@ impl<'a> DisconnectHandler<'a> {
 }
 
 fn send_signal(pid: &str, signal: Signal) -> anyhow::Result<()> {
-  let s = System::new_all();
+  let s = System::new_all()?;
   let pid = Pid::from_str(pid)?;
 
   if let Some(process) = s.process(pid) {

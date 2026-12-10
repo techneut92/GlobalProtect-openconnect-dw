@@ -1,6 +1,6 @@
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use chrono::{Local, TimeZone};
+use jiff::{Timestamp, tz::TimeZone};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 
@@ -77,8 +77,28 @@ impl SessionInfo {
   }
 }
 
+/// Formats like humantime 2: "1year 2months 3days 4h 5m 6s", a year being 365.25 days and a month 30.44 days.
 pub fn format_duration_secs(total_secs: u32) -> String {
-  humantime::format_duration(Duration::from_secs(total_secs as u64)).to_string()
+  if total_secs == 0 {
+    return "0s".to_string();
+  }
+  let secs = u64::from(total_secs);
+  let (years, rest) = (secs / 31_557_600, secs % 31_557_600);
+  let (months, rest) = (rest / 2_630_016, rest % 2_630_016);
+  let (days, rest) = (rest / 86_400, rest % 86_400);
+  [
+    (years, "year", true),
+    (months, "month", true),
+    (days, "day", true),
+    (rest / 3_600, "h", false),
+    (rest % 3_600 / 60, "m", false),
+    (rest % 60, "s", false),
+  ]
+  .into_iter()
+  .filter(|(value, ..)| *value > 0)
+  .map(|(value, unit, plural)| format!("{value}{unit}{}", if plural && value > 1 { "s" } else { "" }))
+  .collect::<Vec<_>>()
+  .join(" ")
 }
 
 fn format_secs_with_duration(secs: u32) -> String {
@@ -86,11 +106,14 @@ fn format_secs_with_duration(secs: u32) -> String {
 }
 
 fn format_epoch_with_local_time(epoch: u32) -> String {
-  let local_time = Local
-    .timestamp_opt(epoch as i64, 0)
-    .single()
-    .map(|time| time.format("%Y-%m-%d %H:%M:%S").to_string())
-    .unwrap_or_else(|| "invalid time".to_string());
+  let local_time = Timestamp::from_second(i64::from(epoch))
+    .map(|time| {
+      time
+        .to_zoned_datetime(TimeZone::system())
+        .strftime("%Y-%m-%d %H:%M:%S")
+        .to_string()
+    })
+    .unwrap_or_else(|_| "invalid time".to_string());
   let now = unix_timestamp();
   let relative = if epoch >= now {
     format!("in {}", format_duration_secs(epoch.saturating_sub(now)))
@@ -230,6 +253,16 @@ mod tests {
   fn formats_duration_secs() {
     assert_eq!(format_duration_secs(43_200), "12h");
     assert_eq!(format_duration_secs(1_830), "30m 30s");
+    assert_eq!(format_duration_secs(0), "0s");
+    assert_eq!(format_duration_secs(9_420), "2h 37m");
+    assert_eq!(format_duration_secs(90_061), "1day 1h 1m 1s");
+    assert_eq!(format_duration_secs(2 * 86_400 + 5), "2days 5s");
+    assert_eq!(format_duration_secs(2_630_016), "1month");
+    assert_eq!(
+      format_duration_secs(31_557_600 + 2 * 2_630_016 + 3 * 86_400 + 4),
+      "1year 2months 3days 4s"
+    );
+    assert_eq!(format_duration_secs(u32::MAX), "136years 1month 5days 19h 54m 39s");
   }
 
   #[test]

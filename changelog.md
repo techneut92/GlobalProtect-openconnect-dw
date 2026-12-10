@@ -80,6 +80,9 @@
   server's certificate was refused. GP Client 1.6.1 now also shows its client
   certificate hint when the server's TLS alert says a certificate is
   required.
+- **Building needs Rust 1.95.** Building from source now needs Rust 1.95 or
+  newer instead of 1.89, as the newest releases of the backend's dependencies
+  require it.
 
 ### Removed
 
@@ -132,6 +135,17 @@
   smart-card module could be loaded, the next sign-in tries again, so a
   module installed after the backend started works without restarting it.
   The module stays loaded while the backend runs, as the tunnel uses it too.
+
+### Security
+
+- **libxml2 2.15.4.** Where libxml2 is linked into the backend, in the
+  packages on the GitHub release page and the Alpine package, it is now
+  2.15.4 instead of 2.9.9 from 2019, with the security fixes of every release
+  in between.
+- **Dependencies with published advisories are updated.** Every Rust
+  dependency is on its newest release, which fixes the advisories that
+  affected 1.6.1 in rustls and rustls-webpki (TLS), h2, serde_json, url,
+  webbrowser and cryptoki (smart cards).
 
 ## 1.6.1 - 2026-12-04
 

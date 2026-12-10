@@ -13,7 +13,7 @@ openconnect = { path = "../../crates/openconnect" }
 
 anyhow.workspace = true
 askama.workspace = true
-chrono.workspace = true
+jiff.workspace = true
 clap.workspace = true
 env_logger.workspace = true
 inquire = "0.9"
@@ -26,7 +26,6 @@ serde_urlencoded.workspace = true
 whoami.workspace = true
 tempfile.workspace = true
 reqwest.workspace = true
-directories.workspace = true
 compile-time.workspace = true
 netdev.workspace = true
 xmltree.workspace = true

@@ -267,7 +267,7 @@ Use `--browser remote` on headless hosts to get a URL you complete elsewhere.
 
 ### CLI + backend
 
-Prerequisites: [Rust 1.89+](https://www.rust-lang.org/tools/install) and
+Prerequisites: [Rust 1.95+](https://www.rust-lang.org/tools/install) and
 OpenConnect build deps (`autoconf`, `automake`, `libtool`, `pkg-config`,
 `libxml2`, `gnutls`, `p11-kit`, `nettle`, `gmp`, `zlib`, `lz4` dev packages),
 plus `pkexec`.

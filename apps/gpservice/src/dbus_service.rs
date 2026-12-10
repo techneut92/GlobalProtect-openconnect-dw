@@ -319,7 +319,7 @@ async fn polkit_authorized(conn: &zbus::Connection, header: &Header<'_>) -> bool
       &subject,
       POLKIT_ACTION,
       &HashMap::new(),
-      CheckAuthorizationFlags::AllowUserInteraction.into(),
+      CheckAuthorizationFlags::ALLOW_USER_INTERACTION,
       "",
     )
     .await
@@ -615,12 +615,12 @@ pub async fn run(
   };
 
   let builder = if session {
-    zbus::connection::Builder::session()?
+    zbus::connection::Builder::session()
   } else {
-    zbus::connection::Builder::system()?
+    zbus::connection::Builder::system()
   };
 
-  let conn = builder.name(BUS_NAME)?.serve_at(OBJ_PATH, service)?.build().await?;
+  let conn = builder.name(BUS_NAME).serve_at(OBJ_PATH, service).build().await?;
   info!(
     "gpservice D-Bus interface ready on the {} bus: {BUS_NAME}",
     if session { "session" } else { "system" }
@@ -798,9 +798,7 @@ mod tests {
 
   fn call(method: &str) -> Message {
     Message::method_call(OBJ_PATH, method)
-      .unwrap()
       .sender(SENDER)
-      .unwrap()
       .build(&())
       .unwrap()
   }
