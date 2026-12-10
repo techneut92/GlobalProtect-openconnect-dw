@@ -7,7 +7,10 @@ use std::io;
 use gp_protocol::{CertificateReason, Failure, FailureKind};
 #[cfg(test)]
 use gpapi::error::ServerTlsError;
-use gpapi::error::{CertificateReason as TlsReason, PortalError, ServerTlsErrorKind, TokenError, TokenErrorKind};
+use gpapi::error::{
+  AuthDataParseError, CertificateReason as TlsReason, NonTunnelGateway, PortalError, ProtocolError, ServerTlsErrorKind,
+  TokenError, TokenErrorKind,
+};
 use gpapi::utils::GpError;
 
 /// The longest `detail` sent, in characters.
@@ -144,6 +147,15 @@ fn answered(source: &(dyn StdError + 'static)) -> Option<FailureKind> {
       401 | 403 | 512 => FailureKind::PortalRejected,
       _ => FailureKind::Protocol,
     });
+  }
+  if source.is::<ProtocolError>() {
+    return Some(FailureKind::Protocol);
+  }
+  if source.is::<NonTunnelGateway>() {
+    return Some(FailureKind::NonTunnelGateway);
+  }
+  if let Some(AuthDataParseError::AuthenticationFailed(status)) = source.downcast_ref() {
+    return Some(FailureKind::SamlRejected { status: detail(status) });
   }
   match source.downcast_ref::<PortalError>()? {
     PortalError::PreloginError(_) | PortalError::ConfigError(_) => Some(FailureKind::Protocol),
@@ -294,6 +306,24 @@ mod tests {
       (
         anyhow!("Failed to decode gateway login argument 3: invalid"),
         FailureKind::Protocol,
+      ),
+      (
+        anyhow::Error::new(ProtocolError::InvalidGatewayLogin).context("gateway login failed"),
+        FailureKind::Protocol,
+      ),
+      (
+        anyhow::Error::new(ProtocolError::UnsupportedSamlBinding("ARTIFACT".into())),
+        FailureKind::Protocol,
+      ),
+      (
+        anyhow::Error::new(NonTunnelGateway {
+          connection_type: "internal".into(),
+        }),
+        FailureKind::NonTunnelGateway,
+      ),
+      (
+        anyhow::Error::new(AuthDataParseError::AuthenticationFailed("-1".into())),
+        FailureKind::SamlRejected { status: "-1".into() },
       ),
       (anyhow!("something else"), FailureKind::Internal),
     ];
