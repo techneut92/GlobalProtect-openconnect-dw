@@ -67,13 +67,10 @@ fn build_libxml2(deps_dir: &Path, out_dir: &Path) -> PathBuf {
     .with("python", Some("no"))
     .with("icu", Some("no"))
     .with("http", Some("no"))
-    .with("ftp", Some("no"))
     .with("catalog", Some("no"))
-    .with("docbook", Some("no"))
     .with("legacy", Some("no"))
     .with("threads", Some("no"))
     .with("zlib", Some("no"))
-    .with("lzma", Some("no"))
     // Ensure position-independent code (safe for static linking)
     .cflag("-fPIC")
     .build();
@@ -189,6 +186,7 @@ fn main() {
   let oc_dst = build_openconnect(&deps_dir, &out_dir);
 
   // Only statically link libxml2 if `LIBXML2_STATIC` is set
+  println!("cargo:rerun-if-env-changed=LIBXML2_STATIC");
   if env::var("LIBXML2_STATIC").is_ok() {
     let _libxml2_dst = build_libxml2(&deps_dir, &out_dir);
   } else {

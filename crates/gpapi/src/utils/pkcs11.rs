@@ -4,7 +4,7 @@
 //! reqwest's native-tls `Identity` can't carry a PKCS#11 key (the private key is
 //! non-extractable). So for `pkcs11:` client certs we build a rustls
 //! `ClientConfig` whose client-cert resolver signs on the token via `cryptoki`,
-//! and feed it to reqwest via `ClientBuilder::use_preconfigured_tls`.
+//! and feed it to reqwest via `ClientBuilder::tls_backend_preconfigured`.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -12,7 +12,7 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use anyhow::{Context, Result, anyhow};
 use cryptoki::{
-  context::{CInitializeArgs, Pkcs11},
+  context::{CInitializeArgs, CInitializeFlags, Pkcs11},
   error::{Error as Pkcs11Error, RvError},
   mechanism::{
     Mechanism, MechanismType,
@@ -458,10 +458,9 @@ impl ServerCertVerifier for NoVerifier {
 
 /// The module, loaded on first use and then kept for the whole process. The
 /// tunnel's GnuTLS drives the same module in this process, and `C_Finalize` is
-/// process-wide: it would end the tunnel's sessions and its login too. A
-/// cryptoki context finalizes the module when its last handle drops, so no
-/// context is ever dropped. Every use reads the slot list afresh and opens a
-/// session of its own, which finds a card that was put back.
+/// process-wide: it would end the tunnel's sessions and its login too, so the
+/// context is never finalized or dropped. Every use reads the slot list afresh
+/// and opens a session of its own, which finds a card that was put back.
 static MODULE: Mutex<Option<&'static Pkcs11>> = Mutex::new(None);
 
 /// The module, loaded on first use. A failure to load it is not kept, so a
@@ -521,7 +520,9 @@ fn load_module() -> Result<Pkcs11, TokenError> {
     return Ok(pkcs11);
   }
   warn!("The PKCS#11 module saw no token when it was initialized; initializing it again to scan the readers");
-  drop(pkcs11);
+  if let Err(e) = pkcs11.finalize() {
+    warn!("Failed to finalize the PKCS#11 module: {e}");
+  }
   Ok(build_pkcs11_context()?.0)
 }
 
@@ -537,18 +538,13 @@ fn build_pkcs11_context() -> Result<(Pkcs11, bool), TokenError> {
       format!("failed to load PKCS#11 module: {e}"),
     )
   })?;
-  match pkcs11.initialize(CInitializeArgs::OsThreads) {
+  match pkcs11.initialize(CInitializeArgs::new(CInitializeFlags::OS_LOCKING_OK)) {
     Ok(()) => Ok((pkcs11, true)),
     Err(Pkcs11Error::Pkcs11(RvError::CryptokiAlreadyInitialized, _)) => {
       info!("PKCS#11 module already initialized in this process; reusing it");
       Ok((pkcs11, false))
     }
-    Err(e) => {
-      // Dropping it would finalize the module for another user that has it
-      // initialized.
-      std::mem::forget(pkcs11);
-      Err(e.into())
-    }
+    Err(e) => Err(e.into()),
   }
 }
 
@@ -686,7 +682,7 @@ fn token_certified_key(
   let token = TokenId::of(&pkcs11.get_token_info(slot)?);
   let session = pkcs11.open_ro_session(slot)?;
   login(&LOGINS, &token, user, pin, || {
-    session.login(UserType::User, Some(&AuthPin::new(pin.to_string())))
+    session.login(UserType::User, Some(&AuthPin::from(pin)))
   })?;
 
   // Find the client certificate and read its DER value.
@@ -755,6 +751,8 @@ fn token_certified_key(
 pub(crate) fn build_client_config(certified: Arc<CertifiedKey>, ignore_tls_errors: bool) -> Result<ClientConfig> {
   let resolver = Arc::new(StaticClientCertResolver { certified });
 
+  // ring has no post-quantum key exchange, but keeps aws-lc-sys out of the build
+  #[allow(deprecated)]
   let provider = Arc::new(rustls::crypto::ring::default_provider());
   let builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
     .with_safe_default_protocol_versions()
@@ -781,7 +779,7 @@ pub(crate) fn build_client_config(certified: Arc<CertifiedKey>, ignore_tls_error
 
 #[cfg(test)]
 mod tests {
-  use std::{mem::ManuallyDrop, sync::MutexGuard};
+  use std::sync::MutexGuard;
 
   use cryptoki::context::Function;
   use openssl::{
@@ -928,8 +926,8 @@ mod tests {
       .into_iter()
       .find(|slot| !pkcs11.get_token_info(*slot).unwrap().token_initialized())
       .unwrap();
-    let so_pin = AuthPin::new("so-pin".to_string());
-    let pin = AuthPin::new(pin.to_string());
+    let so_pin = AuthPin::from("so-pin");
+    let pin = AuthPin::from(pin);
     pkcs11.init_token(free, &so_pin, &label).unwrap();
     let session = pkcs11
       .open_rw_session(token_slot(pkcs11, Some(&label)).unwrap())
@@ -1034,12 +1032,11 @@ mod tests {
     drop(sign_in(&label, "1234").unwrap());
 
     // The tunnel's GnuTLS in this process: a context, a session and a login
-    // of its own. Its context is never dropped, which would finalize the
-    // module.
-    let tunnel = ManuallyDrop::new(other_context());
+    // of its own.
+    let tunnel = other_context();
     assert!(
       matches!(
-        tunnel.initialize(CInitializeArgs::OsThreads),
+        tunnel.initialize(CInitializeArgs::new(CInitializeFlags::OS_LOCKING_OK)),
         Err(Pkcs11Error::Pkcs11(RvError::CryptokiAlreadyInitialized, _))
       ),
       "the module is not initialized"
@@ -1047,9 +1044,7 @@ mod tests {
     let session = tunnel
       .open_ro_session(token_slot(&tunnel, Some(&label)).unwrap())
       .unwrap();
-    session
-      .login(UserType::User, Some(&AuthPin::new("1234".to_string())))
-      .unwrap();
+    session.login(UserType::User, Some(&AuthPin::from("1234"))).unwrap();
     let private_key = session
       .find_objects(&[Attribute::Class(ObjectClass::PRIVATE_KEY)])
       .unwrap()[0];
@@ -1088,7 +1083,7 @@ mod tests {
     let _softhsm = softhsm();
     let (label, key) = softhsm_token("1234");
 
-    drop(other_context());
+    other_context().finalize().unwrap();
     let failed = sign_in(&label, "1234").unwrap_err();
     assert_eq!(token_error(&failed), Some(TokenErrorKind::TokenError), "{failed:?}");
     assert!(!loaded(), "the finalized context is let go");

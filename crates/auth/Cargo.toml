@@ -27,10 +27,10 @@ uuid = { version = "1", optional = true, features = ["v4"] }
 tauri = { workspace = true, optional = true }
 regex = { workspace = true, optional = true }
 tokio-util = { workspace = true, optional = true }
-html-escape = { version = "0.2.13", optional = true }
+html-escape = { version = "0.3", optional = true }
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
-webkit2gtk = { version = "2", optional = true }
+webkit2gtk = { version = "3", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = { version = "0.6", optional = true }

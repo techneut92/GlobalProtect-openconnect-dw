@@ -183,7 +183,7 @@ pub struct GpParamsBuilder {
 
 impl GpParamsBuilder {
   pub fn new() -> Self {
-    let computer = whoami::fallible::hostname().unwrap_or_else(|_| String::from("localhost"));
+    let computer = whoami::hostname().unwrap_or_else(|_| String::from("localhost"));
 
     Self {
       is_gateway: false,
@@ -306,7 +306,7 @@ fn build_client(value: &GpParams, connect_timeout: Duration, timeout: Duration) 
   let mut builder = Client::builder()
     .connect_timeout(connect_timeout)
     .timeout(timeout)
-    .danger_accept_invalid_certs(value.ignore_tls_errors)
+    .tls_danger_accept_invalid_certs(value.ignore_tls_errors)
     .user_agent(&value.user_agent);
 
   if let Some(cert) = value.certificate.as_deref() {
@@ -319,11 +319,11 @@ fn build_client(value: &GpParams, connect_timeout: Duration, timeout: Duration) 
         value.pkcs11_user.unwrap_or_else(uzers::get_effective_uid),
         value.ignore_tls_errors,
       )?;
-      builder = builder.use_preconfigured_tls(tls);
+      builder = builder.tls_backend_preconfigured(tls);
     } else if crate::utils::winsign::is_winsign_uri(cert) {
       info!("Using Windows (powershell.exe) client certificate signer...");
       let tls = crate::utils::winsign::create_winsign_client_config(cert, value.ignore_tls_errors)?;
-      builder = builder.use_preconfigured_tls(tls);
+      builder = builder.tls_backend_preconfigured(tls);
     } else {
       info!("Using client certificate authentication...");
       let identity = create_identity(cert, value.sslkey.as_deref(), value.key_password.as_deref())?;

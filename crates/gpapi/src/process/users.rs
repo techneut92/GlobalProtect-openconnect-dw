@@ -8,7 +8,7 @@ pub fn get_user_by_name(username: &str) -> anyhow::Result<User> {
 }
 
 pub fn get_non_root_user() -> anyhow::Result<User> {
-  let current_user = whoami::username();
+  let current_user = whoami::username()?;
 
   let user = if current_user == "root" {
     get_real_user()?
@@ -24,7 +24,7 @@ pub fn get_non_root_user() -> anyhow::Result<User> {
 }
 
 pub fn get_current_user() -> anyhow::Result<User> {
-  let current_user = whoami::username();
+  let current_user = whoami::username()?;
   get_user_by_name(&current_user)
 }
 

@@ -26,7 +26,7 @@ pub fn create_identity(cert: &str, key: Option<&str>, passphrase: Option<&str>) 
   // through reqwest+native-tls here.
   // TODO(pkcs11): present the pkcs11 client cert for prelogin via a rustls
   // ClientConfig with a cryptoki-backed signing key, wired in through
-  // `reqwest::ClientBuilder::use_preconfigured_tls` in gp_params.rs.
+  // `reqwest::ClientBuilder::tls_backend_preconfigured` in gp_params.rs.
   if cert.starts_with("pkcs11:") {
     anyhow::bail!(
       "PKCS#11 client certificates are not yet supported for the portal/gateway prelogin \

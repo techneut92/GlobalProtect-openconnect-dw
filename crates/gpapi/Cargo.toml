@@ -27,7 +27,7 @@ serde_json.workspace = true
 whoami.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
-chacha20poly1305 = { version = "0.10", features = ["std"] }
+chacha20poly1305 = "0.11"
 redact-engine.workspace = true
 url.workspace = true
 regex.workspace = true
@@ -37,8 +37,7 @@ md5.workspace = true
 sha256.workspace = true
 machine-uid.workspace = true
 uuid = { workspace = true, features = ["v5"] }
-chrono.workspace = true
-humantime.workspace = true
+jiff.workspace = true
 
 # Optional dependencies for features
 tauri = { workspace = true, optional = true }
@@ -54,7 +53,7 @@ os_info = { version = "3", default-features = false }
 
 # Dependencies for Linux and other OSes only
 [target.'cfg(not(any(target_os="macos", target_os="windows")))'.dependencies]
-gtk = { version = "0.18", optional = true }
+gtk = { version = "0.19", optional = true }
 
 [features]
 tauri = ["dep:tauri", "dep:gtk"]

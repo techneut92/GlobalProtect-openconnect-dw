@@ -268,7 +268,7 @@ impl<'a> HostInfoCollector<'a> {
       os_vendor: "Linux",
       os_version: &self.args.os_version,
       host_id: host_utils::derive_uuid(&[]),
-      host_name: whoami::devicename(),
+      host_name: device_name(),
       software_version: "",
       domain: String::new(),
       network_interfaces: vec![iface],
@@ -307,7 +307,7 @@ impl<'a> HostInfoCollector<'a> {
       os_vendor: "Apple",
       os_version: &self.args.os_version,
       host_id,
-      host_name: whoami::devicename(),
+      host_name: device_name(),
       software_version: host_utils::get_macos_version(),
       domain: self.get_domain(),
       network_interfaces: vec![iface],
@@ -358,7 +358,7 @@ impl<'a> HostInfoCollector<'a> {
       os_vendor: "Microsoft",
       os_version: &self.args.os_version,
       host_id,
-      host_name: whoami::devicename(),
+      host_name: device_name(),
       software_version: host_utils::get_windows_version(),
       domain: self.get_domain(),
       network_interfaces: ifaces,
@@ -400,14 +400,20 @@ fn detect_microsoft_defender_blocking() -> Option<DefenderInfo> {
 // Utility Functions
 // ============================================================================
 
+fn device_name() -> String {
+  whoami::devicename()
+    .or_else(|_| whoami::hostname())
+    .unwrap_or_else(|_| "LocalHost".to_string())
+}
+
 /// Get current time components for HIP report
 fn get_current_time_components() -> (String, String, String, String) {
-  let now = chrono::Local::now();
+  let now = jiff::ZonedDateTime::now();
   (
-    now.format("%m/%d/%Y %H:%M:%S").to_string(),
-    now.format("%d").to_string(),
-    now.format("%m").to_string(),
-    now.format("%Y").to_string(),
+    now.strftime("%m/%d/%Y %H:%M:%S").to_string(),
+    now.strftime("%d").to_string(),
+    now.strftime("%m").to_string(),
+    now.strftime("%Y").to_string(),
   )
 }
 

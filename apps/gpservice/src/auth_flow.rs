@@ -60,7 +60,7 @@ impl ProbeSlots {
   fn take(&'static self) -> Option<ProbeSlot> {
     self
       .running
-      .fetch_update(Ordering::AcqRel, Ordering::Acquire, |running| {
+      .try_update(Ordering::AcqRel, Ordering::Acquire, |running| {
         (running < self.max).then_some(running + 1)
       })
       .ok()

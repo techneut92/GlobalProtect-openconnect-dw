@@ -198,10 +198,7 @@ mod tests {
 
   #[test]
   fn only_a_service_without_the_method_is_stopped_by_status() {
-    let reply = Message::method_call(OBJ_PATH, STOP_IF_IDLE)
-      .unwrap()
-      .build(&())
-      .unwrap();
+    let reply = Message::method_call(OBJ_PATH, STOP_IF_IDLE).build(&()).unwrap();
     let error = |name: &str| zbus::Error::MethodError(OwnedErrorName::try_from(name).unwrap(), None, reply.clone());
     assert!(unknown_method(&error("org.freedesktop.DBus.Error.UnknownMethod")));
     assert!(!unknown_method(&error("org.freedesktop.DBus.Error.AccessDenied")));

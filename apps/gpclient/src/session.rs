@@ -113,10 +113,8 @@ fn build_session_warning_schedule(session_info: &SessionInfo) -> Option<SessionW
   let warning_secs = if let Some(user_expires) = session_info.user_expires {
     let now = unix_timestamp();
     user_expires.saturating_sub(warning.prior_secs).saturating_sub(now)
-  } else if let Some(lifetime_secs) = session_info.lifetime_secs {
-    lifetime_secs.saturating_sub(warning.prior_secs)
   } else {
-    return None;
+    session_info.lifetime_secs?.saturating_sub(warning.prior_secs)
   };
 
   Some(SessionWarningSchedule {

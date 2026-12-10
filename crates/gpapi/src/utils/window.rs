@@ -22,11 +22,7 @@ mod unix {
   use std::{process::ExitStatus, time::Duration};
 
   use anyhow::bail;
-  use gtk::{
-    EventBox,
-    glib::Cast,
-    traits::{EventBoxExt, GtkWindowExt, WidgetExt},
-  };
+  use gtk::{EventBox, prelude::*};
   use log::info;
   use tauri::WebviewWindow;
   use tokio::process::Command;
@@ -77,11 +73,11 @@ mod unix {
     let mut counter = 0;
 
     loop {
-      if let Ok(exit_status) = wmctrl_try_raise_window(title).await {
-        if exit_status.success() {
-          info!("Window raised after {} attempts", counter + 1);
-          return Ok(());
-        }
+      if let Ok(exit_status) = wmctrl_try_raise_window(title).await
+        && exit_status.success()
+      {
+        info!("Window raised after {} attempts", counter + 1);
+        return Ok(());
       }
 
       if counter >= 10 {

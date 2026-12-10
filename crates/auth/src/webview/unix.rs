@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::rc::Rc;
 
 use anyhow::bail;
 use gpapi::utils::redact::redact_uri;
@@ -61,8 +61,8 @@ pub trait PlatformWebviewOnResponse {
 impl PlatformWebviewOnResponse for PlatformWebview {
   fn on_response(&self, callback: Box<dyn Fn(anyhow::Result<WebResource, AuthError>) + 'static>) {
     let wv = self.inner();
-    let callback = Arc::new(callback);
-    let callback_clone = Arc::clone(&callback);
+    let callback = Rc::new(callback);
+    let callback_clone = Rc::clone(&callback);
 
     wv.connect_load_changed(move |wv, event| {
       if event != LoadEvent::Finished {
@@ -84,7 +84,7 @@ impl PlatformWebviewOnResponse for PlatformWebview {
     wv.connect_load_failed_with_tls_errors(move |_wv, uri, cert, err| {
       let redacted_uri = redact_uri(uri);
       warn!(
-        "Failed to load uri: {} with error: {}, cert: {}",
+        "Failed to load uri: {} with error: {:?}, cert: {:?}",
         redacted_uri, err, cert
       );
 

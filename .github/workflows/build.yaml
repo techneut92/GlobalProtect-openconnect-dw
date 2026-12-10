@@ -51,14 +51,14 @@ jobs:
     runs-on: ubuntu-latest
     needs: [setup-matrix]
     steps:
-    - uses: pnpm/action-setup@v5
+    - uses: pnpm/action-setup@v6
       with:
-        version: 9
+        version: 12
     - name: Prepare workspace
       run: rm -rf source && mkdir -p source/artifacts
 
     - name: Checkout GlobalProtect-openconnect
-      uses: actions/checkout@v6
+      uses: actions/checkout@v7
       with:
         token: ${{ github.token }}
         repository: techneut92/GlobalProtect-openconnect-dw
@@ -104,9 +104,9 @@ jobs:
     needs:
     - tarball
     steps:
-    - uses: pnpm/action-setup@v5
+    - uses: pnpm/action-setup@v6
       with:
-        version: 9
+        version: 12
 
     - name: Prepare workspace
       run: rm -rf source-offline && mkdir source-offline
@@ -281,7 +281,7 @@ jobs:
         dnf -y install --setopt=install_weak_deps=False \
           git rpm-build rpmdevtools cargo make xz tar gzip findutils copr-cli
     - name: Checkout (with submodules)
-      uses: actions/checkout@v6
+      uses: actions/checkout@v7
       with:
         submodules: recursive
     - name: Trust the workspace (container checkout)
@@ -324,7 +324,7 @@ jobs:
         platform=${{ matrix.platform }}
         echo "PLATFORM_PAIR=${platform//\//-}" >> "$GITHUB_ENV"
     - name: Checkout GlobalProtect-openconnect
-      uses: actions/checkout@v6
+      uses: actions/checkout@v7
       with:
         token: ${{ github.token }}
         repository: techneut92/GlobalProtect-openconnect-dw
@@ -381,7 +381,7 @@ jobs:
       run: rm -rf gh-release && mkdir gh-release
 
     - name: Checkout GlobalProtect-openconnect
-      uses: actions/checkout@v6
+      uses: actions/checkout@v7
       with:
         token: ${{ github.token }}
         repository: techneut92/GlobalProtect-openconnect-dw
@@ -425,7 +425,7 @@ jobs:
       - gh-release
     steps:
     - name: Checkout GlobalProtect-openconnect
-      uses: actions/checkout@v6
+      uses: actions/checkout@v7
       with:
         repository: techneut92/GlobalProtect-openconnect-dw
         ref: ${{ github.ref }}

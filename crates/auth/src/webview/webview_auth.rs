@@ -184,7 +184,7 @@ impl<'a> WebviewAuthenticator<'a> {
 
     let auth_request = match self.auth_request {
       Some(auth_request) => auth_request.to_string(),
-      None => auth_prelogin(&self.server, &self.gp_params).await?,
+      None => auth_prelogin(self.server, self.gp_params).await?,
     };
 
     let (tx, rx) = oneshot::channel::<anyhow::Result<()>>();
@@ -256,7 +256,7 @@ impl<'a> WebviewAuthenticator<'a> {
       document.body.appendChild(loading);
     "#)?;
 
-    let auth_request = auth_prelogin(&self.server, &self.gp_params).await?;
+    let auth_request = auth_prelogin(self.server, self.gp_params).await?;
     let (tx, rx) = oneshot::channel::<anyhow::Result<()>>();
     auth_window.with_webview(move |wv| {
       let result = wv.load_auth_request(&auth_request);
