@@ -113,7 +113,8 @@ systemctl reboot
 ```
 
 Or grab the `.rpm` from the
-[release](https://github.com/techneut92/GlobalProtect-openconnect-dw/releases):
+[release](https://github.com/techneut92/GlobalProtect-openconnect-dw/releases),
+built on Fedora 44 (it needs glibc 2.42 or newer):
 
 ```bash
 sudo dnf install ./globalprotect-openconnect-dw-*.rpm
@@ -131,12 +132,8 @@ sudo dnf copr enable techneut92/globalprotect-openconnect-dw
 sudo dnf install globalprotect-openconnect-dw
 ```
 
-Or a manual `.rpm` from the
-[release](https://github.com/techneut92/GlobalProtect-openconnect-dw/releases):
-
-```bash
-sudo dnf install ./globalprotect-openconnect-dw-*.rpm
-```
+The `.rpm` on the release page needs a newer glibc than Enterprise Linux 10
+has; take the COPR build.
 
 > EL **9** is not built: its Rust (1.84) is older than the 1.95 the backend
 > needs.
@@ -185,6 +182,8 @@ Or build an AUR package from its PKGBUILD in this repository:
 ---
 
 ### Alpine
+
+Alpine 3.24 or newer:
 
 ```bash
 sudo apk add --allow-untrusted ./globalprotect-openconnect-dw-*.apk
