@@ -62,3 +62,5 @@ tokio = { workspace = true, features = ["rt-multi-thread"] }
 tauri = ["dep:tauri", "dep:gtk"]
 clap = ["dep:clap", "dep:clap-verbosity-flag"]
 logger = ["dep:env_logger", "dep:log-reload"]
+# Constructors for the tests of other crates.
+test-support = []

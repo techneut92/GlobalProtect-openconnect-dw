@@ -58,6 +58,20 @@ impl GatewayRoute {
     }
     ok
   }
+
+  #[cfg(test)]
+  pub(crate) fn fixed(gw_ip: &str, dev: &str) -> Self {
+    Self {
+      gw_ip: gw_ip.to_string(),
+      nexthop: None,
+      dev: dev.to_string(),
+    }
+  }
+
+  #[cfg(test)]
+  pub(crate) fn gateway_ip(&self) -> &str {
+    &self.gw_ip
+  }
 }
 
 /// Ask the kernel how it reaches `gw_ip` and return `(next-hop, dev)` when that

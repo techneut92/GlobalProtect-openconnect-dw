@@ -11,7 +11,7 @@ use tokio::sync::mpsc;
 
 use crate::attempt::Machine;
 use crate::auth_flow::GatewayAuth;
-use crate::legacy::LegacyTunnel;
+use crate::vpn_task::VpnTunnel;
 
 /// `<package version> (<short commit>)`, which `--version` and the
 /// `Version` property report.
@@ -58,11 +58,12 @@ impl Cli {
     // setenv that grows the environment.
     let session = std::env::var_os("GP_DBUS_SESSION").is_some();
 
-    let (tunnel, connection) = LegacyTunnel::new();
+    let tunnel = VpnTunnel::new();
+    let resumer = tunnel.resumer();
     let machine = Machine::new(GatewayAuth, tunnel);
     // Resume-from-sleep watcher on logind, which only the system bus has.
     if !session {
-      tokio::spawn(crate::sleep_monitor::run(connection));
+      tokio::spawn(crate::sleep_monitor::run(resumer));
     }
 
     let (shutdown_tx, mut shutdown_rx) = mpsc::channel::<()>(4);

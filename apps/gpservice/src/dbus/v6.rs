@@ -215,7 +215,18 @@ impl Service2 {
   pub(crate) async fn statistics(&self, #[zbus(header)] header: Header<'_>) -> Result<String> {
     let caller = self.core.gate.identify(&header).await.ok();
     let sees = caller.is_some_and(|caller| self.core.clients().sees(caller.uid));
-    let statistics = if sees { self.core.machine.statistics() } else { None };
+    let statistics = if sees {
+      let machine = self.core.machine.clone();
+      self
+        .core
+        .tokio
+        .spawn_blocking(move || machine.statistics())
+        .await
+        .ok()
+        .flatten()
+    } else {
+      None
+    };
     json(&statistics)
   }
 

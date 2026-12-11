@@ -27,4 +27,5 @@ uzers.workspace = true
 urlencoding.workspace = true
 
 [dev-dependencies]
+gpapi = { path = "../../crates/gpapi", features = ["test-support"] }
 tempfile.workspace = true
