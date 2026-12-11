@@ -420,6 +420,11 @@
   libxml2 in `/usr/share/licenses/<package>`, and the deb names them in its
   `copyright` file. Before, those packages shipped none of them, although
   the MIT licences of gpapi and libxml2 ask for their notice with every copy.
+- **A release made again keeps its tag.** When the release job ran again for
+  a tag, it deleted the tag with the old release, and the new release
+  created it again on the newest commit of `main`, so the tag could name
+  another commit than the one built. The tag now stays, and a release is
+  only made for a tag that exists.
 
 ### Security
 

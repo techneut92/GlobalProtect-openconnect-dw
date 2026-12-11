@@ -50,14 +50,16 @@ release_snapshot() {
 }
 
 release_tag() {
+  # The tag stays: a release made again must not move it to the default branch.
   echo "Removing existing release..."
-  gh -R "$REPO" release delete "$TAG" --yes --cleanup-tag || true
+  gh -R "$REPO" release delete "$TAG" --yes || true
 
   echo "Creating release..."
   # Upload the source tarballs and all native packages (deb/rpm/apk/pkg/binary)
   # built by the build-gp matrix. This repo is backend-only; the graphical
   # client (gp-client) is released from its own project.
   gh -R "$REPO" release create "$TAG" \
+    --verify-tag \
     --title "$TAG" \
     --notes "$RELEASE_NOTES" \
     "${PRERELEASE_FLAGS[@]}" \
