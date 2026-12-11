@@ -136,6 +136,11 @@
   `vX.Y.Z` or `vX.Y.Z-rc.N` of the version in `Cargo.toml` fails the
   build. `make` takes a release candidate from `PRERELEASE=rc.N` or a
   `PRERELEASE` file.
+- **Release candidates are GitHub prereleases.** A `vX.Y.Z-rc.N` tag
+  publishes a GitHub prerelease, never marked as the latest release, with
+  the packages, `SHA256SUMS` and the notes under `[Unreleased]` in this
+  changelog. A tilde in a package's file name becomes a dot, as on GitHub.
+  COPR, OBS, the PPA, the AUR and Docker Hub take final releases only.
 
 ### Changed
 

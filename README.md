@@ -347,7 +347,9 @@ apk `1.7.0_rc1`. `make package-versions` prints them.
 
 Release artifacts are produced automatically by CI on each `vX.Y.Z` tag
 (`.github/workflows/build.yaml`) and attached to the GitHub release with a
-`SHA256SUMS` file. The channels:
+`SHA256SUMS` file. A `vX.Y.Z-rc.N` tag publishes a GitHub prerelease only,
+with the notes under `[Unreleased]` in `changelog.md`; the other channels
+take final releases. The channels:
 
 - **GitHub Releases:** `.rpm`, `.deb`, `.pkg.tar.zst`, `.apk` and
   `.bin.tar.xz`. Live.

@@ -394,8 +394,9 @@ jobs:
   # Publish to Fedora COPR — only after rpm-install-test passes, so a package
   # that fails the smoke test is never published. Release tags only. Builds its
   # own offline SRPM from source and submits it (COPR compiles all 6 chroots).
+  # A release candidate (vX.Y.Z-rc.N) publishes only its GitHub prerelease.
   copr-publish:
-    if: ${{ startsWith(github.ref, 'refs/tags/') }}
+    if: ${{ startsWith(github.ref, 'refs/tags/') && !contains(github.ref_name, '-') }}
     # Gate on the FULL build set (same as gh-release): a release is atomic, so
     # the backend must not publish to COPR if any build phase failed. Otherwise a
     # tag could ship a half-release (backend on COPR but no GitHub release).
@@ -447,7 +448,8 @@ jobs:
 
   build-docker-image:
     # Disabled: builds and pushes a container image to Docker Hub (needs
-    # DOCKER_HUB_USERNAME/TOKEN secrets). Re-enable when you set up publishing.
+    # DOCKER_HUB_USERNAME/TOKEN secrets). Re-enable when you set up publishing,
+    # with the final-tag condition of copr-publish.
     if: false
     strategy:
       fail-fast: false
@@ -543,7 +545,7 @@ jobs:
       with:
         path: gh-release/gp/.build/artifacts
 
-    - name: Rename APK artifacts
+    - name: Rename the artifacts for the release
       run: |
         shopt -s nullglob
 
@@ -552,6 +554,12 @@ jobs:
         done
         for file in gh-release/gp/.build/artifacts/artifact-gp-apk-ubuntu-24.04-arm/*.apk; do
           mv "$file" "${file%.apk}-aarch64.apk"
+        done
+        # GitHub renames the tilde of a release candidate's rpm and deb to a
+        # dot; rename them first, so SHA256SUMS names the assets.
+        for file in gh-release/gp/.build/artifacts/artifact-*/*~*; do
+          name=$(basename "$file")
+          mv "$file" "$(dirname "$file")/${name//\~/.}"
         done
 
     # gh-release.sh uploads artifact-gp-*/*, so the checksums go along.
@@ -577,9 +585,9 @@ jobs:
   # OBS servers. Tag releases only (never the workflow_dispatch snapshot),
   # after the GitHub release exists — OBS's download_url service fetches the
   # .offline.tar.gz release asset server-side. Needs the OBS_USERNAME and
-  # OBS_PASSWORD secrets (api.opensuse.org login).
+  # OBS_PASSWORD secrets (api.opensuse.org login). Not for a release candidate.
   obs-publish:
-    if: ${{ startsWith(github.ref, 'refs/tags/') }}
+    if: ${{ startsWith(github.ref, 'refs/tags/') && !contains(github.ref_name, '-') }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -619,7 +627,8 @@ jobs:
 
   publish-docker-image:
     # Disabled: publishes the multi-arch image manifest to Docker Hub (needs
-    # DOCKER_HUB_USERNAME/TOKEN secrets). Re-enable alongside build-docker-image.
+    # DOCKER_HUB_USERNAME/TOKEN secrets). Re-enable alongside build-docker-image,
+    # with its condition.
     if: false
     needs:
       - build-docker-image

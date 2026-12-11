@@ -4,7 +4,8 @@ name: COPR (manual)
 # chroot without cutting a release). The RELEASE flow is handled by the
 # `copr-publish` job in build.yaml, which is gated on the rpm-install-test so a
 # package that fails the smoke test is never published — do NOT add a tag
-# trigger here or releases would publish to COPR twice (and ungated).
+# trigger here or releases would publish to COPR twice (and ungated). Run it
+# on a final release tag (vX.Y.Z); a release candidate is not published here.
 on:
   workflow_dispatch:
 
@@ -27,6 +28,16 @@ jobs:
     container:
       image: registry.fedoraproject.org/fedora:latest
     steps:
+      - name: Refuse anything but a final release tag
+        shell: bash
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          if [[ ! "$REF" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::COPR builds final release tags (vX.Y.Z) only; run this on one, not $REF"
+            exit 1
+          fi
+
       - name: Install tooling
         run: |
           dnf -y install --setopt=install_weak_deps=False \
