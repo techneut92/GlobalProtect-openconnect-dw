@@ -1,29 +1,25 @@
 //! Resume-from-sleep watcher.
 //!
-//! After a suspend the tunnel's peer state is dead, but openconnect only finds
-//! out via DPD (minutes) and then retries quietly while the UI still claims
-//! "Connected". Watch logind's `PrepareForSleep` on the system bus and, on
-//! resume, force an immediate teardown-and-reconnect (state → Reconnecting so
-//! the UI is honest about it). openconnect's own retry/backoff (up to
-//! `reconnect_timeout`) absorbs the seconds Wi-Fi needs to reassociate.
+//! After a suspend the tunnel's peer is gone, but openconnect only finds out
+//! through dead peer detection, minutes later, while the state still says
+//! `Connected`. Watch logind's `PrepareForSleep` on the system bus and, on
+//! resume, show `Reconnecting` and reconnect the tunnel in place at once.
 //!
-//! Best-effort: if there is no logind (or no system bus — e.g. some dev
-//! setups), log and run without the watcher rather than failing the service.
-
-use std::sync::Arc;
+//! Best effort: without logind or a system bus, as in some development
+//! setups, the service runs without the watcher.
 
 use futures::StreamExt;
 use log::{info, warn};
 
-use crate::vpn_task::VpnTaskContext;
+use crate::vpn_task::Resumer;
 
-pub async fn run(ctx: Arc<VpnTaskContext>) {
-  if let Err(err) = watch(ctx).await {
+pub async fn run(resumer: Resumer) {
+  if let Err(err) = watch(resumer).await {
     warn!("Sleep monitor unavailable: {}", err);
   }
 }
 
-async fn watch(ctx: Arc<VpnTaskContext>) -> anyhow::Result<()> {
+async fn watch(resumer: Resumer) -> anyhow::Result<()> {
   let conn = zbus::Connection::system().await?;
   let proxy = zbus::Proxy::new(
     &conn,
@@ -49,7 +45,7 @@ async fn watch(ctx: Arc<VpnTaskContext>) -> anyhow::Result<()> {
       info!("System is going to sleep");
     } else {
       info!("System resumed from sleep");
-      ctx.reconnect().await;
+      resumer.resume().await;
     }
   }
 

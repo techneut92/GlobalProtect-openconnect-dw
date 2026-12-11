@@ -105,6 +105,12 @@
   the PIN has its own field.
 - **Protocol 6 `Probe`** reports what the server asks for, with the SAML
   binding and whether the system browser may be used, or a typed error.
+- **The connection state carries the tunnel details.** Protocol 6 shows in
+  `connected` and `reconnecting` the tunnel details openconnect reports and
+  whether packets take ESP or TLS. They are sent again when packets switch
+  between ESP and TLS and when the tunnel was rebuilt after a drop, and only
+  when they changed; openconnect's own reconnect keeps the details of the
+  tunnel's setup. The traffic counters come from openconnect, with their age.
 
 ### Changed
 
@@ -215,6 +221,31 @@
   password sign-in to the portal, for a gateway that asks for it again. A
   smart-card error in the portal's prelogin now ends the sign-in, where
   1.6.1 went on without the portal's region.
+- **A dropped tunnel is rebuilt with backoff for up to 10 minutes.** When a
+  tunnel that was up loses the gateway, openconnect first reconnects in place
+  for the connection's reconnect timeout, 300 seconds unless the connection
+  sets another, and the state stays `connected` meanwhile, as in 1.6.1. When
+  that fails, the backend rebuilds the tunnel after a random wait of up to 2
+  seconds, doubling up to a minute, for 10 more minutes, where 1.6.1 gave up
+  after 10 quick tries. Before each try it checks that the gateway answers
+  on the port of its address, where 1.6.1 always tried port 443. Protocol 6
+  shows each try and when the backend gives up. A tunnel that never came up
+  is not tried again: the connection fails with openconnect's reason.
+- **A session the gateway ended is not tried again.** When the gateway no
+  longer accepts the session, the connection ends at once, where 1.6.1 tried
+  10 more times. A removed smart card also ends it during the waits between
+  tries.
+- **The tunnel sends the host ID of the sign-in.** After the backend's own
+  sign-in the tunnel sends the host ID that sign-in used. A protocol 6
+  connection tries the gateway's IPv4 or IPv6 address first, as its request
+  asks.
+- **After a resume the route to the gateway openconnect used is kept.** The
+  backend pins the route to the address the tunnel connected to, where 1.6.1
+  used the first address of the gateway's name.
+- **A new tunnel waits for the previous one.** openconnect starts only once
+  the previous tunnel has ended, so two never share the tunnel device, its
+  routes or its DNS settings. When the previous tunnel takes longer than 10
+  seconds, the new connection fails.
 
 ### Removed
 

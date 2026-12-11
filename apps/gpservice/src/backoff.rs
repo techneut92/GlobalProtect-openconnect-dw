@@ -2,8 +2,6 @@
 //! factor 2 and a 60 s cap, inside a 600 s wall-clock budget counted from the
 //! first reconnect.
 
-#![allow(dead_code, reason = "the reconnects of the 1.7.0 tunnel use it")]
-
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::time::Duration;

@@ -1,27 +1,14 @@
-//! The 1.6.1 tunnel behind the [`Tunnel`] trait, until the tunnel of 1.7.0
-//! replaces it: an issued gateway session runs as the v5 `ConnectRequest`
-//! and checked inputs it would have come with.
+//! What the v5 `Connect` brings, and the v5 request an issued gateway
+//! session would have come with.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
-
-use futures::future::BoxFuture;
 use gp_protocol::v5;
-use gp_protocol::{
-  ClientOs, Extension, Failure, FailureKind, SessionInfo, SessionWarning, TunnelAddress, TunnelConfiguration,
-  TunnelStatistics, TunnelTransport,
-};
-use log::info;
-use tokio::sync::{mpsc, watch};
+use gp_protocol::{ClientOs, Failure, FailureKind};
 
-use crate::attempt::{Attempt, AttemptInput, Request, Signed, Tunnel, TunnelEnd, TunnelEvent, TunnelRun, TunnelUp};
+use crate::attempt::{AttemptInput, Request, Signed};
 use crate::auth_flow::GatewaySession;
-use crate::backoff::Budget;
 use crate::compat_v5;
 use crate::failure;
 use crate::guard::Vetted;
-use crate::vpn_task::VpnTaskContext;
 
 /// What a v5 `Connect` runs on: the caller's gateway cookie and the checked
 /// request.
@@ -82,212 +69,6 @@ fn tunnel_request(
     ignore_tls_errors: request.target.ignore_tls_errors,
   };
   Ok((vetted.apply(args), vetted))
-}
-
-/// The 1.6.1 tunnel: one connection context for the process, which the
-/// sleep monitor also drives, and the state it reports.
-pub(crate) struct LegacyTunnel {
-  context: Arc<VpnTaskContext>,
-  states: watch::Receiver<v5::VpnState>,
-}
-
-impl LegacyTunnel {
-  pub(crate) fn new() -> (Self, Arc<VpnTaskContext>) {
-    let (states_tx, states) = watch::channel(v5::VpnState::disconnected());
-    let context = Arc::new(VpnTaskContext::new(states_tx));
-    let tunnel = Self {
-      context: Arc::clone(&context),
-      states,
-    };
-    (tunnel, context)
-  }
-}
-
-impl Tunnel<GatewaySession> for LegacyTunnel {
-  fn start<'a>(
-    &'a self,
-    attempt: &'a Attempt,
-    input: &'a AttemptInput,
-    signed: &'a Signed<GatewaySession>,
-    events: mpsc::UnboundedSender<TunnelEvent>,
-  ) -> BoxFuture<'a, Result<Arc<dyn TunnelRun>, Failure>> {
-    Box::pin(async move {
-      let server = signed.gateway.address.clone();
-      let mut states = self.states.clone();
-      states.mark_unchanged();
-      let (request, vetted) = tunnel_request(input, signed)?;
-      self.context.connect(request, vetted).await;
-      if matches!(*states.borrow(), v5::VpnState::Disconnected(_)) {
-        return Err(failure::of(
-          FailureKind::TunnelFailed,
-          "openconnect could not start the tunnel",
-          Some(&server),
-        ));
-      }
-      let run = Arc::new(LegacyRun {
-        context: Arc::clone(&self.context),
-        stopping: AtomicBool::new(false),
-        interface: Mutex::new(None),
-      });
-      info!("Attempt {}: openconnect started for {server}", attempt.id());
-      tokio::spawn(forward(states, events, Arc::clone(&run), server));
-      Ok(run as Arc<dyn TunnelRun>)
-    })
-  }
-
-  /// The connection thread runs, also past the attempt when its teardown
-  /// outlasts the stop limit, as 1.6.1 counted it.
-  fn busy(&self) -> bool {
-    self.context.busy()
-  }
-}
-
-struct LegacyRun {
-  context: Arc<VpnTaskContext>,
-  stopping: AtomicBool,
-  interface: Mutex<Option<String>>,
-}
-
-impl TunnelRun for LegacyRun {
-  fn stop(&self) -> BoxFuture<'static, ()> {
-    self.stopping.store(true, Ordering::SeqCst);
-    let context = Arc::clone(&self.context);
-    Box::pin(async move {
-      context.disconnect().await;
-    })
-  }
-
-  fn statistics(&self) -> Option<TunnelStatistics> {
-    let interface = self.interface.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
-    let valid = !interface.starts_with('.')
-      && interface
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
-    if !valid {
-      return None;
-    }
-    let read = |name: &str| -> Option<u64> {
-      std::fs::read_to_string(format!("/sys/class/net/{interface}/statistics/{name}"))
-        .ok()?
-        .trim()
-        .parse()
-        .ok()
-    };
-    Some(TunnelStatistics {
-      rx_bytes: read("rx_bytes")?,
-      tx_bytes: read("tx_bytes")?,
-      rx_packets: read("rx_packets")?,
-      tx_packets: read("tx_packets")?,
-      age_ms: 0,
-    })
-  }
-}
-
-fn now_secs() -> u64 {
-  SystemTime::now()
-    .duration_since(UNIX_EPOCH)
-    .map_or(0, |since| since.as_secs())
-}
-
-/// The tunnel's v5 states as tunnel events, until it ends or is stopped.
-async fn forward(
-  mut states: watch::Receiver<v5::VpnState>,
-  events: mpsc::UnboundedSender<TunnelEvent>,
-  run: Arc<LegacyRun>,
-  server: String,
-) {
-  let mut up_once = false;
-  let mut retries = 0;
-  let mut budget: Option<Budget> = None;
-  loop {
-    let state = states.borrow_and_update().clone();
-    let event = match state {
-      v5::VpnState::Connected(info) => {
-        up_once = true;
-        retries = 0;
-        budget = None;
-        *run.interface.lock().unwrap_or_else(|e| e.into_inner()) = info.tun_iface().map(str::to_owned);
-        Some(TunnelEvent::Up(Box::new(tunnel_up(&info))))
-      }
-      v5::VpnState::Reconnecting(_) if up_once => {
-        retries += 1;
-        let budget = *budget.get_or_insert_with(|| Budget::starting(now_secs()));
-        Some(TunnelEvent::Reconnecting {
-          retry: retries,
-          gives_up_at: budget.gives_up_at(),
-        })
-      }
-      v5::VpnState::Disconnected(_) if run.stopping.load(Ordering::SeqCst) => return,
-      v5::VpnState::Disconnected(reason) => {
-        let end = match reason {
-          v5::DisconnectReason::SmartCardUnavailable => TunnelEnd::SmartCardRemoved,
-          v5::DisconnectReason::User if up_once => TunnelEnd::Dropped { retries, failure: None },
-          v5::DisconnectReason::User => TunnelEnd::Failed(failure::of(
-            FailureKind::TunnelFailed,
-            "openconnect ended before the tunnel came up",
-            Some(&server),
-          )),
-        };
-        let _ = events.send(TunnelEvent::Ended(end));
-        return;
-      }
-      _ => None,
-    };
-    if let Some(event) = event
-      && events.send(event).is_err()
-    {
-      return;
-    }
-    if states.changed().await.is_err() {
-      return;
-    }
-  }
-}
-
-fn tunnel_up(info: &v5::ConnectedInfo) -> TunnelUp {
-  let address = |text: &str, full: u8| match text.split_once('/') {
-    Some((address, prefix)) => TunnelAddress {
-      address: address.to_string(),
-      prefix_length: prefix.parse().unwrap_or(full),
-    },
-    None => TunnelAddress {
-      address: text.to_string(),
-      prefix_length: full,
-    },
-  };
-  TunnelUp {
-    tunnel: TunnelConfiguration {
-      interface: info.tun_iface().unwrap_or_default().to_string(),
-      ipv4: info.ipv4().map(|text| address(text, 32)),
-      ipv6: info.ipv6().map(|text| address(text, 128)),
-      gateway_ip: String::new(),
-      dns: Vec::new(),
-      search_domains: Vec::new(),
-      split_dns: Vec::new(),
-      included_routes: Vec::new(),
-      excluded_routes: Vec::new(),
-      mtu: 0,
-      truncated: false,
-    },
-    transport: TunnelTransport::Negotiating,
-    session: info.session_info().map(|session| {
-      let warning = |warning: &v5::SessionWarning| SessionWarning {
-        prior_secs: warning.prior_secs,
-        message: warning.message.clone(),
-      };
-      SessionInfo {
-        expires_at: session
-          .user_expires
-          .map(u64::from)
-          .or_else(|| session.lifetime_secs.map(|lifetime| now_secs() + u64::from(lifetime))),
-        lifetime_warning: session.lifetime_warning.as_ref().map(warning),
-        inactivity_warning: session.inactivity_warning.as_ref().map(warning),
-        admin_logout_message: session.admin_logout_message.clone(),
-        can_extend: false,
-        extension: Extension::None,
-      }
-    }),
-  }
 }
 
 #[cfg(test)]
@@ -406,30 +187,5 @@ mod tests {
     assert_eq!(args.key_password().as_deref(), Some("hunter2-pw"));
     assert_eq!(args.vpnc_script(), None, "openconnect's default script");
     assert_eq!(args.reconnect_timeout(), 300, "the 1.6.1 default without one");
-  }
-
-  #[test]
-  fn v5_tunnel_facts_become_a_tunnel_configuration() {
-    let gateway = v5::Gateway::new("gw".into(), "gw.example.com".into());
-    let info = v5::ConnectInfo::new("vpn.example.com".into(), gateway, vec![]);
-    let session = v5::SessionInfo {
-      user_expires: Some(1_700_043_200),
-      lifetime_secs: Some(43_200),
-      allow_extend_session: true,
-      ..Default::default()
-    };
-    let connected = v5::ConnectedInfo::new(info, Some(session)).with_tunnel(
-      Some("tun0".into()),
-      Some("10.0.0.2".into()),
-      Some("fd00::2/64".into()),
-    );
-    let up = tunnel_up(&connected);
-    assert_eq!(up.tunnel.interface, "tun0");
-    assert_eq!(up.tunnel.ipv4.as_ref().unwrap().prefix_length, 32);
-    let ipv6 = up.tunnel.ipv6.unwrap();
-    assert_eq!((ipv6.address.as_str(), ipv6.prefix_length), ("fd00::2", 64));
-    let session = up.session.unwrap();
-    assert_eq!(session.expires_at, Some(1_700_043_200));
-    assert!(!session.can_extend, "this backend cannot extend");
   }
 }

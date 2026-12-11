@@ -16,7 +16,6 @@ mod legacy;
 mod session_runtime;
 mod sleep_monitor;
 mod upgrade;
-#[allow(dead_code)] // the 1.6.1 request queue, which the attempt machine replaced; B5 rewrites the module
 mod vpn_task;
 
 pub use attempt::AttemptFlags;

@@ -133,7 +133,6 @@ pub(crate) enum TunnelEnd {
     failure: Option<Failure>,
   },
   /// The gateway ended the session.
-  #[allow(dead_code, reason = "the 1.7.0 sign-in and tunnel use it")]
   SessionEnded {
     message: Option<String>,
   },
@@ -1455,6 +1454,10 @@ pub(crate) mod fake {
     }
   }
 
+  /// The expiry of every [`up`]: fixed, so that two `up` events built in
+  /// different seconds still carry the same session.
+  const UP_EXPIRES_AT: u64 = 4_102_444_800;
+
   pub(crate) fn session(expires_in: u64) -> SessionInfo {
     SessionInfo {
       expires_at: Some(now_secs() + expires_in),
@@ -1564,7 +1567,10 @@ pub(crate) mod fake {
         truncated: false,
       },
       transport: TunnelTransport::Esp,
-      session: Some(session(3_600)),
+      session: Some(SessionInfo {
+        expires_at: Some(UP_EXPIRES_AT),
+        ..session(0)
+      }),
     }))
   }
 
