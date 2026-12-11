@@ -268,7 +268,7 @@ jobs:
       uses: actions/download-artifact@v8
       with:
         path: gh-release
-    - name: Rename APK artifacts
+    - name: Rename artifacts
       run: |
         shopt -s nullglob
 
@@ -277,6 +277,12 @@ jobs:
         done
         for file in gh-release/artifact-ubuntu-24.04-arm-apk/*.apk; do
           mv "$file" "${file%.apk}-aarch64.apk"
+        done
+        # GitHub renames the tilde of a release candidate's rpm and deb to a
+        # dot; use those names, so the upload replaces the assets.
+        for file in gh-release/artifact-*/*~*; do
+          name=$(basename "$file")
+          mv "$file" "$(dirname "$file")/${name//\~/.}"
         done
     - name: Update release
       uses: softprops/action-gh-release@v3
