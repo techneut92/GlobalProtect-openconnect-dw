@@ -2,7 +2,9 @@
 
 CARGO ?= cargo
 DISABLE_RUST_TOOLCHAIN ?= 0
-RUST_VERSION ?= 1.95
+# The workspace's rust-version, which the RUST_VERSION=1.91 of the gpdev
+# builder images must not lower.
+RUST_VERSION := $(shell sed -n 's/^rust-version *= *"\(.*\)"/\1/p' Cargo.toml | head -n 1)
 IGNORE_RUST_VERSION ?= 0
 
 VERSION = $(shell grep '^version' Cargo.toml | head -1 | sed 's/version *= *"\(.*\)"/\1/')
