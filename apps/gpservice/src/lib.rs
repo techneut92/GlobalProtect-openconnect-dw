@@ -12,7 +12,6 @@ mod failure;
 mod gateway_pin;
 mod gateway_sessions;
 mod guard;
-mod legacy;
 mod session_runtime;
 mod sleep_monitor;
 mod upgrade;

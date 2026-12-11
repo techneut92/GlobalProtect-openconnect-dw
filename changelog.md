@@ -235,8 +235,12 @@
   longer accepts the session, the connection ends at once, where 1.6.1 tried
   10 more times. A removed smart card also ends it during the waits between
   tries.
-- **The tunnel sends the host ID of the sign-in.** After the backend's own
-  sign-in the tunnel sends the host ID that sign-in used. A protocol 6
+- **The tunnel takes the gateway certificate and the host ID of the
+  sign-in.** After the backend's own sign-in, also one GP Client 1.6.1 asked
+  for with `ConnectAuth`, the tunnel accepts the gateway certificate that
+  sign-in's gateway login verified, by its `pin-sha256:` hash, and sends the
+  host ID, OS version and client version that sign-in used. A `Connect` with
+  a cookie from a sign-in elsewhere sends no host ID. A protocol 6
   connection tries the gateway's IPv4 or IPv6 address first, as its request
   asks.
 - **After a resume the route to the gateway openconnect used is kept.** The

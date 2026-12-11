@@ -142,7 +142,6 @@ impl Service2 {
       request: Request::SignIn(Box::new(request)),
       flags: AttemptFlags::default(),
       caller,
-      legacy: None,
     };
     self.core.start(&header, caller, input).map_err(|not| match not {
       NotStarted::InUse => in_use(),

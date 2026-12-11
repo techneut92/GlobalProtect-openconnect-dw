@@ -12,6 +12,9 @@ pub mod utils;
 #[cfg(test)]
 mod test_support;
 
+#[cfg(feature = "test-support")]
+pub mod testing;
+
 #[cfg(feature = "logger")]
 pub mod logger;
 
