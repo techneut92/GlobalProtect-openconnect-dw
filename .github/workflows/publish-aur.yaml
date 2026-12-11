@@ -1,11 +1,11 @@
-name: Publish AUR git package
+name: Publish AUR packages
 
 on:
   workflow_dispatch:
     inputs:
       build-package:
         type: boolean
-        description: "Build the package before publishing"
+        description: "Build the packages before publishing"
         required: true
         default: true
       publish:
@@ -17,48 +17,57 @@ on:
     branches:
       - main
     paths:
-      - packaging/aur/globalprotect-openconnect-git/**
-      - .github/workflows/publish-aur-git.yaml
+      - packaging/aur/**
+      - packaging/pkgbuild/gpservice.install
+      - .github/workflows/publish-aur.yaml
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
   aur:
-    # Disabled: publishes the PKGBUILD to the Arch AUR (needs AUR_SSH_PRIVATE_KEY
-    # and an AUR account). Re-enable when you set up AUR publishing.
+    # Disabled: publishes the PKGBUILDs to the Arch AUR (needs AUR_SSH_PRIVATE_KEY
+    # and an AUR account). Re-enable when you set up AUR publishing. The release
+    # package builds from the tag of its pkgver, so publish it after the release.
     if: false
+    strategy:
+      fail-fast: false
+      matrix:
+        package:
+          - globalprotect-openconnect-dw
+          - globalprotect-openconnect-dw-git
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     container: archlinux:base-devel
     defaults:
       run:
         shell: bash
     env:
-      AUR_PACKAGE_DIR: packaging/aur/globalprotect-openconnect-git
-      AUR_REPO: ssh://aur@aur.archlinux.org/globalprotect-openconnect-git.git
+      AUR_PACKAGE_DIR: packaging/aur/${{ matrix.package }}
+      AUR_REPO: ssh://aur@aur.archlinux.org/${{ matrix.package }}.git
     steps:
       - name: Install checkout tools
         run: pacman -Syu --noconfirm --needed git openssh
 
       - name: Checkout GlobalProtect-openconnect
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Install build tools
         run: |
           pacman -Syu --noconfirm --needed \
+            autoconf \
+            automake \
             cargo \
-            curl \
-            desktop-file-utils \
             file \
+            gettext \
             git \
-            libxml2 \
+            libtool \
+            make \
             namcap \
-            openconnect \
-            openssl \
-            pkgconf \
-            shared-mime-info \
-            vpnc \
-            wget
+            patch \
+            pkgconf
 
       - name: Save committed .SRCINFO
         if: ${{ github.event_name == 'push' }}
@@ -70,7 +79,7 @@ jobs:
           chown -R builder:builder "$GITHUB_WORKSPACE"
 
       - name: Refresh VCS package version
-        if: ${{ github.event_name == 'workflow_dispatch' }}
+        if: ${{ github.event_name == 'workflow_dispatch' && endsWith(matrix.package, '-git') }}
         run: |
           cd "$AUR_PACKAGE_DIR"
           runuser -u builder -- makepkg --nobuild --noconfirm --cleanbuild
@@ -98,7 +107,7 @@ jobs:
         if: ${{ github.event_name == 'workflow_dispatch' && inputs['build-package'] }}
         run: |
           cd "$AUR_PACKAGE_DIR"
-          runuser -u builder -- makepkg --noconfirm --clean --cleanbuild
+          runuser -u builder -- makepkg --syncdeps --noconfirm --clean --cleanbuild
 
       - name: Configure SSH
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish }}
@@ -123,6 +132,7 @@ jobs:
           workdir="$(mktemp -d)"
           git clone "$AUR_REPO" "$workdir/aur"
 
+          # gp.install is a link to packaging/pkgbuild/gpservice.install; cp copies its content.
           cp "$AUR_PACKAGE_DIR"/PKGBUILD "$workdir/aur/PKGBUILD"
           cp "$AUR_PACKAGE_DIR"/.SRCINFO "$workdir/aur/.SRCINFO"
           cp "$AUR_PACKAGE_DIR"/gp.install "$workdir/aur/gp.install"
@@ -136,5 +146,5 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add PKGBUILD .SRCINFO gp.install
-          git commit -m "Update globalprotect-openconnect-git"
+          git commit -m "Update ${{ matrix.package }}"
           git push origin master

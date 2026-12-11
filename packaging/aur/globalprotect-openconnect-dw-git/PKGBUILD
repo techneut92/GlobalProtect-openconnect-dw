@@ -1,0 +1,52 @@
+# Maintainer: Dylan Westra <dylanwestra@gmail.com>
+
+_pkgname=globalprotect-openconnect-dw
+pkgname="${_pkgname}-git"
+pkgver=1.7.0.r703.g650416e
+pkgrel=1
+pkgdesc="GlobalProtect VPN backend and CLI (gpservice, gpclient, gpauth) with smart-card (PKCS#11), SAML and certificate sign-in, based on OpenConnect (development version)"
+arch=('x86_64' 'aarch64')
+url="https://github.com/techneut92/GlobalProtect-openconnect-dw"
+license=('GPL-3.0-only' 'MIT' 'LGPL-2.1-only' 'GPL-2.0-or-later')
+
+makedepends=('git' 'make' 'pkg-config' 'cargo' 'file' 'autoconf' 'automake' 'gettext' 'libtool' 'patch')
+depends=('openconnect' 'opensc' 'pcsclite' 'polkit' 'dbus' 'libsecret'
+         'gnutls' 'libxml2' 'zlib' 'lz4' 'libp11-kit' 'nettle' 'gmp' 'openssl')
+
+provides=("${_pkgname}" 'gpclient' 'gpservice' 'gpauth')
+conflicts=("${_pkgname}" 'globalprotect-openconnect')
+
+install=gp.install
+
+source=("${_pkgname}::git+https://github.com/techneut92/GlobalProtect-openconnect-dw.git#branch=main")
+
+sha256sums=('SKIP')
+
+# GCC LTO objects of the bundled C libraries cannot be linked by rustc.
+options=('!lto' '!strip')
+
+pkgver() {
+  cd "${_pkgname}"
+
+  printf '%s.r%s.g%s' \
+    "$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -n 1)" \
+    "$(git rev-list --count HEAD)" \
+    "$(git rev-parse --short=7 HEAD)"
+}
+
+prepare() {
+  cd "${_pkgname}"
+  git submodule update --init --recursive
+
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "${_pkgname}"
+  make build CARGO="cargo --frozen"
+}
+
+package() {
+  cd "${_pkgname}"
+  make install DESTDIR="$pkgdir" LICENSEDIR="/usr/share/licenses/$pkgname"
+}

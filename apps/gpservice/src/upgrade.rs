@@ -245,17 +245,20 @@ mod tests {
 
   const RPM_SPEC: &str = "packaging/rpm/globalprotect-openconnect.spec.in";
 
-  /// The rpm stays free of install scripts, so it layers on rpm-ostree; the
-  /// release pipeline refuses one that has any. It relies on the idle exit.
+  /// The rpm's only install script is `%posttrans`, which rpm-ostree runs
+  /// without a system bus, so the rpm still layers there.
   #[test]
-  fn every_package_but_the_rpm_stops_an_idle_service_on_upgrade() {
+  fn every_package_stops_an_idle_service_after_install_and_upgrade() {
     let repo = repo();
     for hook in [
       "Makefile",
       "packaging/binary/Makefile.in",
+      RPM_SPEC,
       "packaging/deb/postinst",
       "packaging/pkgbuild/gpservice.install",
-      "packaging/aur/globalprotect-openconnect-git/gp.install",
+      "packaging/aur/globalprotect-openconnect-dw/gp.install",
+      "packaging/aur/globalprotect-openconnect-dw-git/gp.install",
+      "packaging/apk/post-install",
       "packaging/apk/post-upgrade",
     ] {
       assert!(
@@ -263,35 +266,49 @@ mod tests {
         "{hook} does not stop the service"
       );
     }
-    let scriptlet = repo_file(RPM_SPEC).lines().find_map(|line| {
-      let section = line.split_whitespace().next()?.strip_prefix('%')?;
-      let scripts = [
-        "pre",
-        "post",
-        "preun",
-        "postun",
-        "pretrans",
-        "posttrans",
-        "preuntrans",
-        "postuntrans",
-      ];
-      let triggers = ["trigger", "filetrigger", "transfiletrigger"];
-      (scripts.contains(&section) || triggers.iter().any(|trigger| section.starts_with(trigger)))
-        .then(|| section.to_string())
-    });
-    assert_eq!(scriptlet, None, "{RPM_SPEC} has an install script");
+    let scriptlets: Vec<String> = repo_file(RPM_SPEC)
+      .lines()
+      .filter_map(|line| {
+        let section = line.split_whitespace().next()?.strip_prefix('%')?;
+        let scripts = [
+          "pre",
+          "post",
+          "preun",
+          "postun",
+          "pretrans",
+          "posttrans",
+          "preuntrans",
+          "postuntrans",
+        ];
+        let triggers = ["trigger", "filetrigger", "transfiletrigger"];
+        (scripts.contains(&section) || triggers.iter().any(|trigger| section.starts_with(trigger)))
+          .then(|| section.to_string())
+      })
+      .collect();
+    assert_eq!(scriptlets, ["posttrans"], "{RPM_SPEC} install scripts");
     for (file, wiring) in [
       ("Makefile", "packaging/deb/postinst"),
       ("Makefile", "packaging/pkgbuild/gpservice.install"),
+      (
+        "Makefile",
+        "packaging/apk/post-install .build/apk/$(PKG_NAME).post-install",
+      ),
       (
         "Makefile",
         "packaging/apk/post-upgrade .build/apk/$(PKG_NAME).post-upgrade",
       ),
       (".github/workflows/publish-ppa.yaml", "packaging/deb/postinst"),
       ("packaging/pkgbuild/PKGBUILD.in", "install=gpservice.install"),
-      ("packaging/apk/APKBUILD.in", "install=\"$pkgname.post-upgrade\""),
       (
-        "packaging/aur/globalprotect-openconnect-git/PKGBUILD",
+        "packaging/apk/APKBUILD.in",
+        "install=\"$pkgname.post-install $pkgname.post-upgrade\"",
+      ),
+      (
+        "packaging/aur/globalprotect-openconnect-dw/PKGBUILD",
+        "install=gp.install",
+      ),
+      (
+        "packaging/aur/globalprotect-openconnect-dw-git/PKGBUILD",
         "install=gp.install",
       ),
     ] {

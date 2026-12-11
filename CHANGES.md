@@ -1061,9 +1061,146 @@ The wire protocol is unchanged.
   (`debian.<name>`, `osc addremove`) on every release, and stops when another
   OBS packaging file still names a file the package no longer ships.
 
+## 2026-12-11 - Backend 1.7.0: protocol 6, upstream fixes and packaging
+
+gpservice now serves protocol 6 for GP Client 2.0 next to protocol 5 for GP
+Client 1.6.1, and the backend takes in the upstream fixes named below. The
+changes users see are listed in `changelog.md`.
+
+- **Workspace:** depends on gp-protocol `=1.7.0` (the protocol 6 types at its
+  root, the 1.6.0 types frozen in `gp_protocol::v5`), pinned by git rev until
+  it is on crates.io. `rust-version` is 1.95, the toolchain 1.100; every
+  dependency is on its newest release, chrono and humantime replaced by jiff.
+  The 1.95 is measured: `cargo check --workspace --all-targets --locked` and
+  `cargo test --workspace --locked --no-run` pass with Rust 1.95.0, and 1.94.1
+  refuses sysinfo 0.40.5 (gpclient) and specta 2.0.0-rc.29 (gpapi), which
+  declare 1.95. The workspace licence is `GPL-3.0-only` and the workspace no
+  longer depends on Tauri. `scripts/cargo-serial` (new) runs cargo under a
+  per-user lock.
+- **`crates/gpapi`:** `src/service/` (the re-exported wire types) and
+  `utils/lock_file.rs` are removed. gpapi owns `Gateway`, `PriorityRule`,
+  `ClientOs`, `SessionInfo`, `SessionWarning` and `format_duration_secs`,
+  copied from gp-protocol 1.6.0, and no longer depends on gp-protocol.
+  `error/server_tls.rs` (new, a port of upstream's, extended to the TLS
+  alerts 40, 42, 43, 45, 46, 48 and 116) types server TLS failures.
+  `utils/pkcs11.rs` keeps one module context for the process, maps cryptoki
+  errors to PIN incorrect, locked or rejected, token removed and token
+  error, never retries a refused PIN, and loads the module again after a
+  failed load. `portal/prelogin.rs`: the browser modes of the official client
+  (`default-browser`), CAS, only the REDIRECT and POST SAML bindings, the
+  SAML status, and the gateway prelogin. `gateway/login.rs`, `gp_params.rs`
+  and `credential.rs`: the gateway login context (`host`, `gw`,
+  `gateway-name`, `internal`, `selection-type`, `connect-method`,
+  `client-ip`), `server` with the gateway's IPv4 address, `SAMLPASS`, the
+  `empty` cookie value, the forwarded portal password, `token`, `serialno`,
+  `preferred-ip` and `preferred-ipv6`, `extend-lifetime`, a saved sign-in
+  credential from `portal-prelogonuserauthcookie`, the peer certificate of the
+  login, and `gateway/authentication.rs` (new) for the check that a session
+  is a tunnel. `utils/request.rs` builds a client identity from certificate
+  and key bytes. `utils/redact.rs` is the one redactor of secrets for logs
+  and error details. `cookie_store.rs` binds the cookie cache to the host ID
+  and the user.
+- **`crates/common/src/constants.rs`:** `GP_CLIENT_VERSION` (6.3.0-33) is
+  replaced by `GP_CLIENT_VERSION_LINUX` (6.3.3-619), `GP_CLIENT_VERSION_WINDOWS`
+  (6.3.3-650) and `GP_CLIENT_VERSION_MACOS` (6.3.3-915), as upstream; the
+  user agent, the tunnel's configuration request and the HIP report use the
+  one of the emulated OS.
+- **`crates/openconnect`:** the openconnect submodule follows the
+  `globalprotect` branch of yuezk/openconnect at `d5094312` (ESP with AES-GCM
+  and its MTU, network load balancing, bounded logout waits). Patches 0001
+  to 0006 are dropped; 0007 and 0008 are rebased, and 0009 (UDP
+  from the HTTPS connection's address), 0010 (whether UDP carries the
+  tunnel), 0014 (why the main loop ends) and 0015 (a cancel or pause reaches
+  a stalled TLS handshake) are new. `build.rs` always builds with GnuTLS and
+  openconnect's own JSON parser. `vpn.c` with `src/tunnel.rs`,
+  `src/command.rs`, `src/ffi/tunnel.rs` and `src/ffi/gateway.rs` (new) give
+  the tunnel API: the gateway's IP family through
+  `openconnect_override_getaddrinfo`, the `pin-sha256:` peer certificate pin,
+  statistics, the tunnel configuration as set up (16 KiB cap), the transport
+  in use, the last error line and the main loop's result. The libxml2
+  submodule moves from v2.9.9 to v2.15.4.
+- **`apps/gpservice`:** `dbus_service.rs` is replaced by `dbus/` (`v5.rs`
+  serves `io.github.techneut92.GPService1`, `v6.rs`
+  `io.github.techneut92.GPService2` on the same object, `authz.rs` the one
+  authorisation check), on one attempt state machine with a prompt slot
+  (`attempt.rs`). New: `auth_flow.rs` signs in for protocol 6 (gateway modes
+  and failover, the gateway's own sign-in, saved sign-ins, session
+  extension, which `SessionRuntime` refuses for a direct gateway connection
+  and a saved sign-in, as neither reads the portal's `allow-extend-session`,
+  and which repeats the gateway login with `extend-lifetime=true` without
+  the `agentmessage.esp` notice `gpapi::gateway::extend_session` sends for
+  `gpclient`), `backoff.rs` rebuilds a dropped tunnel for up to 10 minutes,
+  `failure.rs` types the failures, `client_identity.rs` takes certificates as
+  data in a sealed memfd, `compat_v5.rs` projects the state to protocol 5,
+  `gateway_sessions.rs` logs out every gateway session openconnect did not
+  take over, `session_runtime.rs` keeps the session for its extension.
+  `build.rs` (new) puts the commit in `--version`: `git rev-parse` of the
+  checkout, else `GPSERVICE_GIT_COMMIT`, which `make tarball` provides
+  through a `GIT_COMMIT` file, else `unknown`. `cli.rs` adds `--protocol`;
+  `--stop-idle` exits 0, 3 when the running backend is in use, or 1.
+  **Library target:** `src/lib.rs` (new) holds the service and `main.rs` only
+  calls `gpservice::run`; `compat_v5`, `AttemptFlags`, `Credential` and
+  `Vetted` are public for the integration tests in `tests/`, which run on a
+  dbus-daemon of their own.
+- **`apps/gpclient`:** `connect.rs` keeps the portal cookie only with
+  `--cookie-cache[=PATH]` (default `$HOME/.config/gpclient/cookie.json`) or
+  `--cookie-file PATH`; `--no-cookie-cache` is hidden and has no effect
+  beyond turning the cache off. It also gives the tunnel the gateway
+  certificate pin and the host ID of the sign-in, and logs out a gateway
+  session that is not a tunnel. `--hidpi`, `--clean` and `--default-browser`
+  are removed, and with them the `webview-auth` feature of `gpclient` and
+  `gpapi`, which nothing builds any more. The `webview-auth` feature of
+  `crates/auth` (`src/webview/`) and the `tauri` feature of `crates/gpapi`
+  (`utils/window.rs`), which only that feature used, are removed too, so
+  Tauri, WebKitGTK and GTK leave `Cargo.lock`. `disconnect.rs` no longer
+  signals the backend. `hip/detectors.rs` (new) adds ClamAV, UFW,
+  SentinelOne and Bitdefender to the HIP report; `gpclient hip --host-id` is
+  new.
+- **Packaging:** the NetworkManager pre-down hook `gpclient.down` is no longer
+  shipped and `make install` removes a leftover copy. The rpm runs
+  `/usr/bin/gpservice --stop-idle || :` in `%posttrans`, its only scriptlet,
+  which the CI rpm-ostree check now allows; the Arch and AUR `post_install`
+  and the apk `post-install` run it too. The AUR PKGBUILDs are
+  `packaging/aur/globalprotect-openconnect-dw` (release tag) and
+  `globalprotect-openconnect-dw-git` (`main`), with `provides`, `conflicts`,
+  `options=('!lto' '!strip')` and `gp.install` linked to
+  `packaging/pkgbuild/gpservice.install`; `PKGBUILD.in` no longer unsets
+  `CFLAGS`. `gpclient.desktop` drops its `MimeType`. The vpnc-script's
+  `del_vpngateway_route` deletes routes to the gateway until none is left
+  (upstream `888dc93`). `make rpm` and `make srpm` use `.build/rpmbuild` as
+  rpmbuild's `_topdir`, and the spec requires `rust >= 1.95`. The Nix flake
+  drops its NetworkManager hook and WebKitGTK inputs. `packaging/tests/`
+  (new) checks the install scripts of every format with a stand-in
+  gpservice, and an installed or built gpservice on a private bus.
+  **Licences:** `make install` puts `LICENSE` and the licences of gpapi,
+  OpenConnect (`COPYING.LGPL`) and libxml2 (`Copyright`) in `LICENSEDIR`,
+  `/usr/share/licenses/globalprotect-openconnect-dw` unless the PKGBUILDs and
+  the APKBUILD name their own package; the spec marks that directory
+  `%license` and the binary package installs it. `packaging/deb/copyright`
+  (new) is the deb's machine-readable copyright file, used by `make deb`,
+  the PPA workflow and `scripts/obs-publish.sh`. The spec, `PKGBUILD.in`,
+  both AUR PKGBUILDs and the APKBUILD name `GPL-3.0-only`, `MIT`,
+  `LGPL-2.1-only` and `GPL-2.0-or-later` (the vpnc-script).
+  `.devcontainer/Dockerfile` no longer installs the Tauri packages
+  (WebKitGTK, libxdo, appindicator, librsvg).
+- **CI:** `build.yaml` also runs on pushes to `feat/**` and has a `test` job
+  (fmt, clippy, the workspace tests with a private dbus-daemon, the packaging
+  tests); every publishing job stays limited to tags or manual runs. The
+  install tests run `packaging/tests/gpservice.sh` against the installed
+  package, and releases get `SHA256SUMS`. The AUR workflow is
+  `publish-aur.yaml` for both packages and stays switched off. Every
+  workflow sets `permissions: {}` and gives each job only what it needs:
+  `contents: read` for a checkout, `contents: write` only for `gh-release`
+  in `build.yaml`; every checkout sets `persist-credentials: false`.
+  `nix.yaml` also runs on pushes to `feat/**` and on changes to
+  `Cargo.toml` or `Cargo.lock`. `scripts/release-notes.sh` (new) takes a
+  version's section of `changelog.md` under `## [X.Y.Z] - <date>` or
+  `## X.Y.Z - <date>` for `gh-release.sh` and `obs-publish.sh`, checked by
+  `packaging/tests/release-notes.sh`.
+
 ### Third-party components
 
-This program is GPL-3.0-or-later, a fork of
+This program is GPL-3.0-only, a fork of
 [yuezk/GlobalProtect-openconnect](https://github.com/yuezk/GlobalProtect-openconnect)
 (GPL-3.0). The Flatpak additionally bundles, built from upstream source by the
 manifest (both GPL-compatible):

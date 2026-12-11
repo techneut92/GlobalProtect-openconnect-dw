@@ -8,21 +8,18 @@ pkgrel=@REVISION@
 pkgdesc="GlobalProtect VPN (PKCS#11 fork), based on OpenConnect. Smart-card / SSO / certificate auth."
 arch=('x86_64' 'aarch64')
 url="https://github.com/techneut92/GlobalProtect-openconnect-dw"
-license=('GPL3')
+license=('GPL-3.0-only' 'MIT' 'LGPL-2.1-only' 'GPL-2.0-or-later')
 makedepends=('make' 'pkg-config' 'cargo' 'file' 'autoconf' 'automake' 'gettext' 'libtool' 'patch')
 
 source=("${_pkgname}-${pkgver}.tar.gz")
 sha256sums=('SKIP')
 
-options=('!strip')
+# GCC LTO objects of the bundled C libraries cannot be linked by rustc.
+options=('!lto' '!strip')
 install=gpservice.install
 
 build() {
   cd "$_pkgname-$pkgver"
-
-  # Must unset the CFLAGS, otherwise the build fails
-  unset CFLAGS
-
   make build
 }
 
@@ -34,5 +31,5 @@ package() {
   conflicts=('globalprotect-openconnect')
 
   cd "$_pkgname-$pkgver"
-  make install DESTDIR="$pkgdir"
+  make install DESTDIR="$pkgdir" LICENSEDIR="/usr/share/licenses/$pkgname"
 }

@@ -17,9 +17,13 @@ env:
   # username differs from the GitHub one.
   COPR_PROJECT: techneut92/globalprotect-openconnect-dw
 
+permissions: {}
+
 jobs:
   copr-build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     container:
       image: registry.fedoraproject.org/fedora:latest
     steps:
@@ -32,6 +36,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           submodules: recursive
+          persist-credentials: false
 
       - name: Trust the workspace (container checkout)
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"

@@ -28,13 +28,8 @@ RUN set -eux; \
     # libopenconnect-dev to install the related dependencies for building openconnect from source
     # Otherwise, we have to install them manually one by one
     libopenconnect-dev \
-    # Tauri dependencies
-    libwebkit2gtk-4.1-dev \
     build-essential \
-    libxdo-dev \
-    libssl-dev \
-    libayatana-appindicator3-dev \
-    librsvg2-dev; \
+    libssl-dev; \
   # Clean up apt cache to reduce image size
   apt-get clean; \
   rm -rf /var/lib/apt/lists/*
