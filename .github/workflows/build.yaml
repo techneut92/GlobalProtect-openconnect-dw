@@ -274,6 +274,9 @@ jobs:
       contents: read
     container:
       image: registry.fedoraproject.org/fedora:latest
+      # The backend that D-Bus activation started is left to PID 1, which
+      # must reap it once it exits; the runner's own PID 1, tail, does not.
+      options: --init
     steps:
     - name: Checkout the package tests
       uses: actions/checkout@v7
@@ -320,6 +323,7 @@ jobs:
       contents: read
     container:
       image: ubuntu:latest
+      options: --init # as in rpm-install-test
     steps:
     - name: Checkout the package tests
       uses: actions/checkout@v7
@@ -372,6 +376,7 @@ jobs:
       contents: read
     container:
       image: ${{ matrix.image }}
+      options: --init # as in rpm-install-test
     steps:
     - name: Checkout the package tests
       uses: actions/checkout@v7
