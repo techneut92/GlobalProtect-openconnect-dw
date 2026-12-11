@@ -5,13 +5,10 @@ pub mod checksum;
 pub mod crypto;
 pub mod env_utils;
 pub mod host_utils;
-pub mod lock_file;
 pub mod openssl;
 pub mod pkcs11;
 pub mod redact;
 pub mod request;
-#[cfg(feature = "tauri")]
-pub mod window;
 pub mod winsign;
 
 mod shutdown_signal;
@@ -48,7 +45,7 @@ pub fn remove_url_scheme(s: &str) -> String {
 }
 
 #[derive(Error, Debug)]
-#[error("GP response error: reason={reason}, status={status}, body={body}")]
+#[error("GP response error: reason={reason}, status={status}, body={}", redact::redact_xml(.body.as_bytes()))]
 pub struct GpError {
   pub status: StatusCode,
   pub reason: String,

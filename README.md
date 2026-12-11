@@ -2,7 +2,7 @@
 
 [![Release](https://img.shields.io/github/v/release/techneut92/GlobalProtect-openconnect-dw?label=release&color=brightgreen)](https://github.com/techneut92/GlobalProtect-openconnect-dw/releases/latest)
 [![Copr build status](https://copr.fedorainfracloud.org/coprs/techneut92/globalprotect-openconnect-dw/package/globalprotect-openconnect-dw/status_image/last_build.png)](https://copr.fedorainfracloud.org/coprs/techneut92/globalprotect-openconnect-dw/package/globalprotect-openconnect-dw/)
-[![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg)](./LICENSE)
+[![License: GPL-3.0-only](https://img.shields.io/badge/License-GPL--3.0--only-blue.svg)](./LICENSE)
 [![Downloads](https://img.shields.io/github/downloads/techneut92/GlobalProtect-openconnect-dw/total?label=downloads&color=blue)](https://github.com/techneut92/GlobalProtect-openconnect-dw/releases)
 [![Ko-fi](https://img.shields.io/badge/Ko--fi-support-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/techneut92)
 
@@ -73,6 +73,9 @@ drives this backend over D-Bus.
 - **SAML SSO** — via the system browser (`gpauth`), plus username/password.
 - **Scriptable CLI** — `gpclient` connect/disconnect, fully scriptable.
 - Multi-portal and direct-gateway connections.
+- **One backend for both GP Client versions:** protocol 6 for GP Client 2.0
+  and protocol 5 for GP Client 1.6.1, served side by side (see
+  [Backend service](#backend-service-gpservice)).
 
 > The desktop **GP Client** app (a separate Flatpak) layers an encrypted
 > identity vault, keyring unlock (GNOME Keyring / KWallet / COSMIC), a system
@@ -110,7 +113,8 @@ systemctl reboot
 ```
 
 Or grab the `.rpm` from the
-[release](https://github.com/techneut92/GlobalProtect-openconnect-dw/releases):
+[release](https://github.com/techneut92/GlobalProtect-openconnect-dw/releases),
+built on Fedora 44 (it needs glibc 2.42 or newer):
 
 ```bash
 sudo dnf install ./globalprotect-openconnect-dw-*.rpm
@@ -128,15 +132,12 @@ sudo dnf copr enable techneut92/globalprotect-openconnect-dw
 sudo dnf install globalprotect-openconnect-dw
 ```
 
-Or a manual `.rpm` from the
-[release](https://github.com/techneut92/GlobalProtect-openconnect-dw/releases):
+The `.rpm` on the release page needs glibc 2.42 (Fedora 43 or newer), more
+than Enterprise Linux 10 has. On EL 10, take the COPR build; COPR can build
+1.7.0 for EL 10 only when its Rust is 1.95 or newer.
 
-```bash
-sudo dnf install ./globalprotect-openconnect-dw-*.rpm
-```
-
-> EL **9** isn't built — its Rust (1.84) is older than the dependency tree needs
-> (≥ 1.88).
+> EL **9** is not built: its Rust (1.84) is older than the 1.95 the backend
+> needs.
 
 ---
 
@@ -174,9 +175,16 @@ sudo apt install ./globalprotect-openconnect-dw_*.deb
 sudo pacman -U ./globalprotect-openconnect-dw-*.pkg.tar.zst
 ```
 
+Or build an AUR package from its PKGBUILD in this repository:
+`packaging/aur/globalprotect-openconnect-dw` builds the release tag and
+`packaging/aur/globalprotect-openconnect-dw-git` the newest commit on `main`
+(`makepkg -si` in that directory). They are not on the AUR yet.
+
 ---
 
 ### Alpine
+
+Alpine 3.24 or newer:
 
 ```bash
 sudo apk add --allow-untrusted ./globalprotect-openconnect-dw-*.apk
@@ -228,13 +236,28 @@ gateway login); pass `--as-gateway` to connect straight to a gateway.
 | `-c, --certificate <CERT>` | Client cert: a PEM/PKCS#12 file **or a `pkcs11:` URI** (smart card) |
 | `-k, --sslkey <KEY>` · `-p, --key-password <PW>` | Separate key file / passphrase |
 | `--browser [BROWSER]` | External-browser SSO — auto / `default` / `remote` (headless) / path |
-| `--cookie-on-stdin` · `--cookie-file <PATH>` · `--no-cookie-cache` | Portal-cookie handling |
+| `--cookie-on-stdin` | Read the portal cookie from stdin, such as `gpauth`'s output |
+| `--cookie-cache[=PATH]` · `--cookie-file <PATH>` | Keep the portal cookie between connects (off by default, see below) |
 | `--hip [SCRIPT]` · `--hip-user <USER>` | Host Integrity Protection reporting |
 | `-s, --script <FILE>` · `-i, --interface <IFNAME>` · `-S, --script-tun` | Tunnel routing / device |
 | `-m, --mtu <N>` · `--disable-ipv6` · `--reconnect-timeout <SECS>` | Tunnel tuning |
-| `--os <Linux\|Windows\|Mac>` · `--os-version` · `--client-version` · `--user-agent` | Reported client identity |
+| `--os <Linux\|Windows\|Mac>` · `--os-version` · `--client-version` · `--user-agent` | Reported client identity; the client version defaults to the official client of the OS: 6.3.3-619 (Linux), 6.3.3-650 (Windows), 6.3.3-915 (Mac) |
 
 `gpclient disconnect [--wait <SECS>]` tears the tunnel down.
+
+**Cookie cache.** `gpclient connect` keeps the portal cookie only when asked
+to: `--cookie-cache` keeps it in `$HOME/.config/gpclient/cookie.json`,
+`--cookie-cache=PATH` or `--cookie-file PATH` in another file. The cache
+records the computer's host ID and the user, and is used only with the same
+host ID and, with `--user`, the same user. It is written only after a gateway
+accepted the cookie and offered a tunnel, and never holds a password. Its
+directory must belong to you or to root and be writable only by its owner.
+`--no-cookie-cache` is still accepted; without the options above the cache is
+off anyway.
+
+Version 1.7.0 removed `--hidpi`, `--clean` and `--default-browser`: they
+belonged to a sign-in window `gpauth` no longer has. Use `--browser default`
+for the system browser.
 
 #### Examples
 
@@ -259,11 +282,44 @@ sudo gpclient disconnect
 
 Use `--browser remote` on headless hosts to get a URL you complete elsewhere.
 
+With `--browser`, the browser hands the sign-in back through a
+`globalprotectcallback:` link, which reaches `gpclient connect` only when
+`gpclient launch-gui` handles that scheme. GP Client registers the scheme for
+itself, so use `--browser remote` and paste the link into the terminal, or,
+with the Nix package, which installs `gpclient.desktop`, make `gpclient` the
+handler:
+
+```bash
+xdg-mime default gpclient.desktop x-scheme-handler/globalprotectcallback
+```
+
+### Backend service (`gpservice`)
+
+`gpservice` is the root D-Bus service that GP Client connects through. D-Bus
+starts it on the first call, and it exits after a minute without a VPN
+connection, a connected client or an authorised call.
+
+- **Protocols.** It serves protocol 6, for GP Client 2.0, on
+  `io.github.techneut92.GPService2` and protocol 5, for GP Client 1.6.1, on
+  `io.github.techneut92.GPService1`, both on `/io/github/techneut92/GPService`
+  of the bus name `io.github.techneut92.GPService`. Both share one
+  connection, so either GP Client version works with this backend.
+- `gpservice --version` prints `gpservice 1.7.0 (<commit>)`;
+  `gpservice --protocol` prints the protocol range, `5 6`, without starting
+  the service.
+- **Upgrades.** Every package runs `gpservice --stop-idle` after an install or
+  upgrade. It stops a running backend that has no VPN connection up, so the
+  next connection starts the installed version, and exits with 0 when no
+  backend is left running, 3 when the running one has a connection and was
+  left alone, and 1 on another error. A backend with a connection keeps
+  running; once the connection ends it exits within a minute. On rpm-ostree,
+  the reboot into the new deployment starts the new version.
+
 ## Building from source
 
 ### CLI + backend
 
-Prerequisites: [Rust 1.89+](https://www.rust-lang.org/tools/install) and
+Prerequisites: [Rust 1.95+](https://www.rust-lang.org/tools/install) and
 OpenConnect build deps (`autoconf`, `automake`, `libtool`, `pkg-config`,
 `libxml2`, `gnutls`, `p11-kit`, `nettle`, `gmp`, `zlib`, `lz4` dev packages),
 plus `pkexec`.
@@ -279,28 +335,44 @@ sudo make install
 Build options: `OFFLINE=1` (vendored deps). A DevContainer
 (`.devcontainer/`) is provided for a reproducible toolchain.
 
+`make rpm`, `make deb`, `make pkgbuild` and `make apk` build a package into
+`.build/`. A release candidate takes `PRERELEASE=rc.N` (`make rpm
+PRERELEASE=rc.1`), or a `PRERELEASE` file holding `rc.N`, which CI writes
+for a `vX.Y.Z-rc.N` tag. Its tarball and `make version` say `1.7.0-rc.1`,
+and its packages take a version that sorts below the release: rpm and deb
+`1.7.0~rc.1`, Arch `1.7.0rc1` (pacman sorts a tilde above the release) and
+apk `1.7.0_rc1`. `make package-versions` prints them.
+
 ## Distribution roadmap
 
 Release artifacts are produced automatically by CI on each `vX.Y.Z` tag
-(`.github/workflows/build.yaml`) and attached to the GitHub release. Wider
-distribution channels to set up as the project matures:
+(`.github/workflows/build.yaml`) and attached to the GitHub release with a
+`SHA256SUMS` file. A `vX.Y.Z-rc.N` tag publishes a GitHub prerelease only,
+with the notes under `[Unreleased]` in `changelog.md`; the other channels
+take final releases. The channels:
 
-- [x] **GitHub Releases** — `.rpm` / `.deb` / `.pkg.tar.zst` / `.apk` / `.bin.tar.xz`
-- [x] **Fedora COPR** — backend `.rpm`, built & published from the
-      release pipeline (gated on the RPM install test). Live:
-      `dnf copr enable techneut92/globalprotect-openconnect-dw`. Also covers
-      RHEL / AlmaLinux / Rocky / CentOS where their Rust is new enough (see note).
-- [ ] **Arch AUR** — backend
-- [ ] **Debian/Ubuntu PPA / openSUSE OBS** — *constrained:* the dependency tree
-      needs **Rust ≥ 1.88**, so source-build services only work on distros that
-      ship a recent Rust (Fedora, openSUSE Tumbleweed, the newest EL/Ubuntu).
-      Debian ≤13, Ubuntu LTS, and EL9 ship older Rust and can't build from source
-      — those users should use the prebuilt `.deb`/`.rpm` from GitHub Releases.
-- [ ] **NixOS flake** — `flake.nix` builds the whole workspace from
-      source and is checked in CI (`.github/workflows/nix.yaml`); use the git
-      fetcher so the submodules come along (the `github:` shorthand omits them):
-      `nix build 'git+https://github.com/techneut92/GlobalProtect-openconnect-dw?submodules=1#default'`
-- [ ] **Docker image** — CLI-only (`gpclient`/`gpauth`); CI job present, publish disabled
+- **GitHub Releases:** `.rpm`, `.deb`, `.pkg.tar.zst`, `.apk` and
+  `.bin.tar.xz`. Live.
+- **Fedora COPR:** the backend `.rpm`, built and published from the release
+  pipeline once the RPM install test passes:
+  `dnf copr enable techneut92/globalprotect-openconnect-dw`. It also covers
+  RHEL, AlmaLinux, Rocky and CentOS where their Rust is new enough (see the
+  note above). Live.
+- **Arch AUR:** `globalprotect-openconnect-dw` and
+  `globalprotect-openconnect-dw-git`; the PKGBUILDs are in `packaging/aur`,
+  publishing is not set up yet.
+- **Debian/Ubuntu PPA and openSUSE OBS:** constrained, as building needs
+  Rust 1.95 or newer, so these source-build services work only on distros
+  that ship a recent Rust (Fedora, openSUSE Tumbleweed, the newest EL and
+  Ubuntu). Debian 13 and older and Ubuntu LTS ship an older Rust; their users
+  take the prebuilt `.deb` from GitHub Releases. The prebuilt `.rpm` needs
+  glibc 2.42, so Enterprise Linux has no 1.7.0 package yet.
+- **NixOS flake:** `flake.nix` builds the whole workspace from source and is
+  checked in CI (`.github/workflows/nix.yaml`). Use the git fetcher so the
+  submodules come along (the `github:` shorthand omits them):
+  `nix build 'git+https://github.com/techneut92/GlobalProtect-openconnect-dw?submodules=1#default'`.
+- **Docker image:** CLI only (`gpclient`, `gpauth`); the CI job exists,
+  publishing is switched off.
 
 ## Support
 
@@ -315,7 +387,7 @@ If this project saves you some time, you can support its development:
 
 ## License
 
-**GPL-3.0-or-later.** © 2026 Dylan Westra (techneut92). A fork of
+**GPL-3.0-only.** © 2026 Dylan Westra (techneut92). A fork of
 [yuezk/GlobalProtect-openconnect](https://github.com/yuezk/GlobalProtect-openconnect)
 (GPL-3.0). See [LICENSE](./LICENSE) and [CHANGES.md](./CHANGES.md) (GPLv3 §5a
 change notices).
@@ -325,6 +397,15 @@ change notices).
 | [gpservice](./apps/gpservice) | [GPL-3.0](./apps/gpservice/LICENSE) |
 | [gpclient](./apps/gpclient) | [GPL-3.0](./apps/gpclient/LICENSE) |
 | [gpauth](./apps/gpauth) | [GPL-3.0](./apps/gpauth/LICENSE) |
-| [gpapi](./crates/gpapi) · [common](./crates/common) · [auth](./crates/auth) · [openconnect](./crates/openconnect) | [GPL-3.0](./LICENSE) |
+| [gpapi](./crates/gpapi) | [MIT](./crates/gpapi/LICENSE) |
+| [common](./crates/common) · [auth](./crates/auth) · [openconnect](./crates/openconnect) | GPL-3.0 ([common](./crates/common/LICENSE), [auth](./crates/auth/LICENSE), [openconnect](./crates/openconnect/LICENSE)) |
+| OpenConnect, built into the backend from `crates/openconnect/deps/openconnect` | [LGPL-2.1](./crates/openconnect/deps/openconnect/COPYING.LGPL) |
+| libxml2, built into the release packages from `crates/openconnect/deps/libxml2` | [MIT](./crates/openconnect/deps/libxml2/Copyright) |
+| [vpnc-script](./packaging/files/usr/libexec/gpclient/vpnc-script), from openconnect's vpnc-scripts | GPL-2.0-or-later |
+
+The rpm, deb, Arch, AUR, apk and binary packages carry the licence texts of
+the backend, gpapi, OpenConnect and libxml2: in
+`/usr/share/licenses/<package>`, and for the deb in
+`/usr/share/doc/globalprotect-openconnect-dw/copyright`.
 </content>
 </invoke>

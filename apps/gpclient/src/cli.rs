@@ -4,6 +4,7 @@ use anyhow::bail;
 use clap::{Parser, Subcommand};
 use gpapi::{
   clap::{Args, InfoLevelVerbosity, handle_error},
+  logger,
   utils::openssl,
 };
 use log::info;
@@ -84,6 +85,17 @@ impl Args for Cli {
 }
 
 impl Cli {
+  /// Whether the command may run while a CLI connection holds the lock: `hip`
+  /// runs inside that connection, `disconnect` ends it and the SSO callback
+  /// serves its sign-in.
+  fn can_run_alongside_client(&self) -> bool {
+    match &self.command {
+      CliCommand::Connect(_) => false,
+      CliCommand::LaunchGui(args) => args.auth_data.as_deref().is_some_and(|data| !data.is_empty()),
+      CliCommand::Disconnect(_) | CliCommand::Hip(_) => true,
+    }
+  }
+
   async fn is_running(&self) -> bool {
     let Ok(c) = fs::read_to_string(GP_CLIENT_LOCK_FILE).await else {
       return false;
@@ -93,7 +105,9 @@ impl Cli {
       return false;
     };
 
-    let s = System::new_all();
+    let Ok(s) = System::new_all() else {
+      return false;
+    };
     let Some(p) = s.process(pid) else {
       return false;
     };
@@ -114,7 +128,7 @@ impl Cli {
 
   async fn run(&self) -> anyhow::Result<()> {
     // check if an instance is running
-    if !matches!(self.command, CliCommand::Disconnect(_)) && self.is_running().await {
+    if !self.can_run_alongside_client() && self.is_running().await {
       bail!("Another instance of the client is already running");
     }
 
@@ -141,17 +155,17 @@ impl Cli {
 }
 
 fn init_logger(cli: &Cli) {
-  let mut builder = env_logger::builder();
+  let mut builder = logger::redacting_builder();
   builder.filter_level(cli.verbose.log_level_filter());
 
   // Output the log messages to a file if the command is the auth callback
   if let CliCommand::LaunchGui(args) = &cli.command {
     let auth_data = args.auth_data.as_deref().unwrap_or_default();
-    if !auth_data.is_empty() {
-      if let Ok(log_file) = File::create(temp_dir().join("gpcallback.log")) {
-        let target = Box::new(log_file);
-        builder.target(env_logger::Target::Pipe(target));
-      }
+    if !auth_data.is_empty()
+      && let Ok(log_file) = File::create(temp_dir().join("gpcallback.log"))
+    {
+      let target = Box::new(log_file);
+      builder.target(env_logger::Target::Pipe(target));
     }
   }
 
@@ -168,5 +182,39 @@ pub(crate) async fn run() {
   if let Err(err) = cli.run().await {
     handle_error(err, &cli);
     std::process::exit(1);
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn parse(args: &[&str]) -> Cli {
+    Cli::try_parse_from([&["gpclient"], args].concat()).unwrap()
+  }
+
+  #[test]
+  fn hip_disconnect_and_the_sso_callback_run_beside_a_connection() {
+    let hip = [
+      "hip",
+      "--client-version",
+      "6.3.0-33",
+      "--client-os",
+      "Linux",
+      "--os-version",
+      "Linux Fedora 44",
+      "--host-id",
+      "host-1",
+      "--cookie",
+      "user=alice",
+      "--md5",
+      "0123",
+    ];
+    assert!(parse(&hip).can_run_alongside_client());
+    assert!(parse(&["disconnect"]).can_run_alongside_client());
+    assert!(parse(&["launch-gui", "globalprotectcallback:abc"]).can_run_alongside_client());
+
+    assert!(!parse(&["launch-gui"]).can_run_alongside_client());
+    assert!(!parse(&["connect", "vpn.example.com"]).can_run_alongside_client());
   }
 }

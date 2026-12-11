@@ -7,7 +7,7 @@ use xmltree::Element;
 use crate::{
   gp_params::GpParams,
   process::hip_launcher::HipLauncher,
-  utils::{normalize_server, xml::ElementExt},
+  utils::{normalize_server, redact::redact_xml, xml::ElementExt},
 };
 
 struct HipReporter<'a> {
@@ -100,6 +100,7 @@ impl HipReporter<'_> {
       .md5(self.md5)
       .client_ip(client_ip)
       .client_os(self.gp_params.client_os())
+      .host_id(self.gp_params.host_id())
       .client_version(self.gp_params.client_version());
 
     launcher.launch().await
@@ -117,7 +118,7 @@ impl HipReporter<'_> {
     let res = self.client.post(&url).form(&params).send().await?;
     let res_xml = res.error_for_status()?.text().await?;
 
-    info!("HIP check response: {}", res_xml);
+    info!("HIP check response: {}", redact_xml(res_xml.as_bytes()));
 
     Ok(())
   }

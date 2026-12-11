@@ -4,14 +4,15 @@
 //! reqwest's native-tls `Identity` can't carry a PKCS#11 key (the private key is
 //! non-extractable). So for `pkcs11:` client certs we build a rustls
 //! `ClientConfig` whose client-cert resolver signs on the token via `cryptoki`,
-//! and feed it to reqwest via `ClientBuilder::use_preconfigured_tls`.
+//! and feed it to reqwest via `ClientBuilder::tls_backend_preconfigured`.
 
-use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow};
 use cryptoki::{
-  context::{CInitializeArgs, Pkcs11},
+  context::{CInitializeArgs, CInitializeFlags, Pkcs11},
   error::{Error as Pkcs11Error, RvError},
   mechanism::{
     Mechanism, MechanismType,
@@ -19,7 +20,7 @@ use cryptoki::{
   },
   object::{Attribute, AttributeType, KeyType, ObjectClass, ObjectHandle},
   session::{Session, UserType},
-  slot::TokenInfo,
+  slot::{Slot, TokenInfo},
   types::AuthPin,
 };
 use log::{debug, info, warn};
@@ -64,6 +65,87 @@ const MODULE_NAMES: &[&str] = &[
 
 pub fn is_pkcs11_uri(s: &str) -> bool {
   s.trim_start().starts_with("pkcs11:")
+}
+
+/// Why a smart-card operation failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenErrorKind {
+  PinIncorrect,
+  PinLocked,
+  PinRejected,
+  TokenRemoved,
+  TokenError,
+}
+
+impl TokenErrorKind {
+  fn of(rv: RvError) -> Self {
+    match rv {
+      RvError::PinIncorrect => Self::PinIncorrect,
+      RvError::PinLocked => Self::PinLocked,
+      RvError::PinExpired | RvError::PinLenRange | RvError::PinInvalid => Self::PinRejected,
+      RvError::DeviceRemoved | RvError::TokenNotPresent => Self::TokenRemoved,
+      _ => Self::TokenError,
+    }
+  }
+}
+
+/// A smart-card operation that failed. The detail names the PKCS#11
+/// function and its return value, never a PIN.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenError {
+  pub kind: TokenErrorKind,
+  detail: String,
+  /// The module's state is checked again (see [`reset_after`]).
+  reset: bool,
+}
+
+impl TokenError {
+  pub fn new(kind: TokenErrorKind, detail: impl Into<String>) -> Self {
+    Self {
+      kind,
+      detail: detail.into(),
+      reset: false,
+    }
+  }
+
+  fn resetting(self) -> Self {
+    Self { reset: true, ..self }
+  }
+}
+
+impl fmt::Display for TokenError {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    let message = match self.kind {
+      TokenErrorKind::PinIncorrect => "Incorrect PIN",
+      TokenErrorKind::PinLocked => "The smart card PIN is locked; unblock it with the PUK",
+      TokenErrorKind::PinRejected => "The smart card rejected the PIN",
+      TokenErrorKind::TokenRemoved => "The smart card was removed",
+      TokenErrorKind::TokenError => "The smart card could not be read",
+    };
+    write!(f, "{message}: {}", self.detail)
+  }
+}
+
+impl std::error::Error for TokenError {}
+
+impl From<Pkcs11Error> for TokenError {
+  fn from(error: Pkcs11Error) -> Self {
+    let Pkcs11Error::Pkcs11(rv, function) = error else {
+      return Self::new(TokenErrorKind::TokenError, error.to_string());
+    };
+    warn!("PKCS#11 C_{function:?} failed: {rv:?}");
+    let error = Self::new(TokenErrorKind::of(rv), format!("C_{function:?} returned {rv:?}"));
+    let device_lost = matches!(
+      rv,
+      RvError::DeviceError
+        | RvError::DeviceRemoved
+        | RvError::TokenNotPresent
+        | RvError::SessionHandleInvalid
+        | RvError::SessionClosed
+        | RvError::CryptokiNotInitialized
+    );
+    if device_lost { error.resetting() } else { error }
+  }
 }
 
 #[derive(Default, Debug)]
@@ -219,20 +301,28 @@ pub fn token_present(cert_uri: &str) -> bool {
   let Ok(parsed) = parse_pkcs11_uri(cert_uri) else {
     return false;
   };
-  let Ok(pkcs11) = pkcs11_context() else {
-    return false;
-  };
-  let Ok(slots) = pkcs11.get_slots_with_token() else {
-    return false;
-  };
-  match parsed.token.as_deref() {
-    // A specific token was named: it must be present by that label.
-    Some(label) => slots
-      .into_iter()
-      .any(|s| matches!(pkcs11.get_token_info(s), Ok(info) if info.label().trim() == label)),
-    // No label in the URI: any token in any reader satisfies it.
-    None => !slots.is_empty(),
-  }
+  module()
+    .and_then(|pkcs11| token_slot(pkcs11, parsed.token.as_deref()))
+    .inspect_err(reset_after)
+    .is_ok()
+}
+
+/// The first slot whose token has `label`, or the first with a token when
+/// no label is given.
+fn token_slot(pkcs11: &Pkcs11, label: Option<&str>) -> Result<Slot, TokenError> {
+  pkcs11
+    .get_slots_with_token()?
+    .into_iter()
+    .find(
+      |slot| matches!(pkcs11.get_token_info(*slot), Ok(info) if label.is_none_or(|label| info.label().trim() == label)),
+    )
+    .ok_or_else(|| {
+      TokenError::new(
+        TokenErrorKind::TokenRemoved,
+        format!("no PKCS#11 token matching {label:?}"),
+      )
+      .resetting()
+    })
 }
 
 /// rustls signing key backed by a PKCS#11 private key handle.
@@ -242,17 +332,22 @@ struct Pkcs11Key {
   algorithm: SignatureAlgorithm,
 }
 
-impl std::fmt::Debug for Pkcs11Key {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for Pkcs11Key {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     write!(f, "Pkcs11Key({:?})", self.algorithm)
   }
 }
 
-#[derive(Debug)]
 struct Pkcs11Signer {
   session: Arc<Mutex<Session>>,
   handle: ObjectHandle,
   scheme: SignatureScheme,
+}
+
+impl fmt::Debug for Pkcs11Signer {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    write!(f, "Pkcs11Signer({:?})", self.scheme)
+  }
 }
 
 impl SigningKey for Pkcs11Key {
@@ -295,9 +390,11 @@ impl Signer for Pkcs11Signer {
       .session
       .lock()
       .map_err(|_| rustls::Error::General("pkcs11 session lock poisoned".into()))?;
-    session
-      .sign(&mechanism, self.handle, message)
-      .map_err(|e| rustls::Error::General(format!("pkcs11 sign failed: {e}")))
+    session.sign(&mechanism, self.handle, message).map_err(|error| {
+      let error = TokenError::from(error);
+      reset_after(&error);
+      rustls::Error::Other(rustls::OtherError(Arc::new(error)))
+    })
   }
 
   fn scheme(&self) -> SignatureScheme {
@@ -359,73 +456,96 @@ impl ServerCertVerifier for NoVerifier {
   }
 }
 
-/// A **process-global** cryptoki context, initialised once and never finalised.
-///
-/// gpservice is long-lived and, since the auth handoff, runs prelogin (via
-/// cryptoki) repeatedly — while the openconnect tunnel drives the *same* token
-/// module via GnuTLS. `C_Initialize`/`C_Finalize` are process-global per
-/// module, so a per-call cryptoki context would call `C_Finalize` on drop and
-/// tear the module out from under GnuTLS (→ "the requested data were not
-/// available" on the next connect). Keeping one context alive for the whole
-/// process means cryptoki never finalises the module; each prelogin just opens
-/// and closes its own session on it. GnuTLS's own re-init on the tunnel side is
-/// then always against a live module.
-fn pkcs11_context() -> Result<&'static Pkcs11> {
-  static CTX: OnceLock<std::result::Result<Pkcs11, String>> = OnceLock::new();
-  match CTX.get_or_init(init_pkcs11_context) {
-    Ok(pkcs11) => Ok(pkcs11),
-    Err(e) => bail!("{e}"),
-  }
-}
+/// The module, loaded on first use and then kept for the whole process. The
+/// tunnel's GnuTLS drives the same module in this process, and `C_Finalize` is
+/// process-wide: it would end the tunnel's sessions and its login too, so the
+/// context is never finalized or dropped. Every use reads the slot list afresh
+/// and opens a session of its own, which finds a card that was put back.
+static MODULE: Mutex<Option<&'static Pkcs11>> = Mutex::new(None);
 
-/// Build the process-global cryptoki context, retrying once with a fresh
-/// `C_Initialize` if the module comes up seeing no token.
-///
-/// opensc (and most PKCS#11 modules) scan readers at `C_Initialize` and cache
-/// that list. If the reader is momentarily contended at first init — GNOME's
-/// gsd-smartcard, another pcscd client, or the card still settling — the module
-/// initialises with an empty slot list. Because this context is then cached for
-/// the whole gpservice lifetime, every later prelogin fails with
-/// "no PKCS#11 token matching …" even though the card is plainly there (GPS-15).
-/// Re-scanning readers needs a real `C_Finalize`+`C_Initialize`; that is only
-/// safe when *we* own the init (no GnuTLS tunnel is driving the same module),
-/// so we skip the re-scan when the module was already initialised by someone
-/// else. This runs inside `OnceLock::get_or_init`, before the context is cached
-/// and before any tunnel exists, so the finalise never tears the module out
-/// from under GnuTLS.
-fn init_pkcs11_context() -> std::result::Result<Pkcs11, String> {
-  let (pkcs11, we_initialized) = build_pkcs11_context()?;
-  // Only our own fresh init can be safely finalised and re-scanned.
-  if !we_initialized {
+/// The module, loaded on first use. A failure to load it is not kept, so a
+/// module installed later is found.
+fn module() -> Result<&'static Pkcs11, TokenError> {
+  let mut module = MODULE.lock().unwrap_or_else(PoisonError::into_inner);
+  if let Some(pkcs11) = *module {
     return Ok(pkcs11);
   }
-  let empty = pkcs11.get_slots_with_token().map(|s| s.is_empty()).unwrap_or(true);
-  if !empty {
-    return Ok(pkcs11);
-  }
-  warn!("PKCS#11 module saw no token at first init (reader busy?); finalising and re-scanning");
-  drop(pkcs11); // C_Finalize
-  let (pkcs11, _) = build_pkcs11_context()?; // fresh C_Initialize → re-scan readers
+  let pkcs11: &'static Pkcs11 = Box::leak(Box::new(load_module()?));
+  *module = Some(pkcs11);
   Ok(pkcs11)
 }
 
-/// Load and initialise the module. Returns whether *this* call performed the
-/// `C_Initialize` (`true`) or found it already initialised by GnuTLS/openconnect
-/// (`false`) — the caller uses that to decide whether a re-scan is safe.
-fn build_pkcs11_context() -> std::result::Result<(Pkcs11, bool), String> {
-  let module = module_path().map_err(|e| e.to_string())?;
-  info!("Loading PKCS#11 module: {module}");
-  let pkcs11 = Pkcs11::new(&module).map_err(|e| format!("failed to load PKCS#11 module: {e}"))?;
-  let we_initialized = match pkcs11.initialize(CInitializeArgs::OsThreads) {
-    Ok(()) => true,
-    // GnuTLS/openconnect may have initialised the same module already.
-    Err(cryptoki::error::Error::Pkcs11(cryptoki::error::RvError::CryptokiAlreadyInitialized, _)) => {
-      info!("PKCS#11 module already initialised in this process; reusing it");
-      false
-    }
-    Err(e) => return Err(format!("PKCS#11 initialize failed: {e}")),
+/// After a device error, a token that is gone or a failed login, bring this
+/// process's view of the module up to date without finalizing it: forget the
+/// logins on tokens that are no longer present, as pulling a card ends its
+/// login, and when another user in this process finalized the module,
+/// initialize it again on its next use through a new context.
+fn reset_after(error: &TokenError) {
+  if !error.reset {
+    return;
+  }
+  let mut module = MODULE.lock().unwrap_or_else(PoisonError::into_inner);
+  let Some(pkcs11) = *module else {
+    return;
   };
-  Ok((pkcs11, we_initialized))
+  let present = pkcs11.get_slots_with_token().map(|slots| {
+    slots
+      .into_iter()
+      .filter_map(|slot| pkcs11.get_token_info(slot).ok())
+      .map(|info| TokenId::of(&info))
+      .collect::<HashSet<_>>()
+  });
+  let mut logins = LOGINS.lock().unwrap_or_else(PoisonError::into_inner);
+  logins.forget_absent(present.as_ref().ok());
+  if let Err(Pkcs11Error::Pkcs11(RvError::CryptokiNotInitialized, _)) = present {
+    info!("The PKCS#11 module was finalized; it is initialized again on its next use");
+    *module = None;
+  }
+}
+
+/// Load the module, and initialize it again once if it comes up seeing no
+/// token.
+///
+/// opensc and most other modules scan the readers at `C_Initialize` and keep
+/// that list. If a reader is busy at that moment (GNOME's gsd-smartcard,
+/// another pcscd client, or a card still settling), the module comes up with
+/// no slot, and every prelogin fails with "no PKCS#11 token matching" while
+/// the card is there (GPS-15). Scanning the readers again takes `C_Finalize`
+/// and `C_Initialize`. That is done only when this call initialized the
+/// module and before the context is used: then no other user in this
+/// process, such as the tunnel's GnuTLS, had it initialized.
+fn load_module() -> Result<Pkcs11, TokenError> {
+  let (pkcs11, we_initialized) = build_pkcs11_context()?;
+  if !we_initialized || pkcs11.get_slots_with_token().is_ok_and(|slots| !slots.is_empty()) {
+    return Ok(pkcs11);
+  }
+  warn!("The PKCS#11 module saw no token when it was initialized; initializing it again to scan the readers");
+  if let Err(e) = pkcs11.finalize() {
+    warn!("Failed to finalize the PKCS#11 module: {e}");
+  }
+  Ok(build_pkcs11_context()?.0)
+}
+
+/// Load and initialize the module. Returns whether this call performed the
+/// `C_Initialize` (`true`), or found the module initialized already, by the
+/// tunnel's GnuTLS or an earlier context (`false`).
+fn build_pkcs11_context() -> Result<(Pkcs11, bool), TokenError> {
+  let module = module_path().map_err(|e| TokenError::new(TokenErrorKind::TokenError, e.to_string()))?;
+  info!("Loading PKCS#11 module: {module}");
+  let pkcs11 = Pkcs11::new(&module).map_err(|e| {
+    TokenError::new(
+      TokenErrorKind::TokenError,
+      format!("failed to load PKCS#11 module: {e}"),
+    )
+  })?;
+  match pkcs11.initialize(CInitializeArgs::new(CInitializeFlags::OS_LOCKING_OK)) {
+    Ok(()) => Ok((pkcs11, true)),
+    Err(Pkcs11Error::Pkcs11(RvError::CryptokiAlreadyInitialized, _)) => {
+      info!("PKCS#11 module already initialized in this process; reusing it");
+      Ok((pkcs11, false))
+    }
+    Err(e) => Err(e.into()),
+  }
 }
 
 /// A token as its info names it.
@@ -469,21 +589,30 @@ impl Logins {
     sha.update(pin.as_bytes());
     sha.finish()
   }
+
+  /// Forget the logins on tokens that are not `present`, or on every token
+  /// when that is not known.
+  fn forget_absent(&mut self, present: Option<&HashSet<TokenId>>) {
+    self
+      .made
+      .retain(|token, _| present.is_some_and(|present| present.contains(token)));
+  }
 }
 
 /// Log in to `token` for `user` with `pin` through `c_login`. A login the
 /// token already has (CKR_USER_ALREADY_LOGGED_IN, e.g. the portal config
 /// fetch after the prelogin) counts only if this process made it for the
 /// same user with the same PIN. Logins are made one at a time, so the one
-/// that made a login records it before another can find it.
+/// that made a login records it before another can find it. A refused login
+/// is never tried again here: cards lock after a few wrong PINs.
 fn login(
   logins: &Mutex<Logins>,
   token: &TokenId,
   user: u32,
   pin: &str,
   c_login: impl FnOnce() -> cryptoki::error::Result<()>,
-) -> Result<()> {
-  let mut logins = logins.lock().unwrap();
+) -> Result<(), TokenError> {
+  let mut logins = logins.lock().unwrap_or_else(PoisonError::into_inner);
   let digest = logins.digest(user, pin);
   match c_login() {
     Ok(()) => {
@@ -496,15 +625,16 @@ fn login(
         .get(token)
         .is_some_and(|made| openssl::memcmp::eq(made, &digest));
       if !ours {
-        bail!(
+        return Err(TokenError::new(
+          TokenErrorKind::TokenError,
           "the PKCS#11 token is already unlocked for another user or with another PIN; \
-           try again once that connection or sign-in has ended"
-        );
+           try again once that connection or sign-in has ended",
+        ));
       }
       debug!("PKCS#11 token already logged in for this user and PIN; reusing that login");
       Ok(())
     }
-    Err(e) => Err(e).context("PKCS#11 login failed"),
+    Err(e) => Err(TokenError::from(e).resetting()),
   }
 }
 
@@ -527,30 +657,32 @@ pub fn create_pkcs11_client_config(
     .map(|p| p.to_string())
     .or(cert_u.pin.clone())
     .or(key_u.pin.clone())
-    .ok_or_else(|| anyhow!("a PIN is required for the PKCS#11 token (pass it via --cert-pin, or the identity's PIN field in the GUI — avoid pin-value=… in the URI, it can end up in logs)"))?;
+    .ok_or_else(|| {
+      anyhow!(
+        "a PIN is required for the PKCS#11 token: pass it with gpclient's --key-password, or in the \
+         identity's PIN field in GP Client. Avoid pin-value= in the URI, which can end up in logs"
+      )
+    })?;
 
-  let pkcs11 = pkcs11_context()?;
+  let certified = token_certified_key(&cert_u, &key_u, cert_uri, &pin, user).inspect_err(reset_after)?;
+  build_client_config(certified, ignore_tls_errors)
+}
 
-  // Pick the slot whose token label matches the URI (or the first with a token).
-  let slots = pkcs11.get_slots_with_token().context("no PKCS#11 token slots")?;
-  let want_token = cert_u.token.as_deref().or(key_u.token.as_deref());
-  let slot = slots
-    .into_iter()
-    .find(|s| match (want_token, pkcs11.get_token_info(*s)) {
-      (Some(label), Ok(info)) => info.label().trim() == label,
-      (None, Ok(_)) => true,
-      _ => false,
-    })
-    .ok_or_else(|| anyhow!("no PKCS#11 token matching {:?}", want_token))?;
-
-  let token = TokenId::of(
-    &pkcs11
-      .get_token_info(slot)
-      .context("failed to read the PKCS#11 token info")?,
-  );
-  let session = pkcs11.open_ro_session(slot).context("failed to open PKCS#11 session")?;
-  login(&LOGINS, &token, user, &pin, || {
-    session.login(UserType::User, Some(&AuthPin::new(pin.clone())))
+/// Log in to the token and find its client certificate and private key.
+fn token_certified_key(
+  cert_u: &Pkcs11Uri,
+  key_u: &Pkcs11Uri,
+  cert_uri: &str,
+  pin: &str,
+  user: u32,
+) -> Result<Arc<CertifiedKey>, TokenError> {
+  let unusable = |detail: String| TokenError::new(TokenErrorKind::TokenError, detail);
+  let pkcs11 = module()?;
+  let slot = token_slot(pkcs11, cert_u.token.as_deref().or(key_u.token.as_deref()))?;
+  let token = TokenId::of(&pkcs11.get_token_info(slot)?);
+  let session = pkcs11.open_ro_session(slot)?;
+  login(&LOGINS, &token, user, pin, || {
+    session.login(UserType::User, Some(&AuthPin::from(pin)))
   })?;
 
   // Find the client certificate and read its DER value.
@@ -561,11 +693,12 @@ pub fn create_pkcs11_client_config(
   if let Some(obj) = &cert_u.object {
     cert_template.push(Attribute::Label(obj.as_bytes().to_vec()));
   }
-  let cert_handle = *session
-    .find_objects(&cert_template)
-    .context("failed to search for certificate")?
-    .first()
-    .ok_or_else(|| anyhow!("no certificate found on token for {}", redact_pkcs11_pin(cert_uri)))?;
+  let cert_handle = *session.find_objects(&cert_template)?.first().ok_or_else(|| {
+    unusable(format!(
+      "no certificate found on token for {}",
+      redact_pkcs11_pin(cert_uri)
+    ))
+  })?;
   let cert_der = session
     .get_attributes(cert_handle, &[AttributeType::Value])?
     .into_iter()
@@ -573,7 +706,7 @@ pub fn create_pkcs11_client_config(
       Attribute::Value(v) => Some(v),
       _ => None,
     })
-    .ok_or_else(|| anyhow!("certificate object has no value"))?;
+    .ok_or_else(|| unusable("certificate object has no value".to_string()))?;
 
   // Find the private key + its key type.
   let mut key_template = vec![Attribute::Class(ObjectClass::PRIVATE_KEY)];
@@ -584,10 +717,9 @@ pub fn create_pkcs11_client_config(
     key_template.push(Attribute::Label(obj.as_bytes().to_vec()));
   }
   let key_handle = *session
-    .find_objects(&key_template)
-    .context("failed to search for private key")?
+    .find_objects(&key_template)?
     .first()
-    .ok_or_else(|| anyhow!("no private key found on token"))?;
+    .ok_or_else(|| unusable("no private key found on token".to_string()))?;
   let key_type = session
     .get_attributes(key_handle, &[AttributeType::KeyType])?
     .into_iter()
@@ -595,11 +727,11 @@ pub fn create_pkcs11_client_config(
       Attribute::KeyType(kt) => Some(kt),
       _ => None,
     })
-    .ok_or_else(|| anyhow!("private key has no key type"))?;
+    .ok_or_else(|| unusable("private key has no key type".to_string()))?;
   let algorithm = match key_type {
     KeyType::RSA => SignatureAlgorithm::RSA,
     KeyType::EC => SignatureAlgorithm::ECDSA,
-    other => bail!("unsupported PKCS#11 key type: {other:?}"),
+    other => return Err(unusable(format!("unsupported PKCS#11 key type: {other:?}"))),
   };
 
   let session = Arc::new(Mutex::new(session));
@@ -608,8 +740,10 @@ pub fn create_pkcs11_client_config(
     handle: key_handle,
     algorithm,
   });
-  let certified = Arc::new(CertifiedKey::new(vec![CertificateDer::from(cert_der)], signing_key));
-  build_client_config(certified, ignore_tls_errors)
+  Ok(Arc::new(CertifiedKey::new(
+    vec![CertificateDer::from(cert_der)],
+    signing_key,
+  )))
 }
 
 /// Build a rustls `ClientConfig` presenting `certified` as the client cert.
@@ -617,6 +751,8 @@ pub fn create_pkcs11_client_config(
 pub(crate) fn build_client_config(certified: Arc<CertifiedKey>, ignore_tls_errors: bool) -> Result<ClientConfig> {
   let resolver = Arc::new(StaticClientCertResolver { certified });
 
+  // ring has no post-quantum key exchange, but keeps aws-lc-sys out of the build
+  #[allow(deprecated)]
   let provider = Arc::new(rustls::crypto::ring::default_provider());
   let builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
     .with_safe_default_protocol_versions()
@@ -643,7 +779,15 @@ pub(crate) fn build_client_config(certified: Arc<CertifiedKey>, ignore_tls_error
 
 #[cfg(test)]
 mod tests {
+  use std::sync::MutexGuard;
+
   use cryptoki::context::Function;
+  use openssl::{
+    hash::MessageDigest,
+    pkey::{PKey, Private},
+    rsa::Padding,
+    sign::{RsaPssSaltlen, Verifier},
+  };
 
   use super::*;
 
@@ -674,13 +818,279 @@ mod tests {
     assert!(reuse(&other_card, 1000, "123456").is_err(), "another token");
 
     let refused = || Err(Pkcs11Error::Pkcs11(RvError::PinIncorrect, Function::Login));
-    assert!(login(&logins, &card, 1001, "000000", refused).is_err());
+    let wrong_pin = login(&logins, &card, 1001, "000000", refused).unwrap_err();
+    assert_eq!((wrong_pin.kind, wrong_pin.reset), (TokenErrorKind::PinIncorrect, true));
     assert!(
       reuse(&card, 1000, "123456").is_ok(),
       "a failed login replaced the record"
     );
     login(&logins, &card, 1001, "123456", || Ok(())).unwrap();
-    assert!(reuse(&card, 1000, "123456").is_err(), "the record kept an earlier user");
+    let in_use = reuse(&card, 1000, "123456").unwrap_err();
+    assert_eq!(
+      (in_use.kind, in_use.reset),
+      (TokenErrorKind::TokenError, false),
+      "the record kept an earlier user"
+    );
+  }
+
+  #[test]
+  fn the_logins_on_a_token_that_is_gone_are_forgotten() {
+    let logins = Mutex::new(Logins::new());
+    let (card, pulled) = (token("01"), token("02"));
+    for token in [&card, &pulled] {
+      login(&logins, token, 1000, "123456", || Ok(())).unwrap();
+    }
+    let reused = |token| login(&logins, token, 1000, "123456", already_logged_in).is_ok();
+
+    let present = HashSet::from([card.clone()]);
+    logins.lock().unwrap().forget_absent(Some(&present));
+    assert!(reused(&card), "a token that is still there keeps its login");
+    assert!(!reused(&pulled));
+    logins.lock().unwrap().forget_absent(None);
+    assert!(!reused(&card), "no token is known to be there");
+  }
+
+  #[test]
+  fn return_values_map_to_the_token_error_kinds() {
+    use TokenErrorKind as K;
+    for (rv, kind, reset) in [
+      (RvError::PinIncorrect, K::PinIncorrect, false),
+      (RvError::PinLocked, K::PinLocked, false),
+      (RvError::PinExpired, K::PinRejected, false),
+      (RvError::PinLenRange, K::PinRejected, false),
+      (RvError::PinInvalid, K::PinRejected, false),
+      (RvError::DeviceRemoved, K::TokenRemoved, true),
+      (RvError::TokenNotPresent, K::TokenRemoved, true),
+      (RvError::DeviceError, K::TokenError, true),
+      (RvError::SessionHandleInvalid, K::TokenError, true),
+      (RvError::SessionClosed, K::TokenError, true),
+      (RvError::CryptokiNotInitialized, K::TokenError, true),
+      (RvError::DeviceMemory, K::TokenError, false),
+      (RvError::FunctionFailed, K::TokenError, false),
+      (RvError::GeneralError, K::TokenError, false),
+    ] {
+      let error = TokenError::from(Pkcs11Error::Pkcs11(rv, Function::Login));
+      assert_eq!((error.kind, error.reset), (kind, reset), "{rv:?}");
+      assert!(
+        error.to_string().ends_with(&format!(": C_Login returned {rv:?}")),
+        "{error}"
+      );
+    }
+    let other = TokenError::from(Pkcs11Error::NotSupported);
+    assert_eq!((other.kind, other.reset), (K::TokenError, false));
+  }
+
+  /// The SoftHSM tests share the module and its free slot; one runs at a time.
+  static SOFTHSM: Mutex<()> = Mutex::new(());
+
+  fn softhsm() -> MutexGuard<'static, ()> {
+    SOFTHSM.lock().unwrap_or_else(PoisonError::into_inner)
+  }
+
+  /// A context of its own on the SoftHSM module, as the tunnel's GnuTLS has.
+  fn other_context() -> Pkcs11 {
+    let module = std::env::var("GP_PKCS11_MODULE").expect("GP_PKCS11_MODULE names the SoftHSM module");
+    Pkcs11::new(module).unwrap()
+  }
+
+  /// A new token with `pin`, made through the shared module, that holds an
+  /// RSA key and its certificate as "client"; its label and the key.
+  fn softhsm_token(pin: &str) -> (String, PKey<Private>) {
+    use openssl::{
+      asn1::Asn1Time,
+      rsa::Rsa,
+      x509::{X509, X509NameBuilder},
+    };
+
+    let mut serial = [0; 4];
+    openssl::rand::rand_bytes(&mut serial).unwrap();
+    let label = format!("gpapi-{:08x}", u32::from_be_bytes(serial));
+    let rsa = Rsa::generate(2048).unwrap();
+    let key = PKey::from_rsa(rsa.clone()).unwrap();
+    let mut name = X509NameBuilder::new().unwrap();
+    name.append_entry_by_text("CN", "client").unwrap();
+    let name = name.build();
+    let mut cert = X509::builder().unwrap();
+    cert.set_subject_name(&name).unwrap();
+    cert.set_issuer_name(&name).unwrap();
+    cert.set_pubkey(&key).unwrap();
+    cert.set_not_before(&Asn1Time::days_from_now(0).unwrap()).unwrap();
+    cert.set_not_after(&Asn1Time::days_from_now(1).unwrap()).unwrap();
+    cert.sign(&key, MessageDigest::sha256()).unwrap();
+    let cert = cert.build();
+
+    let pkcs11 = module().unwrap();
+    let free = pkcs11
+      .get_all_slots()
+      .unwrap()
+      .into_iter()
+      .find(|slot| !pkcs11.get_token_info(*slot).unwrap().token_initialized())
+      .unwrap();
+    let so_pin = AuthPin::from("so-pin");
+    let pin = AuthPin::from(pin);
+    pkcs11.init_token(free, &so_pin, &label).unwrap();
+    let session = pkcs11
+      .open_rw_session(token_slot(pkcs11, Some(&label)).unwrap())
+      .unwrap();
+    session.login(UserType::So, Some(&so_pin)).unwrap();
+    session.init_pin(&pin).unwrap();
+    session.logout().unwrap();
+    session.login(UserType::User, Some(&pin)).unwrap();
+    let named = || {
+      [
+        Attribute::Token(true),
+        Attribute::Id(vec![1]),
+        Attribute::Label(b"client".to_vec()),
+      ]
+    };
+    let mut certificate = vec![
+      Attribute::Class(ObjectClass::CERTIFICATE),
+      Attribute::CertificateType(cryptoki::object::CertificateType::X_509),
+      Attribute::Subject(name.to_der().unwrap()),
+      Attribute::Value(cert.to_der().unwrap()),
+    ];
+    certificate.extend(named());
+    session.create_object(&certificate).unwrap();
+    let mut private_key = vec![
+      Attribute::Class(ObjectClass::PRIVATE_KEY),
+      Attribute::KeyType(KeyType::RSA),
+      Attribute::Private(true),
+      Attribute::Sign(true),
+      Attribute::Modulus(rsa.n().to_vec()),
+      Attribute::PublicExponent(rsa.e().to_vec()),
+      Attribute::PrivateExponent(rsa.d().to_vec()),
+      Attribute::Prime1(rsa.p().unwrap().to_vec()),
+      Attribute::Prime2(rsa.q().unwrap().to_vec()),
+      Attribute::Exponent1(rsa.dmp1().unwrap().to_vec()),
+      Attribute::Exponent2(rsa.dmq1().unwrap().to_vec()),
+      Attribute::Coefficient(rsa.iqmp().unwrap().to_vec()),
+    ];
+    private_key.extend(named());
+    session.create_object(&private_key).unwrap();
+    (label, key)
+  }
+
+  fn sign_in(label: &str, pin: &str) -> Result<ClientConfig> {
+    create_pkcs11_client_config(
+      &format!("pkcs11:token={label};object=client"),
+      None,
+      Some(pin),
+      1000,
+      true,
+    )
+  }
+
+  fn token_error(error: &anyhow::Error) -> Option<TokenErrorKind> {
+    error.downcast_ref::<TokenError>().map(|error| error.kind)
+  }
+
+  /// `config`'s key signs `message` with RSA-PSS, verified with `key`.
+  fn signs(config: &ClientConfig, key: &PKey<Private>, message: &[u8]) -> bool {
+    let certified = config.client_auth_cert_resolver.resolve(&[], &[]).unwrap();
+    let signer = certified.key.choose_scheme(&[SignatureScheme::RSA_PSS_SHA256]).unwrap();
+    let Ok(signature) = signer.sign(message) else {
+      return false;
+    };
+    let mut verifier = Verifier::new(MessageDigest::sha256(), key).unwrap();
+    verifier.set_rsa_padding(Padding::PKCS1_PSS).unwrap();
+    verifier.set_rsa_mgf1_md(MessageDigest::sha256()).unwrap();
+    verifier.set_rsa_pss_saltlen(RsaPssSaltlen::DIGEST_LENGTH).unwrap();
+    verifier.verify_oneshot(&signature, message).unwrap()
+  }
+
+  fn loaded() -> bool {
+    MODULE.lock().unwrap_or_else(PoisonError::into_inner).is_some()
+  }
+
+  #[test]
+  #[ignore = "needs SoftHSM: GP_PKCS11_MODULE set to libsofthsm2.so and SOFTHSM2_CONF to a config with a token directory"]
+  fn a_token_key_signs_and_a_refused_pin_or_a_lost_token_keeps_the_module() {
+    let _softhsm = softhsm();
+    let (label, key) = softhsm_token("1234");
+
+    let refused = sign_in(&label, "0000").unwrap_err();
+    assert_eq!(token_error(&refused), Some(TokenErrorKind::PinIncorrect), "{refused:?}");
+    assert!(loaded(), "a reset keeps the module");
+
+    let config = sign_in(&label, "1234").unwrap();
+    assert!(signs(&config, &key, b"handshake"));
+    assert!(token_present(&format!("pkcs11:token={label}")));
+    assert!(!token_present("pkcs11:token=absent"));
+    assert!(loaded());
+    assert!(signs(&config, &key, b"handshake"));
+    drop(config);
+    let config = sign_in(&label, "1234").unwrap();
+    assert!(signs(&config, &key, b"handshake"), "logged in again");
+  }
+
+  #[test]
+  #[ignore = "needs SoftHSM: GP_PKCS11_MODULE set to libsofthsm2.so and SOFTHSM2_CONF to a config with a token directory"]
+  fn a_reset_leaves_another_user_of_the_module_working() {
+    let _softhsm = softhsm();
+    let (label, key) = softhsm_token("1234");
+    let (other_label, _) = softhsm_token("5678");
+    drop(sign_in(&label, "1234").unwrap());
+
+    // The tunnel's GnuTLS in this process: a context, a session and a login
+    // of its own.
+    let tunnel = other_context();
+    assert!(
+      matches!(
+        tunnel.initialize(CInitializeArgs::new(CInitializeFlags::OS_LOCKING_OK)),
+        Err(Pkcs11Error::Pkcs11(RvError::CryptokiAlreadyInitialized, _))
+      ),
+      "the module is not initialized"
+    );
+    let session = tunnel
+      .open_ro_session(token_slot(&tunnel, Some(&label)).unwrap())
+      .unwrap();
+    session.login(UserType::User, Some(&AuthPin::from("1234"))).unwrap();
+    let private_key = session
+      .find_objects(&[Attribute::Class(ObjectClass::PRIVATE_KEY)])
+      .unwrap()[0];
+    let tunnel_signs = || {
+      let Ok(signature) = session.sign(&Mechanism::Sha256RsaPkcs, private_key, b"tunnel") else {
+        return false;
+      };
+      let mut verifier = Verifier::new(MessageDigest::sha256(), &key).unwrap();
+      verifier.set_rsa_padding(Padding::PKCS1).unwrap();
+      verifier.verify_oneshot(&signature, b"tunnel").unwrap()
+    };
+    assert!(tunnel_signs());
+
+    let refused = sign_in(&other_label, "0000").unwrap_err();
+    assert_eq!(token_error(&refused), Some(TokenErrorKind::PinIncorrect), "{refused:?}");
+    assert!(!token_present("pkcs11:token=absent"));
+    let missing = sign_in("absent", "1234").unwrap_err();
+    assert_eq!(token_error(&missing), Some(TokenErrorKind::TokenRemoved), "{missing:?}");
+
+    assert!(tunnel_signs(), "the resets ended the other user's session or login");
+    let config = sign_in(&label, "1234").unwrap();
+    assert!(signs(&config, &key, b"handshake"), "the login this user made is kept");
+    let other_pin = sign_in(&label, "9999").unwrap_err();
+    assert_eq!(
+      token_error(&other_pin),
+      Some(TokenErrorKind::TokenError),
+      "{other_pin:?}"
+    );
+    drop(config);
+    assert!(tunnel_signs());
+  }
+
+  #[test]
+  #[ignore = "needs SoftHSM: GP_PKCS11_MODULE set to libsofthsm2.so and SOFTHSM2_CONF to a config with a token directory"]
+  fn a_module_another_user_finalized_is_initialized_again() {
+    let _softhsm = softhsm();
+    let (label, key) = softhsm_token("1234");
+
+    other_context().finalize().unwrap();
+    let failed = sign_in(&label, "1234").unwrap_err();
+    assert_eq!(token_error(&failed), Some(TokenErrorKind::TokenError), "{failed:?}");
+    assert!(!loaded(), "the finalized context is let go");
+
+    let config = sign_in(&label, "1234").unwrap();
+    assert!(signs(&config, &key, b"handshake"));
+    assert!(loaded());
   }
 
   #[test]

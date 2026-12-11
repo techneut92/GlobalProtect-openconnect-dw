@@ -17,15 +17,20 @@ if [ -z "$TAG" ]; then
   exit 1
 fi
 
+# A release candidate (vX.Y.Z-rc.N) is a prerelease that never becomes the
+# latest release, with the notes of [Unreleased].
+NOTES_VERSION=${TAG#v}
+PRERELEASE_FLAGS=()
+if [[ $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+$ ]]; then
+  NOTES_VERSION=Unreleased
+  PRERELEASE_FLAGS=(--prerelease --latest=false)
+fi
+
 # Use this version's changelog.md section as the release notes (falls back to
-# "Release <tag>" if the section is missing). Header format: "## <version> - <date>".
+# "Release <tag>" if the section is missing).
 CHANGELOG="$PROJECT_DIR/changelog.md"
 if [ -f "$CHANGELOG" ]; then
-  NOTES="$(awk -v v="${TAG#v}" '
-    index($0, "## " v) == 1 { p = 1; next }   # this version header — start, drop it
-    /^## [0-9]/ { if (p) exit }               # next version header — stop
-    p
-  ' "$CHANGELOG")"
+  NOTES="$("$SCRIPT_DIR/release-notes.sh" "$NOTES_VERSION" "$CHANGELOG")"
   [ -n "$NOTES" ] && RELEASE_NOTES="$NOTES"
 fi
 
@@ -45,16 +50,19 @@ release_snapshot() {
 }
 
 release_tag() {
+  # The tag stays: a release made again must not move it to the default branch.
   echo "Removing existing release..."
-  gh -R "$REPO" release delete $TAG --yes --cleanup-tag || true
+  gh -R "$REPO" release delete "$TAG" --yes || true
 
   echo "Creating release..."
   # Upload the source tarballs and all native packages (deb/rpm/apk/pkg/binary)
   # built by the build-gp matrix. This repo is backend-only; the graphical
   # client (gp-client) is released from its own project.
-  gh -R "$REPO" release create $TAG \
+  gh -R "$REPO" release create "$TAG" \
+    --verify-tag \
     --title "$TAG" \
     --notes "$RELEASE_NOTES" \
+    "${PRERELEASE_FLAGS[@]}" \
     "$PROJECT_DIR"/.build/artifacts/artifact-source*/* \
     "$PROJECT_DIR"/.build/artifacts/artifact-gp-*/*
 }

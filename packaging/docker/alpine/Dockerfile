@@ -1,9 +1,9 @@
 # syntax=docker/dockerfile:1
 
-ARG ALPINE_VERSION=3.23
-ARG RUST_VERSION=1.89
+ARG ALPINE_VERSION=3.24
+ARG RUST_VERSION=1.100
 
-FROM rust:${RUST_VERSION}-alpine AS builder
+FROM rust:${RUST_VERSION}-alpine${ALPINE_VERSION} AS builder
 
 WORKDIR /src
 

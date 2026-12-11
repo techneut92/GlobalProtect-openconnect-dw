@@ -1,10 +1,13 @@
+# The release version, with a release candidate's -rc.N, names the tarball.
+%global srcversion @VERSION@
+
 Name:           globalprotect-openconnect-dw
-Version:        @VERSION@
+Version:        @RPM_VERSION@
 Release:        @REVISION@
 Summary:        GlobalProtect VPN backend (PKCS#11 fork) powered by OpenConnect
 Group:          Productivity/Networking/PPP
 
-License:        GPL-3.0
+License:        GPL-3.0-only AND MIT AND LGPL-2.1-only AND GPL-2.0-or-later
 URL:            https://github.com/techneut92/GlobalProtect-openconnect-dw
 Source:         @SOURCE@
 
@@ -15,6 +18,7 @@ BuildRequires:  automake
 BuildRequires:  gettext
 BuildRequires:  gcc-c++
 BuildRequires:  cargo
+BuildRequires:  rust >= @RUST_VERSION@
 BuildRequires:  pkg-config
 BuildRequires:  (openssl-devel or libopenssl-devel)
 BuildRequires:  libxml2-devel
@@ -49,7 +53,7 @@ PKCS#11 (YubiKey PIV), certificate, and password authentication. The graphical
 client is packaged separately (a Flatpak).
 
 %prep
-%setup
+%setup -n %{name}-%{srcversion}
 
 %build
 # The injected RUSTFLAGS could fail the build
@@ -59,6 +63,12 @@ make build
 %install
 %make_install
 
+# A running gpservice keeps the binary it started from; stop it while no VPN
+# connection is up, so the next connection starts this version. rpm-ostree runs
+# this without a system bus, so there the reboot into the new deployment does it.
+%posttrans
+/usr/bin/gpservice --stop-idle || :
+
 %files
 %defattr(-,root,root)
 %{_bindir}/gpclient
@@ -67,11 +77,6 @@ make build
 %{_libexecdir}/gpclient/vpnc-script
 %{_libexecdir}/gpclient/hipreport.sh
 
-%dir /usr/lib/NetworkManager
-%dir /usr/lib/NetworkManager/dispatcher.d
-%dir /usr/lib/NetworkManager/dispatcher.d/pre-down.d
-/usr/lib/NetworkManager/dispatcher.d/pre-down.d/gpclient.down
-
 # D-Bus system service (the host backend a Flatpak/native GUI talks to) + polkit.
 %{_datadir}/dbus-1/system-services/io.github.techneut92.GPService.service
 %{_datadir}/dbus-1/system.d/io.github.techneut92.GPService.conf
@@ -79,6 +84,9 @@ make build
 
 %dir %{_libexecdir}/gpclient
 
+# The backend's licence and those of gpapi, OpenConnect and libxml2.
+%license %{_licensedir}/%{name}
+
 %changelog
-* @DATE@ Dylan Westra <dylanwestra@gmail.com> - @VERSION@
+* @DATE@ Dylan Westra <dylanwestra@gmail.com> - @RPM_VERSION@
 - Backend-only fork with PKCS#11 / smart-card prelogin mTLS support

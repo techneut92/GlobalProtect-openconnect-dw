@@ -1,9 +1,11 @@
-use std::sync::OnceLock;
+use std::{io::Write, sync::OnceLock};
 
 use anyhow::bail;
 use env_logger::Logger;
 use log::{Level, warn};
 use log_reload::{ReloadHandle, ReloadLog};
+
+use crate::utils::redact::{redact_pkcs11_pin, redact_secrets};
 
 static LOG_HANDLE: OnceLock<ReloadHandle<log_reload::LevelFilter<Logger>>> = OnceLock::new();
 
@@ -15,7 +17,7 @@ pub fn init(level: Level) {
 }
 
 pub fn init_with_logger(level: Level, logger: Logger) {
-  if let Some(_) = LOG_HANDLE.get() {
+  if LOG_HANDLE.get().is_some() {
     warn!("Logger already initialized");
     return;
   }
@@ -41,4 +43,22 @@ pub fn set_max_level(level: Level) -> anyhow::Result<()> {
   handle
     .modify(|logger| logger.set_level(level))
     .map_err(|e| anyhow::anyhow!(e))
+}
+
+/// An env_logger builder whose lines have the sign-in secrets and a pkcs11
+/// PIN masked, for a process that can log a cookie, a token, a pkcs11 URI or
+/// openconnect's getconfig answer.
+pub fn redacting_builder() -> env_logger::Builder {
+  let mut builder = env_logger::builder();
+  builder.format(|buf, record| {
+    writeln!(
+      buf,
+      "[{} {:<5} {}] {}",
+      buf.timestamp(),
+      record.level(),
+      record.target(),
+      redact_pkcs11_pin(&redact_secrets(&record.args().to_string()))
+    )
+  });
+  builder
 }

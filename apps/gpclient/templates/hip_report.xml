@@ -2,7 +2,7 @@
 <hip-report name="hip-report">
 	<md5-sum>{{ md5 }}</md5-sum>
 	<user-name>{{ user_name }}</user-name>
-	<domain>{{ host_info.domain }}.internal</domain>
+	<domain>{{ host_info.domain }}</domain>
 	<host-name>{{ host_info.host_name }}</host-name>
 	<host-id>{{ host_info.host_id }}</host-id>
 	<ip-address>{{ host_info.default_ipv4() }}</ip-address>
@@ -14,7 +14,7 @@
 			<client-version>{{ client_version }}</client-version>
 			<os>{{ host_info.os_version }}</os>
 			<os-vendor>{{ host_info.os_vendor }}</os-vendor>
-			<domain>{{ host_info.domain }}.internal</domain>
+			<domain>{{ host_info.domain }}</domain>
 			<host-name>{{ host_info.host_name }}</host-name>
 			<host-id>{{ host_info.host_id }}</host-id>
 			<network-interface>
@@ -218,8 +218,17 @@
 		</entry>
     {% elif host_info.os_vendor == "Linux" -%}
 		<entry name="anti-malware">
-			{% if let Some(defender) = &host_info.defender -%}
 			<list>
+			{% if let Some(sentinel) = &host_info.sentinel -%}
+				<entry>
+					<ProductInfo>
+						<Prod vendor="SentinelOne" name="Sentinel Agent" version="{{ sentinel.version }}" engver="" datemon="{{ month }}" dateday="{{ day }}" dateyear="{{ year }}" prodType="3" osType="1"/>
+						<real-time-protection>{% if sentinel.real_time_protection %}yes{% else %}no{% endif %}</real-time-protection>
+						<last-full-scan-time>n/a</last-full-scan-time>
+					</ProductInfo>
+				</entry>
+			{% endif -%}
+			{% if let Some(defender) = &host_info.defender -%}
 				<entry>
 					<ProductInfo>
 						<Prod name="Microsoft Defender ATP" version="{{ defender.app_version }}" defver="{{ defender.definitions_version }}" prodType="3" engver="{{ defender.engine_version }}" osType="1" vendor="Microsoft Corporation" dateday="{{ day }}" dateyear="{{ year }}" datemon="{{ month }}">
@@ -228,10 +237,28 @@
 						<last-full-scan-time>n/a</last-full-scan-time>
 					</ProductInfo>
 				</entry>
-			</list>
-			{% else -%}
-			<list/>
 			{% endif -%}
+			{% if let Some(clamav) = &host_info.clamav -%}
+				<entry>
+					<ProductInfo>
+						<Prod vendor="Cisco Systems, Inc." name="ClamAV" version="{{ clamav.version }}"{% if let Some(definitions_version) = &clamav.definitions_version %} defver="{{ definitions_version }}"{% endif %} engver="" datemon="{{ month }}" dateday="{{ day }}" dateyear="{{ year }}" prodType="3" osType="1"/>
+						<real-time-protection>{% if clamav.real_time_protection %}yes{% else %}no{% endif %}</real-time-protection>
+						<last-full-scan-time>n/a</last-full-scan-time>
+					</ProductInfo>
+				</entry>
+			{% endif -%}
+			{% if let Some(bitdefender) = &host_info.bitdefender -%}
+				<entry>
+					<ProductInfo>
+						<Prod vendor="Bitdefender" name="Bitdefender Endpoint Security Tools" version="{{ bitdefender.version }}"{% if let Some(engine_version) = &bitdefender.engine_version %} defver="{{ engine_version }}" engver="{{ engine_version }}"{% endif %} datemon="{{ month }}" dateday="{{ day }}" dateyear="{{ year }}" prodType="3" osType="1"/>
+						{% if let Some(real_time_protection) = bitdefender.real_time_protection -%}
+						<real-time-protection>{% if real_time_protection %}yes{% else %}no{% endif %}</real-time-protection>
+						{% endif -%}
+						<last-full-scan-time>n/a</last-full-scan-time>
+					</ProductInfo>
+				</entry>
+			{% endif -%}
+			</list>
 		</entry>
 		<entry name="disk-backup">
 			<list/>
@@ -254,6 +281,14 @@
 		</entry>
 		<entry name="firewall">
 			<list>
+			{% if let Some(ufw) = &host_info.ufw -%}
+				<entry>
+					<ProductInfo>
+						<Prod vendor="Canonical Ltd." name="UFW" version="{{ ufw.version }}"/>
+						<is-enabled>{% if ufw.is_enabled %}yes{% else %}no{% endif %}</is-enabled>
+					</ProductInfo>
+				</entry>
+			{% endif -%}
 				<entry>
 					<ProductInfo>
 						<Prod name="IPTables" version="1.8.4" vendor="IPTables">

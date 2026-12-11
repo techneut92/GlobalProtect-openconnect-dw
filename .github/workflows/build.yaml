@@ -17,19 +17,27 @@ on:
       - "**/*.md"
       - .vscode
       - .devcontainer
-  # Releases run on version tags only.
+  # Releases run on version tags only. Pushes to feature branches run the
+  # builds and tests; every publish job below is tag-gated.
   push:
     tags:
       - v*.*.*
+    branches:
+      - "feat/**"
+    paths-ignore:
+      - LICENSE
+      - "*.md"
+      - "**/*.md"
+      - .vscode
+      - .devcontainer
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-# The built-in GITHUB_TOKEN is used (no GH_PAT secret needed); it needs write
-# access to create the GitHub release and upload package assets.
-permissions:
-  contents: write
+# Each job gets the token permissions it needs and no more: read for the
+# checkouts, write only for gh-release, which runs on tags and manual runs.
+permissions: {}
 
 jobs:
   setup-matrix:
@@ -40,38 +48,100 @@ jobs:
       - name: Set up matrix
         id: set-matrix
         run: |
-          echo 'matrix=[{"runner": "ubuntu-latest", "arch": "amd64"}, {"runner": "ubuntu-24.04-arm", "arch": "ubuntu-24.04-arm"}]' >> $GITHUB_OUTPUT
+          echo 'matrix=[{"runner": "ubuntu-latest", "arch": "amd64"}, {"runner": "ubuntu-24.04-arm", "arch": "ubuntu-24.04-arm"}]' >> "$GITHUB_OUTPUT"
 
-  # The wire-format guard moved with gp-protocol to its own repo
-  # (github.com/techneut92/gp-protocol) — the crate is consumed here as a
-  # tag-pinned git dependency, so the wire format cannot drift inside this
-  # repo; protocol changes happen (and are snapshot-guarded) over there.
+  # fmt, clippy and the workspace tests. The D-Bus tests start a private
+  # dbus-daemon of their own and never touch the runner's buses.
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+    - name: Checkout GlobalProtect-openconnect
+      uses: actions/checkout@v7
+      with:
+        path: gp
+        submodules: recursive
+        persist-credentials: false
+
+    - name: Install build and test packages
+      run: |
+        sudo apt-get update -qq
+        sudo apt-get install -y --no-install-recommends \
+          autoconf automake autopoint gettext libtool make patch pkg-config \
+          libgmp-dev libgnutls28-dev liblz4-dev libp11-kit-dev libssl-dev \
+          libxml2-dev nettle-dev zlib1g-dev \
+          dbus-daemon
+
+    - name: Install the toolchain of rust-toolchain.toml
+      working-directory: gp
+      run: |
+        channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)
+        rustup toolchain install "$channel" --profile minimal --component clippy,rustfmt
+
+    - uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: gp
+
+    - name: cargo fmt
+      working-directory: gp
+      run: cargo fmt --all -- --check
+
+    - name: cargo clippy
+      working-directory: gp
+      run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+    - name: cargo test
+      working-directory: gp
+      run: env -u DBUS_SESSION_BUS_ADDRESS cargo test --workspace --locked
+
+    - name: Package scripts and the version output
+      working-directory: gp
+      run: |
+        packaging/tests/scriptlets.sh
+        packaging/tests/release-notes.sh
+        packaging/tests/versions.sh
+        packaging/tests/gpservice.sh target/debug/gpservice
 
   tarball:
     runs-on: ubuntu-latest
     needs: [setup-matrix]
+    permissions:
+      contents: read
     steps:
-    - uses: pnpm/action-setup@v5
+    - uses: pnpm/action-setup@v6
       with:
-        version: 9
+        version: 12
     - name: Prepare workspace
       run: rm -rf source && mkdir -p source/artifacts
 
     - name: Checkout GlobalProtect-openconnect
-      uses: actions/checkout@v6
+      uses: actions/checkout@v7
       with:
         token: ${{ github.token }}
         repository: techneut92/GlobalProtect-openconnect-dw
         ref: ${{ github.event_name == 'workflow_dispatch' && inputs.gp_branch || github.ref }}
         path: source/gp
         submodules: recursive
+        persist-credentials: false
 
     - name: Create tarball
       run: |
         cd source/gp
         # Generate the SNAPSHOT file for non-tagged commits
-        if [[ "${{ github.ref }}" != "refs/tags/"* ]]; then
+        if [[ "$GITHUB_REF" != refs/tags/* ]]; then
           touch SNAPSHOT
+        else
+          # A release candidate's packages carry its rc.N.
+          if [[ "$GITHUB_REF_NAME" == *-rc.* ]]; then
+            echo "${GITHUB_REF_NAME#*-}" > PRERELEASE
+          fi
+          version=$(make -s version)
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ || "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::tag $GITHUB_REF_NAME is not vX.Y.Z or vX.Y.Z-rc.N of version $version"
+            exit 1
+          fi
         fi
         make tarball
 
@@ -85,7 +155,7 @@ jobs:
 
         make init-rpm \
           REVISION='1%{?dist}' \
-          RPM_SOURCE=https://github.com/techneut92/GlobalProtect-openconnect-dw/releases/download/${RELEASE_TAG}/%{name}-%{version}.tar.gz
+          "RPM_SOURCE=https://github.com/techneut92/GlobalProtect-openconnect-dw/releases/download/${RELEASE_TAG}/%{name}-%{srcversion}.tar.gz"
 
         mv -v .build/rpm/*.spec ../artifacts/
 
@@ -104,9 +174,9 @@ jobs:
     needs:
     - tarball
     steps:
-    - uses: pnpm/action-setup@v5
+    - uses: pnpm/action-setup@v6
       with:
-        version: 9
+        version: 12
 
     - name: Prepare workspace
       run: rm -rf source-offline && mkdir source-offline
@@ -120,17 +190,14 @@ jobs:
     - name: Create offline tarball
       run: |
         cd source-offline
+        set -- ./*.tar.gz
+        name=$(basename "$1" .tar.gz)
 
-        offline_tarball=$(basename *.tar.gz .tar.gz).offline.tar.gz
-
-        # Extract the tarball
-        tar -xzf *.tar.gz
-
-        cd */
+        tar -xzf "$1"
+        cd "$name"
         make tarball OFFLINE=1
 
-        # Rename the tarball to .offline.tar.gz
-        mv -v .build/tarball/*.tar.gz ../$offline_tarball
+        mv -v .build/tarball/*.tar.gz "../$name.offline.tar.gz"
 
     - name: Upload offline tarball
       uses: actions/upload-artifact@v7
@@ -151,11 +218,19 @@ jobs:
         package: [deb, rpm, pkg, apk, binary, ubuntu-rolling]
     runs-on: ${{ matrix.os.runner }}
     name: build-gp (${{ matrix.package }}, ${{ matrix.os.arch }})
+    permissions:
+      contents: read
     steps:
     - name: Prepare workspace
       run: |
         rm -rf build-gp-${{ matrix.package }}
         mkdir -p build-gp-${{ matrix.package }}
+    - name: Checkout the build script
+      uses: actions/checkout@v7
+      with:
+        path: gp
+        sparse-checkout: scripts
+        persist-credentials: false
     - name: Download tarball
       uses: actions/download-artifact@v8
       with:
@@ -166,14 +241,10 @@ jobs:
     # hit Docker Hub pull rate limits.
     # - name: Docker Login
     #   run: echo ${{ secrets.DOCKER_HUB_TOKEN }} | docker login -u ${{ secrets.DOCKER_HUB_USERNAME }} --password-stdin
-    - name: Build ${{ matrix.package }} package in Docker
-      # LIBXML2_STATIC is needed to avoid the dynamic linking issue on different distros
-      run: |
-        docker run --pull=always --rm \
-          -e COREPACK_INTEGRITY_KEYS=0 \
-          -e LIBXML2_STATIC=1 \
-          -v $(pwd)/build-gp-${{ matrix.package }}:/workspace \
-          yuezk/gpdev:${{ matrix.package }}-builder-tauri2
+    - name: Build ${{ matrix.package }} package in a container
+      env:
+        PACKAGE: ${{ matrix.package }}
+      run: gp/scripts/build-package.sh "$PACKAGE" "build-gp-$PACKAGE"
     # The in-container "install.sh" smoke-test is dropped: it runs `dpkg -i`/`rpm -i`
     # without dependency resolution in a minimal builder image that lacks our
     # runtime deps (openconnect/opensc/pcsc-lite/...), so it fails even
@@ -191,22 +262,33 @@ jobs:
           build-gp-${{ matrix.package }}/artifacts/*
 
   # Install the freshly built x86_64 RPM in a clean Fedora image, where dnf
-  # resolves the real runtime deps (openconnect/opensc/pcsc-lite/...) —
-  # the dependency resolution the dropped in-builder smoke test couldn't do.
-  # Also asserts the rpm-ostree-layerable invariants (no scriptlets, /usr-only).
+  # resolves the real runtime deps (openconnect/opensc/pcsc-lite/...), the
+  # dependency resolution the dropped in-builder smoke test couldn't do.
+  # Also asserts what keeps it layerable on rpm-ostree: files only under /usr
+  # and no install script but the `--stop-idle` call in %posttrans.
   rpm-install-test:
     needs: build-gp
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     container:
       image: registry.fedoraproject.org/fedora:latest
+      # The backend that D-Bus activation started is left to PID 1, which
+      # must reap it once it exits; the runner's own PID 1, tail, does not.
+      options: --init
     steps:
+    - name: Checkout the package tests
+      uses: actions/checkout@v7
+      with:
+        path: gp
+        persist-credentials: false
     - name: Download RPM artifact (x86_64)
       uses: actions/download-artifact@v8
       with:
         name: artifact-gp-rpm-amd64
         path: rpms
     - name: Install backend (dnf resolves deps)
-      run: dnf -y install ./rpms/globalprotect-openconnect-dw-*.x86_64.rpm
+      run: dnf -y install ./rpms/globalprotect-openconnect-dw-*.x86_64.rpm dbus-daemon systemd
     - name: Verify the install
       run: |
         set -eux
@@ -215,28 +297,38 @@ jobs:
         test -f /usr/share/dbus-1/system-services/io.github.techneut92.GPService.service
         test -f /usr/share/dbus-1/system.d/io.github.techneut92.GPService.conf
         test -f /usr/share/polkit-1/actions/io.github.techneut92.gpservice.policy
-    - name: Atomic-safety checks (must layer cleanly with rpm-ostree)
+        if rpm -ql globalprotect-openconnect-dw | grep NetworkManager; then exit 1; fi
+        gp/packaging/tests/gpservice.sh /usr/bin/gpservice
+    - name: rpm-ostree checks
       run: |
         set -e
-        for pkg in globalprotect-openconnect-dw; do
-          if [ -n "$(rpm -q --scripts "$pkg")" ]; then
-            echo "::error::$pkg ships install scriptlets — breaks rpm-ostree layering"
-            rpm -q --scripts "$pkg"; exit 1
-          fi
-          if rpm -ql "$pkg" | grep -vE '^/usr/'; then
-            echo "::error::$pkg ships files outside /usr — not rpm-ostree friendly"; exit 1
-          fi
-        done
-        echo "OK — no scriptlets, /usr-only: layers cleanly on atomic Fedora"
+        pkg=globalprotect-openconnect-dw
+        scripts=$(rpm -q --scripts --triggers --filetriggers "$pkg")
+        expected=$(printf '%s\n%s' 'posttrans scriptlet (using /bin/sh):' '/usr/bin/gpservice --stop-idle || :')
+        if [ "$scripts" != "$expected" ]; then
+          echo "::error::$pkg has other install scripts than the --stop-idle call in %posttrans"
+          echo "$scripts"; exit 1
+        fi
+        if rpm -ql "$pkg" | grep -vE '^/usr/'; then
+          echo "::error::$pkg ships files outside /usr, which rpm-ostree does not layer"; exit 1
+        fi
 
   # Install the freshly built x86_64 .deb in a clean Ubuntu image, where apt
   # resolves the real runtime deps — the deb counterpart of rpm-install-test.
   deb-install-test:
     needs: build-gp
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     container:
       image: ubuntu:latest
+      options: --init # as in rpm-install-test
     steps:
+    - name: Checkout the package tests
+      uses: actions/checkout@v7
+      with:
+        path: gp
+        persist-credentials: false
     - name: Download .deb artifact (amd64)
       uses: actions/download-artifact@v8
       with:
@@ -246,7 +338,7 @@ jobs:
       run: |
         export DEBIAN_FRONTEND=noninteractive
         apt-get update -qq
-        apt-get install -y ./debs/globalprotect-openconnect-dw*amd64.deb
+        apt-get install -y ./debs/globalprotect-openconnect-dw*amd64.deb dbus-daemon systemd
     - name: Verify the install
       run: |
         set -eux
@@ -255,22 +347,75 @@ jobs:
         test -f /usr/share/dbus-1/system-services/io.github.techneut92.GPService.service
         test -f /usr/share/dbus-1/system.d/io.github.techneut92.GPService.conf
         test -f /usr/share/polkit-1/actions/io.github.techneut92.gpservice.policy
+        if dpkg -L globalprotect-openconnect-dw | grep NetworkManager; then exit 1; fi
+        gp/packaging/tests/gpservice.sh /usr/bin/gpservice
+
+  # Upgrade over a resident backend, in a container with a system bus of its
+  # own: an idle 1.6.1 is replaced, one with a connection up is left running.
+  upgrade-test:
+    needs: build-gp
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: registry.fedoraproject.org/fedora:44
+            artifact: artifact-gp-rpm-amd64
+            old: globalprotect-openconnect-dw-1.6.1-1.x86_64.rpm
+            new: globalprotect-openconnect-dw-[0-9]*.x86_64.rpm
+          - image: debian:13
+            artifact: artifact-gp-deb-amd64
+            old: globalprotect-openconnect-dw_1.6.1-1_amd64.deb
+            new: globalprotect-openconnect-dw_[0-9]*_amd64.deb
+          - image: archlinux:base
+            artifact: artifact-gp-pkg-amd64
+            old: globalprotect-openconnect-dw-1.6.1-1-x86_64.pkg.tar.zst
+            new: globalprotect-openconnect-dw-[0-9]*-x86_64.pkg.tar.zst
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    container:
+      image: ${{ matrix.image }}
+      options: --init # as in rpm-install-test
+    steps:
+    - name: Checkout the package tests
+      uses: actions/checkout@v7
+      with:
+        path: gp
+        persist-credentials: false
+    - name: Download the package
+      uses: actions/download-artifact@v8
+      with:
+        name: ${{ matrix.artifact }}
+        path: new
+    - name: Upgrade over a resident 1.6.1
+      env:
+        OLD: https://github.com/techneut92/GlobalProtect-openconnect-dw/releases/download/v1.6.1/${{ matrix.old }}
+        NEW: ${{ matrix.new }}
+      run: |
+        package=$(find new -name "$NEW" | head -n 1)
+        test -n "$package"
+        gp/packaging/tests/upgrade.sh "$OLD" "$package"
 
   # Publish to Fedora COPR — only after rpm-install-test passes, so a package
   # that fails the smoke test is never published. Release tags only. Builds its
   # own offline SRPM from source and submits it (COPR compiles all 6 chroots).
+  # A release candidate (vX.Y.Z-rc.N) publishes only its GitHub prerelease.
   copr-publish:
-    if: ${{ startsWith(github.ref, 'refs/tags/') }}
+    if: ${{ startsWith(github.ref, 'refs/tags/') && !contains(github.ref_name, '-') }}
     # Gate on the FULL build set (same as gh-release): a release is atomic, so
     # the backend must not publish to COPR if any build phase failed. Otherwise a
     # tag could ship a half-release (backend on COPR but no GitHub release).
     needs:
+      - test
       - tarball
       - tarball-offline
       - build-gp
       - rpm-install-test
       - deb-install-test
+      - upgrade-test
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     container:
       image: registry.fedoraproject.org/fedora:latest
     env:
@@ -281,9 +426,10 @@ jobs:
         dnf -y install --setopt=install_weak_deps=False \
           git rpm-build rpmdevtools cargo make xz tar gzip findutils copr-cli
     - name: Checkout (with submodules)
-      uses: actions/checkout@v6
+      uses: actions/checkout@v7
       with:
         submodules: recursive
+        persist-credentials: false
     - name: Trust the workspace (container checkout)
       run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
     - name: Build offline source RPM
@@ -307,7 +453,8 @@ jobs:
 
   build-docker-image:
     # Disabled: builds and pushes a container image to Docker Hub (needs
-    # DOCKER_HUB_USERNAME/TOKEN secrets). Re-enable when you set up publishing.
+    # DOCKER_HUB_USERNAME/TOKEN secrets). Re-enable when you set up publishing,
+    # with the final-tag condition of copr-publish.
     if: false
     strategy:
       fail-fast: false
@@ -318,18 +465,21 @@ jobs:
           - runner: ubuntu-24.04-arm
             platform: linux/arm64
     runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
     steps:
     - name: Prepare
       run: |
         platform=${{ matrix.platform }}
         echo "PLATFORM_PAIR=${platform//\//-}" >> "$GITHUB_ENV"
     - name: Checkout GlobalProtect-openconnect
-      uses: actions/checkout@v6
+      uses: actions/checkout@v7
       with:
         token: ${{ github.token }}
         repository: techneut92/GlobalProtect-openconnect-dw
         ref: ${{ github.event_name == 'workflow_dispatch' && inputs.gp_branch || github.ref }}
         submodules: recursive
+        persist-credentials: false
     - name: Set up Docker Buildx
       uses: docker/setup-buildx-action@v4
     - name: Login to Docker Hub
@@ -369,32 +519,38 @@ jobs:
   gh-release:
     if: ${{ github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/') }}
     runs-on: ubuntu-latest
+    # Creates the release and uploads its assets.
+    permissions:
+      contents: write
     needs:
+      - test
       - tarball
       - tarball-offline
       - build-gp
       - rpm-install-test
       - deb-install-test
+      - upgrade-test
 
     steps:
     - name: Prepare workspace
       run: rm -rf gh-release && mkdir gh-release
 
     - name: Checkout GlobalProtect-openconnect
-      uses: actions/checkout@v6
+      uses: actions/checkout@v7
       with:
         token: ${{ github.token }}
         repository: techneut92/GlobalProtect-openconnect-dw
         ref: ${{ github.event_name == 'workflow_dispatch' && inputs.gp_branch || github.ref }}
         path: gh-release/gp
         submodules: recursive
+        persist-credentials: false
 
     - name: Download all artifacts
       uses: actions/download-artifact@v8
       with:
         path: gh-release/gp/.build/artifacts
 
-    - name: Rename APK artifacts
+    - name: Rename the artifacts for the release
       run: |
         shopt -s nullglob
 
@@ -404,6 +560,23 @@ jobs:
         for file in gh-release/gp/.build/artifacts/artifact-gp-apk-ubuntu-24.04-arm/*.apk; do
           mv "$file" "${file%.apk}-aarch64.apk"
         done
+        # GitHub renames the tilde of a release candidate's rpm and deb to a
+        # dot; rename them first, so SHA256SUMS names the assets.
+        for file in gh-release/gp/.build/artifacts/artifact-*/*~*; do
+          name=$(basename "$file")
+          mv "$file" "$(dirname "$file")/${name//\~/.}"
+        done
+
+    # gh-release.sh uploads artifact-gp-*/*, so the checksums go along.
+    - name: Write SHA256SUMS
+      working-directory: gh-release/gp/.build/artifacts
+      run: |
+        mkdir artifact-gp-sha256sums
+        find artifact-source* artifact-gp-* -type f | sort | while read -r file; do
+          (cd "$(dirname "$file")" && sha256sum "$(basename "$file")")
+        done > "$RUNNER_TEMP/SHA256SUMS"
+        mv "$RUNNER_TEMP/SHA256SUMS" artifact-gp-sha256sums/
+        cat artifact-gp-sha256sums/SHA256SUMS
 
     - name: Create GH release
       env:
@@ -417,18 +590,21 @@ jobs:
   # OBS servers. Tag releases only (never the workflow_dispatch snapshot),
   # after the GitHub release exists — OBS's download_url service fetches the
   # .offline.tar.gz release asset server-side. Needs the OBS_USERNAME and
-  # OBS_PASSWORD secrets (api.opensuse.org login).
+  # OBS_PASSWORD secrets (api.opensuse.org login). Not for a release candidate.
   obs-publish:
-    if: ${{ startsWith(github.ref, 'refs/tags/') }}
+    if: ${{ startsWith(github.ref, 'refs/tags/') && !contains(github.ref_name, '-') }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     needs:
       - gh-release
     steps:
     - name: Checkout GlobalProtect-openconnect
-      uses: actions/checkout@v6
+      uses: actions/checkout@v7
       with:
         repository: techneut92/GlobalProtect-openconnect-dw
         ref: ${{ github.ref }}
+        persist-credentials: false
 
     - name: Install osc
       run: pipx install osc
@@ -456,7 +632,8 @@ jobs:
 
   publish-docker-image:
     # Disabled: publishes the multi-arch image manifest to Docker Hub (needs
-    # DOCKER_HUB_USERNAME/TOKEN secrets). Re-enable alongside build-docker-image.
+    # DOCKER_HUB_USERNAME/TOKEN secrets). Re-enable alongside build-docker-image,
+    # with its condition.
     if: false
     needs:
       - build-docker-image
@@ -481,7 +658,10 @@ jobs:
         IMAGE: techneut92/globalprotect-openconnect-dw
         RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && 'snapshot' || github.ref_name }}
       run: |
-        docker buildx imagetools create -t "$IMAGE:$RELEASE_TAG" \
-          $(printf "$IMAGE@sha256:%s " *)
+        refs=()
+        for digest in *; do
+          refs+=("$IMAGE@sha256:$digest")
+        done
+        docker buildx imagetools create -t "$IMAGE:$RELEASE_TAG" "${refs[@]}"
 
         docker buildx imagetools inspect "$IMAGE:$RELEASE_TAG"

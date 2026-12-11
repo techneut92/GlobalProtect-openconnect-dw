@@ -1,14 +1,14 @@
 Subject: [PATCH] Run the CSD wrapper with the CSD user's group
 
-openconnect_setup_csd() takes only a uid, so a wrapper that drops to another
-user kept gid 0 and the supplementary group root. Add
-openconnect_set_csd_gid() for the group, drop all supplementary groups and
-refuse a non-root uid without a group. Before the wrapper changes user, point
-its stdin and stderr at /dev/null and close every other inherited
-descriptor, so it keeps only its stdout.
+openconnect_setup_csd() takes only a uid and runs the wrapper with that
+user's primary group, which it also keeps as the one supplementary group.
+Add openconnect_set_csd_gid(), so that the caller names the group, drop all
+supplementary groups and refuse a non-root uid without a group. Before the
+wrapper changes user, point its stdin and stderr at /dev/null and close every
+other inherited descriptor, so it keeps only its stdout.
 ---
 diff --git a/auth.c b/auth.c
-index 6fe669f..d26c9c8 100644
+index 059e2f2..b5f0742 100644
 --- a/auth.c
 +++ b/auth.c
 @@ -26,6 +26,9 @@
@@ -25,7 +25,7 @@ index 6fe669f..d26c9c8 100644
  	return result;
  }
  
-+#if !defined(_WIN32) && !defined(__native_client__)
++#if !defined(_WIN32) && !defined(__native_client__) && !OC_IOS
 +/* A wrapper that runs as another user keeps only its stdout, the report
 + * pipe: stdin and stderr (our log stream) become /dev/null, and our sockets,
 + * the tun device and the command pipe are closed before it changes user. */
@@ -52,7 +52,7 @@ index 6fe669f..d26c9c8 100644
 +
  int set_csd_user(struct openconnect_info *vpninfo)
  {
- #if defined(_WIN32) || defined(__native_client__)
+ #if defined(_WIN32) || defined(__native_client__) || OC_IOS
 @@ -1123,6 +1151,14 @@ int set_csd_user(struct openconnect_info *vpninfo)
  		char buffer[2049]; /* should be sysconf(_SC_GETPW_R_SIZE_MAX) */
  		int err;
@@ -91,11 +91,11 @@ index 6fe669f..d26c9c8 100644
  			err = errno;
  			fprintf(stderr, _("Failed to set uid %ld: %s\n"),
 diff --git a/library.c b/library.c
-index ed9e2dc..f924780 100644
+index ad3ca34..fd5d2fd 100644
 --- a/library.c
 +++ b/library.c
-@@ -1214,6 +1214,14 @@ int openconnect_setup_csd(struct openconnect_info *vpninfo, uid_t uid,
- 	return 0;
+@@ -1393,6 +1393,14 @@ int openconnect_setup_csd(struct openconnect_info *vpninfo, uid_t uid,
+ #endif
  }
  
 +int openconnect_set_csd_gid(struct openconnect_info *vpninfo, gid_t gid)
@@ -110,7 +110,7 @@ index ed9e2dc..f924780 100644
  {
  	vpninfo->xmlpost = enable;
 diff --git a/openconnect.h b/openconnect.h
-index 1a6ceac..f2ef2ec 100644
+index 44eedfc..8c181cc 100644
 --- a/openconnect.h
 +++ b/openconnect.h
 @@ -30,6 +30,7 @@ extern "C" {
@@ -121,7 +121,7 @@ index 1a6ceac..f2ef2ec 100644
  #endif
  
  #define OPENCONNECT_API_VERSION_MAJOR 5
-@@ -630,6 +631,9 @@ int openconnect_set_cafile(struct openconnect_info *, const char *);
+@@ -668,6 +669,9 @@ int openconnect_set_cafile(struct openconnect_info *, const char *);
  void openconnect_set_system_trust(struct openconnect_info *vpninfo, unsigned val);
  
  int openconnect_setup_csd(struct openconnect_info *, uid_t, int silent, const char *wrapper);

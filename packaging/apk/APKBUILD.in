@@ -1,12 +1,13 @@
 # Maintainer: Dylan Westra <dylanwestra@gmail.com>
 
 pkgname=@PKG_NAME@
-pkgver=@VERSION@
+pkgver=@APK_VERSION@
+_srcver=@VERSION@
 pkgrel=@REVISION@
 pkgdesc="GlobalProtect VPN backend (PKCS#11 fork), based on OpenConnect. Smart-card / SSO / certificate auth."
 url="https://github.com/techneut92/GlobalProtect-openconnect-dw"
 arch="x86_64 aarch64"
-license="GPL-3.0-only"
+license="GPL-3.0-only AND MIT AND LGPL-2.1-only AND GPL-2.0-or-later"
 depends="
 	dbus
 	gmp
@@ -33,6 +34,7 @@ makedepends="
 	gnutls-dev
 	libtool
 	libxml2-dev
+	linux-headers
 	lz4-dev
 	make
 	nettle-dev
@@ -42,10 +44,10 @@ makedepends="
 	pkgconf
 	zlib-dev
 	"
-source="$pkgname-$pkgver.tar.gz"
-builddir="$srcdir/$pkgname-$pkgver"
+source="$pkgname-$_srcver.tar.gz"
+builddir="$srcdir/$pkgname-$_srcver"
 options="!check"
-install="$pkgname.post-upgrade"
+install="$pkgname.post-install $pkgname.post-upgrade"
 
 build() {
 	cd "$builddir"
@@ -59,9 +61,9 @@ build() {
 package() {
 	cd "$builddir"
 
-	make install DESTDIR="$pkgdir"
+	make install DESTDIR="$pkgdir" LICENSEDIR="/usr/share/licenses/$pkgname"
 }
 
 sha512sums="
-@SHA512@  $pkgname-$pkgver.tar.gz
+@SHA512@  $pkgname-$_srcver.tar.gz
 "

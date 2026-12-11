@@ -31,8 +31,7 @@ impl<'a> LaunchGuiHandler<'a> {
 
   pub(crate) async fn handle(&self) -> anyhow::Result<()> {
     // `launch-gui` cannot be run as root (it talks to a per-user callback port).
-    let user = whoami::username();
-    if user == "root" {
+    if whoami::username().is_ok_and(|user| user == "root") {
       anyhow::bail!("`launch-gui` cannot be run as root");
     }
 

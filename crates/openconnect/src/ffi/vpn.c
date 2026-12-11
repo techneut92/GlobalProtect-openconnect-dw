@@ -1,6 +1,10 @@
 #include <openconnect.h>
+#include <arpa/inet.h>
+#include <ctype.h>
+#include <errno.h>
 #include <gnutls/pkcs11.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -8,8 +12,6 @@
 #include <unistd.h>
 
 #include "vpn.h"
-
-void *g_user_data;
 
 /* Create the GP_DNS_DOMAINS environ slot while the process is still
  * single-threaded. Later per-connect setenv() calls then only swap the value
@@ -21,64 +23,116 @@ __attribute__((constructor)) static void gp_env_init(void)
 	setenv("GP_DNS_DOMAINS", "", 0);
 }
 
-static int g_cmd_pipe_fd = -1;
-static const char *g_vpnc_script;
-static const char *g_vpnc_interface;
-static int g_script_tun;
-static int g_ignore_tls_errors;
-static int g_peer_cert_rejected;
-static vpn_connected_callback on_vpn_connected;
+/* One connect attempt; openconnect hands it to every callback. */
+struct vpn_context {
+	struct openconnect_info *vpninfo;
+	const vpn_options *options;
+	vpn_connected_callback on_connected;
+	int cmd_fd;
+	int peer_cert_rejected;
+	/* The process running the attempt; openconnect's children are others. */
+	pid_t pid;
+};
 
-static void use_options(const vpn_options *options)
+static struct vpn_context new_context(const vpn_options *options)
 {
-	g_user_data = options->user_data;
-	g_vpnc_script = options->script;
-	g_vpnc_interface = options->interface;
-	g_script_tun = options->script_tun;
-	g_ignore_tls_errors = options->ignore_tls_errors;
-	g_peer_cert_rejected = 0;
+	return (struct vpn_context){
+		.options = options,
+		.cmd_fd = -1,
+		.pid = getpid(),
+	};
+}
+
+/* Log a message of this attempt. An error becomes the attempt's last error
+ * line, unless openconnect is closing the session already: the errors of its
+ * logout would hide what ended the session. */
+static void attempt_log(struct vpn_context *context, int level,
+			const char *message)
+{
+	int keep = level == PRG_ERR &&
+		   !(context->vpninfo &&
+		     openconnect_get_quit_reason(context->vpninfo));
+
+	vpn_attempt_log(context->options->user_data, level, message, keep);
+}
+
+static void __attribute__((format(printf, 2, 3)))
+attempt_error(struct vpn_context *context, const char *format, ...)
+{
+	va_list args;
+	char *message;
+
+	va_start(args, format);
+	message = format_message(format, args);
+	va_end(args);
+
+	if (message == NULL) {
+		ERROR("Failed to format log message");
+	} else {
+		attempt_log(context, PRG_ERR, message);
+		free(message);
+	}
 }
 
 /* openconnect calls this only for a server certificate that failed
  * verification; a non-zero return aborts the connection. */
-static int validate_peer_cert(__attribute__((unused)) void *_vpninfo,
-			      const char *reason)
+static int validate_peer_cert(void *privdata, const char *reason)
 {
-	if (g_ignore_tls_errors) {
+	struct vpn_context *context = privdata;
+	const vpn_options *options = context->options;
+	const char *pin;
+
+	if (options->ignore_tls_errors) {
 		WARN("Accepting the server certificate though %s (TLS errors "
 		     "are ignored for this connection)",
 		     reason);
 		return 0;
 	}
 
-	ERROR("Rejecting the server certificate: %s", reason);
-	g_peer_cert_rejected = 1;
+	if (options->servercert &&
+	    !openconnect_check_peer_cert_hash(context->vpninfo,
+					      options->servercert)) {
+		INFO("Accepting the server certificate though %s: it is the "
+		     "one the gateway sign-in verified",
+		     reason);
+		return 0;
+	}
+
+	pin = openconnect_get_peer_cert_hash(context->vpninfo);
+	attempt_error(context, "Rejecting the server certificate %s: %s",
+		      pin ? pin : "(no hash)", reason);
+	vpn_peer_cert_rejected(options->user_data, pin, reason);
+	context->peer_cert_rejected = 1;
 	return 1;
 }
 
-int vpn_check_peer_cert(const vpn_options *options, const char *reason)
+/* A child openconnect forked, such as the HIP wrapper's before its exec,
+ * writes to its stderr, as openconnect's own children do: the logger and the
+ * attempt's state take locks that another thread may have held at the fork. */
+static void child_progress(const char *format, va_list args)
 {
-	use_options(options);
-	return validate_peer_cert(NULL, reason);
-}
+	char line[1024];
 
-/* End a connect attempt. Freeing vpninfo closes the PKCS#11 session its
- * client key holds, so a token login never outlives the attempt; the
- * command pipe is forgotten first, so a late disconnect writes nowhere. */
-static int end_connect(struct openconnect_info *vpninfo, int ret)
-{
-	g_cmd_pipe_fd = -1;
-	openconnect_vpninfo_free(vpninfo);
-	return ret;
+	if (vsnprintf(line, sizeof(line), format, args) > 0) {
+		ssize_t written = write(STDERR_FILENO, line, strlen(line));
+		(void)written;
+	}
 }
 
 /* Print progress messages */
-static void print_progress(__attribute__((unused)) void *_vpninfo, int level,
-			   const char *format, ...)
+static void print_progress(void *privdata, int level, const char *format, ...)
 {
+	struct vpn_context *context = privdata;
 	va_list args;
+	char *message;
+
 	va_start(args, format);
-	char *message = format_message(format, args);
+	if (getpid() != context->pid) {
+		child_progress(format, args);
+		va_end(args);
+		return;
+	}
+	message = format_message(format, args);
 	va_end(args);
 
 	if (message == NULL) {
@@ -90,93 +144,247 @@ static void print_progress(__attribute__((unused)) void *_vpninfo, int level,
 		 * e.g. id=%03, and server-supplied text lands in these
 		 * messages, making stray conversions attacker-reachable).
 		 * Upstream fix 6f860d3. */
-		vpn_log(level, message);
+		attempt_log(context, level, message);
 		free(message);
 	}
 }
 
-/* Fired by openconnect each time the tunnel is re-established after an
- * internal reconnect (DPD failure, or a pause we injected on resume from
- * sleep). privdata is vpninfo (we don't use new_with_cbdata); route to Rust
- * with the caller's user_data like the other callbacks. */
-static void reconnected_handler(__attribute__((unused)) void *privdata)
+int vpn_check_peer_cert(const vpn_options *options, const char *reason)
 {
-	INFO("Tunnel re-established");
-	vpn_on_reconnected(g_user_data);
+	struct vpn_context context = new_context(options);
+	int ret;
+
+	context.vpninfo = openconnect_vpninfo_new("test", NULL, NULL, NULL,
+						  print_progress, &context);
+	if (!context.vpninfo)
+		return -ENOMEM;
+	ret = validate_peer_cert(&context, reason);
+	openconnect_vpninfo_free(context.vpninfo);
+	return ret;
 }
 
-static void setup_tun_handler(void *_vpninfo)
+/* Hand the tunnel's settings to Rust, once the vpnc-script has applied them.
+ * Runs on the connection thread, where they are stable. */
+static const struct oc_ip_info *observe_tunnel(struct vpn_context *context)
 {
-	int ret;
-	if (g_script_tun) {
-		ret = openconnect_setup_tun_script(_vpninfo, g_vpnc_script);
+	const struct oc_ip_info *ip_info = NULL;
+
+	if (openconnect_get_ip_info(context->vpninfo, &ip_info, NULL, NULL))
+		ip_info = NULL;
+	vpn_tunnel_observed(context->options->user_data,
+			    openconnect_get_ifname(context->vpninfo), ip_info);
+	return ip_info;
+}
+
+static uint32_t ipv4_netmask(int length)
+{
+	return length ? htonl(0xffffffffu << (32 - length)) : 0;
+}
+
+static int leading_ones(uint32_t word)
+{
+	int count = 0;
+
+	while (count < 32 && (word & (0x80000000u >> count)))
+		count++;
+	return count;
+}
+
+/* The prefix length of an IPv6 netmask, or -1. script.c takes whole-byte
+ * netmasks only. */
+static int ipv6_netmask_length(const struct in6_addr *netmask)
+{
+	int bytes = 0, i;
+
+	while (bytes < 16 && netmask->s6_addr[bytes] == 0xff)
+		bytes++;
+	for (i = bytes; i < 16; i++)
+		if (netmask->s6_addr[i])
+			return -1;
+	return bytes * 8;
+}
+
+/* The rules of process_split_xxclude() in openconnect's script.c, which hands
+ * the routes to the vpnc-script: an IPv4 network with its host bits cleared,
+ * an IPv6 address as given, each with its prefix length. A negative length,
+ * which script.c passes on but no route takes, is discarded too. */
+int vpn_split_route(const char *route, char *buf, size_t len)
+{
+	const char *slash = strchr(route, '/');
+	struct in_addr network, netmask;
+	char address[20], *end;
+	int length, written;
+
+	if (strchr(route, ':')) {
+		int address_length = slash ? (int)(slash - route) : (int)strlen(route);
+		struct in6_addr netmask6;
+
+		if (!slash) {
+			length = 128;
+		} else if ((length = strtol(slash + 1, &end, 10)) <= 128 &&
+			   (*end == '\0' || isspace((unsigned char)*end))) {
+			/* /N */
+		} else if (inet_pton(AF_INET6, slash + 1, &netmask6) > 0) {
+			length = ipv6_netmask_length(&netmask6);
+		} else {
+			return -EINVAL;
+		}
+		if (length < 0)
+			return -EINVAL;
+		written = snprintf(buf, len, "%.*s/%d", address_length, route,
+				   length);
 	} else {
-		ret = openconnect_setup_tun_device(_vpninfo, g_vpnc_script,
-						   g_vpnc_interface);
+		snprintf(address, sizeof(address), "%.*s",
+			 slash ? (int)(slash - route) : (int)sizeof(address), route);
+		if (!inet_aton(address, &network))
+			return -EINVAL;
+		if (!slash) {
+			length = 32;
+		} else if ((length = strtol(slash + 1, &end, 10)) <= 32 &&
+			   *end != '.') {
+			/* /N */
+		} else if (inet_aton(slash + 1, &netmask)) {
+			length = leading_ones(ntohl(netmask.s_addr));
+			if (ipv4_netmask(length) != netmask.s_addr)
+				return -EINVAL;
+		} else {
+			return -EINVAL;
+		}
+		if (length < 0)
+			return -EINVAL;
+		network.s_addr &= ipv4_netmask(length);
+		if (!inet_ntop(AF_INET, &network, address, sizeof(address)))
+			return -EINVAL;
+		written = snprintf(buf, len, "%s/%d", address, length);
+	}
+	return written < 0 || (size_t)written >= len ? -EINVAL : 0;
+}
+
+static void statistics_handler(void *privdata, const struct oc_stats *stats)
+{
+	struct vpn_context *context = privdata;
+
+	vpn_tunnel_statistics(context->options->user_data, stats);
+}
+
+static void udp_state_handler(void *privdata, int udp_state)
+{
+	struct vpn_context *context = privdata;
+
+	vpn_transport_changed(context->options->user_data, udp_state);
+}
+
+static int resolve_gateway(void *privdata, const char *node,
+			   const char *service, const struct addrinfo *hints,
+			   struct addrinfo **result)
+{
+	struct vpn_context *context = privdata;
+
+	return vpn_resolve_gateway(node, service, hints, result,
+				   context->options->gateway_ip_family);
+}
+
+/* Fired by openconnect each time its TLS reconnect succeeded: after a DPD
+ * failure, a rekey, or a pause of a tunnel without ESP. The settings the
+ * gateway sends again are not observed: the vpnc-script applies addresses,
+ * routes and DNS only at the setup (its reconnect step runs hooks only), so
+ * the tunnel keeps using those of the setup. */
+static void reconnected_handler(void *privdata)
+{
+	struct vpn_context *context = privdata;
+
+	INFO("Tunnel re-established");
+	vpn_on_reconnected(context->options->user_data);
+}
+
+static void setup_tun_handler(void *privdata)
+{
+	struct vpn_context *context = privdata;
+	struct openconnect_info *vpninfo = context->vpninfo;
+	const vpn_options *options = context->options;
+	int ret;
+
+	if (options->script_tun) {
+		ret = openconnect_setup_tun_script(vpninfo, options->script);
+	} else {
+		ret = openconnect_setup_tun_device(vpninfo, options->script,
+						   options->interface);
 	}
 
 	if (!ret) {
 		/* The tun device is up now, so the assigned addresses and the
 		 * interface name are available. These pointers are owned by
 		 * vpninfo and stay valid for this synchronous callback. */
-		const struct oc_ip_info *ip_info = NULL;
-		openconnect_get_ip_info(_vpninfo, &ip_info, NULL, NULL);
+		const struct oc_ip_info *ip_info = observe_tunnel(context);
 
 		vpn_session_info session_info = {
-			.auth_expiration = (long)openconnect_get_auth_expiration(_vpninfo),
-			.lifetime_secs = openconnect_get_gp_session_lifetime(_vpninfo),
-			.user_expires = (long)openconnect_get_gp_user_expires(_vpninfo),
+			.auth_expiration = (long)openconnect_get_auth_expiration(vpninfo),
+			.lifetime_secs = openconnect_get_gp_session_lifetime(vpninfo),
+			.user_expires = (long)openconnect_get_gp_user_expires(vpninfo),
 			.lifetime_warning_prior =
-			    openconnect_get_gp_lifetime_notify_prior(_vpninfo),
+			    openconnect_get_gp_lifetime_notify_prior(vpninfo),
 			.lifetime_warning_message =
-			    openconnect_get_gp_lifetime_notify_message(_vpninfo),
-			.tun_name = openconnect_get_ifname(_vpninfo),
+			    openconnect_get_gp_lifetime_notify_message(vpninfo),
+			.tun_name = openconnect_get_ifname(vpninfo),
 			.ipaddr = ip_info ? ip_info->addr : NULL,
 			.ipaddr6 = ip_info ? ip_info->addr6 : NULL,
 		};
-		on_vpn_connected(g_cmd_pipe_fd, &session_info, g_user_data);
+		context->on_connected(context->cmd_fd, &session_info,
+				      options->user_data);
 	}
 }
 
-/* Initialize VPN connection */
-int vpn_connect(const vpn_options *options, vpn_connected_callback callback)
+/* Set up the attempt's vpninfo and command pipe. Returns 0, 1 for a failure
+ * in the local setup, or -EINTR when the attempt was cancelled before it
+ * started. */
+static int start_attempt(struct vpn_context *context)
 {
+	const vpn_options *options = context->options;
 	struct openconnect_info *vpninfo;
 	struct utsname utsbuf;
 	const char *effective_local_hostname = NULL;
 
-	use_options(options);
-	on_vpn_connected = callback;
-
 	INFO("USER_AGENT: %s", options->user_agent);
 	INFO("OS: %s", options->os);
 	INFO("CLIENT_VERSION: %s", options->client_version);
+	INFO("HOST_ID: %s", options->host_id ? options->host_id : "(not set)");
 	INFO("VPNC_SCRIPT: %s", options->script);
-	INFO("SCRIPT_TUN: %d", g_script_tun);
+	INFO("SCRIPT_TUN: %d", options->script_tun);
 	INFO("CSD_USER: %d", options->csd_uid);
 	INFO("CSD_GROUP: %d", options->csd_gid);
 	INFO("CSD_WRAPPER: %s", options->csd_wrapper);
 	INFO("RECONNECT_TIMEOUT: %d", options->reconnect_timeout);
 	INFO("MTU: %d", options->mtu);
 	INFO("DISABLE_IPV6: %d", options->disable_ipv6);
+	INFO("GATEWAY_IP_FAMILY: %d", options->gateway_ip_family);
 	INFO("NO_DTLS: %d", options->no_dtls);
 	INFO("DPD_INTERVAL: %d", options->dpd_interval);
 	INFO("NO_XMLPOST: %d", options->no_xmlpost);
 	INFO("IGNORE_TLS_ERRORS: %d", options->ignore_tls_errors);
+	INFO("SERVER_CERT_PIN: %s",
+	     options->servercert ? options->servercert : "(not set)");
 
-	vpninfo =
-	    openconnect_vpninfo_new(options->user_agent, validate_peer_cert,
-				    NULL, NULL, print_progress, NULL);
+	vpninfo = openconnect_vpninfo_new(options->user_agent,
+					  validate_peer_cert, NULL, NULL,
+					  print_progress, context);
 
 	if (!vpninfo) {
-		ERROR("openconnect_vpninfo_new failed");
+		attempt_error(context, "openconnect_vpninfo_new failed");
 		return 1;
 	}
+	context->vpninfo = vpninfo;
 
 	openconnect_set_loglevel(vpninfo, PRG_TRACE);
+	openconnect_set_stats_handler(vpninfo, statistics_handler);
+	openconnect_set_udp_state_handler(vpninfo, udp_state_handler);
+	openconnect_set_setup_tun_handler(vpninfo, setup_tun_handler);
+	openconnect_set_reconnected_handler(vpninfo, reconnected_handler);
 	openconnect_init_ssl();
 	openconnect_set_protocol(vpninfo, "gp");
 	openconnect_parse_url(vpninfo, options->server);
+	if (options->gateway_ip_family) {
+		openconnect_override_getaddrinfo(vpninfo, resolve_gateway);
+	}
 	openconnect_set_cookie(vpninfo, options->cookie);
 	openconnect_set_useragent(vpninfo, options->user_agent);
 
@@ -191,6 +399,10 @@ int vpn_connect(const vpn_options *options, vpn_connected_callback callback)
 	if (options->client_version) {
 		openconnect_set_gp_app_version(vpninfo,
 					       options->client_version);
+	}
+
+	if (options->host_id) {
+		openconnect_set_gp_host_id(vpninfo, options->host_id);
 	}
 
 	effective_local_hostname = options->local_hostname;
@@ -251,8 +463,8 @@ int vpn_connect(const vpn_options *options, vpn_connected_callback callback)
 	    (openconnect_setup_csd(vpninfo, options->csd_uid, 1,
 				   options->csd_wrapper) ||
 	     openconnect_set_csd_gid(vpninfo, options->csd_gid))) {
-		ERROR("Failed to set up the HIP/CSD wrapper");
-		return end_connect(vpninfo, 1);
+		attempt_error(context, "Failed to set up the HIP/CSD wrapper");
+		return 1;
 	}
 
 	if (options->mtu > 0) {
@@ -268,77 +480,141 @@ int vpn_connect(const vpn_options *options, vpn_connected_callback callback)
 		openconnect_set_dpd(vpninfo, options->dpd_interval);
 	}
 
-	g_cmd_pipe_fd = openconnect_setup_cmd_pipe(vpninfo);
-	if (g_cmd_pipe_fd < 0) {
-		ERROR("openconnect_setup_cmd_pipe failed");
-		return end_connect(vpninfo, 1);
+	context->cmd_fd = openconnect_setup_cmd_pipe(vpninfo);
+	if (context->cmd_fd < 0) {
+		attempt_error(context, "openconnect_setup_cmd_pipe failed");
+		return 1;
+	}
+	if (vpn_attach_command_pipe(options->user_data, context->cmd_fd)) {
+		INFO("The connection was cancelled before it started");
+		return -EINTR;
+	}
+	return 0;
+}
+
+/* Open the tunnel's connection to the gateway. Returns 0,
+ * VPN_PEER_CERT_REJECTED, 1, or openconnect's negative errno. */
+static int connect_gateway(struct vpn_context *context)
+{
+	struct openconnect_info *vpninfo = context->vpninfo;
+	int ret = openconnect_make_cstp_connection(vpninfo);
+
+	if (ret) {
+		/* openconnect logged the reason, which stays the attempt's
+		 * last error line. */
+		ERROR("openconnect_make_cstp_connection failed: %d", ret);
+		if (context->peer_cert_rejected)
+			return VPN_PEER_CERT_REJECTED;
+		return ret > 0 ? 1 : ret;
 	}
 
-	// Essential step
-	if (openconnect_make_cstp_connection(vpninfo) != 0) {
-		ERROR("openconnect_make_cstp_connection failed");
-		return end_connect(vpninfo,
-				   g_peer_cert_rejected ? VPN_PEER_CERT_REJECTED : 1);
-	}
-
-	if (options->no_dtls || openconnect_setup_dtls(vpninfo, 60) != 0) {
+	if (context->options->no_dtls || openconnect_setup_dtls(vpninfo, 60) != 0) {
 		openconnect_disable_dtls(vpninfo);
 	}
+	return 0;
+}
 
-	// Essential step
-	openconnect_set_setup_tun_handler(vpninfo, setup_tun_handler);
-	openconnect_set_reconnected_handler(vpninfo, reconnected_handler);
+/* Run the tunnel until the attempt ends; returns openconnect's negative
+ * errno. */
+static int run_mainloop(struct vpn_context *context)
+{
+	int ret;
 
-	while (1) {
-		int ret = openconnect_mainloop(vpninfo,
-					       options->reconnect_timeout, 10);
-
-		if (ret) {
-			INFO("openconnect_mainloop returned %d, exiting", ret);
-			return end_connect(vpninfo, ret);
-		}
-
-		/* ret == 0 means the caller paused us (the resume-from-sleep
-		 * reconnect). openconnect re-establishes the tunnel on the next
-		 * mainloop entry, but via the fresh-connect path -- which, unlike its
-		 * internal ssl_reconnect(), does NOT fire the reconnected handler, and
-		 * skips setup_tun because the tun stays up. So neither callback runs and
-		 * the VPN state would be stuck on "Reconnecting". Notify Rust ourselves
-		 * so it can flip back to Connected. If the re-entry ultimately fails,
-		 * the mainloop returns non-zero above and the Rust side re-establishes
-		 * from scratch. */
+	while (!(ret = openconnect_mainloop(context->vpninfo,
+					    context->options->reconnect_timeout,
+					    10))) {
+		/* ret == 0: the caller paused us (resume from sleep). The next
+		 * entry brings the tunnel back with the tun kept up. Without ESP
+		 * that is ssl_reconnect(), which fires reconnected_handler once it
+		 * succeeds; ESP comes back through its probes or the TLS fallback,
+		 * which fire nothing and report only the transport. So report the
+		 * resume now, before the gateway answers; if the re-entry fails,
+		 * the main loop returns non-zero. The tunnel keeps the settings of
+		 * its setup. */
 		INFO("openconnect_mainloop returned 0, reconnecting");
-		vpn_on_reconnected(g_user_data);
+		vpn_on_reconnected(context->options->user_data);
 	}
+	INFO("openconnect_mainloop returned %d, exiting", ret);
+	return ret;
 }
 
-/* Force an immediate teardown-and-reconnect of the tunnel, reusing the
- * existing cookie (no re-auth). OC_CMD_PAUSE makes openconnect_mainloop
- * return 0, and the vpn_connect loop re-enters it, which reconnects — the
- * same mechanism as the CLI's SIGUSR2 "user requested reconnect". Used on
- * resume from sleep, where waiting for DPD to notice the dead peer takes
- * minutes. */
-void vpn_pause(void)
+/* Freeing vpninfo closes the command pipe and the PKCS#11 session its client
+ * key holds, so a token login never outlives the attempt. The pipe is
+ * detached first, so a late command writes nowhere. */
+static void end_attempt(struct vpn_context *context)
 {
-	char cmd = OC_CMD_PAUSE;
-
-	INFO("Pausing VPN connection for reconnect: %d", g_cmd_pipe_fd);
-
-	if (write(g_cmd_pipe_fd, &cmd, 1) < 0) {
-		ERROR("Failed to write to command pipe, VPN connection may not "
-		      "be paused");
-	}
+	vpn_detach_command_pipe(context->options->user_data);
+	if (context->vpninfo)
+		openconnect_vpninfo_free(context->vpninfo);
 }
 
-/* Stop the VPN connection */
-void vpn_disconnect()
+/* Run one connect attempt until it ends. Returns VPN_PEER_CERT_REJECTED,
+ * 1 for a failure in the local setup, -EINTR when the attempt was cancelled
+ * before it started, else openconnect's negative errno from the CSTP
+ * connection or its main loop. */
+int vpn_connect(const vpn_options *options, vpn_connected_callback callback)
 {
-	char cmd = OC_CMD_CANCEL;
+	struct vpn_context context = new_context(options);
+	int ret;
 
-	INFO("Stopping VPN connection: %d", g_cmd_pipe_fd);
+	context.on_connected = callback;
+	ret = start_attempt(&context);
 
-	if (write(g_cmd_pipe_fd, &cmd, 1) < 0) {
-		ERROR("Failed to write to command pipe, VPN connection may not "
-		      "be stopped");
+	if (!ret)
+		ret = connect_gateway(&context);
+	if (!ret)
+		ret = run_mainloop(&context);
+	end_attempt(&context);
+	return ret;
+}
+
+int vpn_run_mainloop(const vpn_options *options, int tun_fd)
+{
+	struct vpn_context context = new_context(options);
+	int ret = start_attempt(&context);
+
+	if (!ret && openconnect_setup_tun_fd(context.vpninfo, tun_fd))
+		ret = 1;
+	if (!ret)
+		ret = run_mainloop(&context);
+	end_attempt(&context);
+	return ret;
+}
+
+pid_t vpn_progress_in_child(const vpn_options *options)
+{
+	struct vpn_context context = new_context(options);
+	pid_t child = fork();
+
+	if (!child) {
+		print_progress(&context, PRG_ERR, "Logged by a %s child\n",
+			       "forked");
+		_exit(0);
 	}
+	return child;
+}
+
+static int write_command(int fd, char command)
+{
+	ssize_t written;
+
+	do {
+		written = write(fd, &command, 1);
+	} while (written < 0 && errno == EINTR);
+	return written == 1 ? 0 : (written < 0 ? errno : EIO);
+}
+
+int vpn_write_cancel(int fd)
+{
+	return write_command(fd, OC_CMD_CANCEL);
+}
+
+int vpn_write_pause(int fd)
+{
+	return write_command(fd, OC_CMD_PAUSE);
+}
+
+int vpn_write_statistics(int fd)
+{
+	return write_command(fd, OC_CMD_STATS);
 }

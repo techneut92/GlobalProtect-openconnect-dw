@@ -1,3 +1,4 @@
+#include <netdb.h>
 #include <openconnect.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -30,6 +31,8 @@ typedef struct vpn_options {
 	const char *os_version;
 	const char *client_version;
 	const char *local_hostname;
+	/* The host ID the sign-in sent, for getconfig. */
+	const char *host_id;
 
 	const char *script;
 	const char *interface;
@@ -38,6 +41,8 @@ typedef struct vpn_options {
 	const char *certificate;
 	const char *sslkey;
 	const char *key_password;
+	/* "pin-sha256:<base64>": a server certificate that fails verification
+	 * is accepted when its public key has this hash. */
 	const char *servercert;
 
 	const uid_t csd_uid;
@@ -59,6 +64,10 @@ typedef struct vpn_options {
 
 	/* Accept a server certificate that fails verification. */
 	const int ignore_tls_errors;
+
+	/* The address family tried first for the gateway: 4 or 6, or 0 for
+	 * the system's order. */
+	const int gateway_ip_family;
 } vpn_options;
 
 /* vpn_connect() result: the server certificate failed verification before
@@ -68,13 +77,41 @@ typedef struct vpn_options {
 int vpn_connect(const vpn_options *options, vpn_connected_callback callback);
 /* What validate_peer_cert answers under these options (for tests). */
 int vpn_check_peer_cert(const vpn_options *options, const char *reason);
-void vpn_disconnect();
-void vpn_pause(void);
+/* Run the main loop of an attempt whose tunnel is up on tun_fd but whose
+ * connection to the gateway is gone, as after a network loss (for tests). */
+int vpn_run_mainloop(const vpn_options *options, int tun_fd);
+/* Log an error from a forked child, as openconnect's HIP child does, and
+ * return the child's pid (for tests). */
+pid_t vpn_progress_in_child(const vpn_options *options);
+/* Write the split route as openconnect hands it to the vpnc-script into buf,
+ * which is len bytes long. Returns 0, or -EINVAL for a route openconnect
+ * discards, or one that does not fit. */
+int vpn_split_route(const char *route, char *buf, size_t len);
+/* Commands for a command pipe; each returns 0 or an errno value. */
+int vpn_write_cancel(int fd);
+int vpn_write_pause(int fd);
+int vpn_write_statistics(int fd);
+
+/* Implemented in Rust, each called with the vpn_options user_data. */
+/* A non-zero return means the connection was cancelled already. */
+extern int vpn_attach_command_pipe(void *user_data, int fd);
+extern void vpn_detach_command_pipe(void *user_data);
+extern void vpn_on_reconnected(void *user_data);
+extern void vpn_tunnel_observed(void *user_data, const char *interface,
+				const struct oc_ip_info *ip_info);
+extern void vpn_tunnel_statistics(void *user_data,
+				  const struct oc_stats *stats);
+extern void vpn_transport_changed(void *user_data, int udp_state);
+extern void vpn_peer_cert_rejected(void *user_data, const char *pin,
+				   const char *reason);
+/* keep: the message is an error that becomes the attempt's last error line. */
+extern void vpn_attempt_log(void *user_data, int level, const char *msg,
+			    int keep);
+extern int vpn_resolve_gateway(const char *node, const char *service,
+			       const struct addrinfo *hints,
+			       struct addrinfo **result, int family);
 
 extern void vpn_log(int level, const char *msg);
-/* Implemented in Rust: called (with the vpn_options user_data) each time
- * openconnect successfully re-establishes the tunnel after a reconnect. */
-extern void vpn_on_reconnected(void *user_data);
 
 static char *format_message(const char *format, va_list args)
 {
