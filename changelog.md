@@ -128,6 +128,14 @@
   `Cargo.lock` change. Every CI job gets a read-only token, and its checkout
   keeps no credentials; only the job that creates a GitHub release, on a tag
   or a manual run, may write.
+- **Release candidate packages.** A `vX.Y.Z-rc.N` tag builds packages whose
+  version sorts below the release they lead to and above the one before:
+  rpm and deb `1.7.0~rc.1`, Arch `1.7.0rc1` and apk `1.7.0_rc1`. The
+  tarballs and the binary package are named `1.7.0-rc.1`; `gpservice
+  --version` prints the release version and the commit. A tag that is not
+  `vX.Y.Z` or `vX.Y.Z-rc.N` of the version in `Cargo.toml` fails the
+  build. `make` takes a release candidate from `PRERELEASE=rc.N` or a
+  `PRERELEASE` file.
 
 ### Changed
 

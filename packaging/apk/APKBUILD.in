@@ -1,7 +1,8 @@
 # Maintainer: Dylan Westra <dylanwestra@gmail.com>
 
 pkgname=@PKG_NAME@
-pkgver=@VERSION@
+pkgver=@APK_VERSION@
+_srcver=@VERSION@
 pkgrel=@REVISION@
 pkgdesc="GlobalProtect VPN backend (PKCS#11 fork), based on OpenConnect. Smart-card / SSO / certificate auth."
 url="https://github.com/techneut92/GlobalProtect-openconnect-dw"
@@ -42,8 +43,8 @@ makedepends="
 	pkgconf
 	zlib-dev
 	"
-source="$pkgname-$pkgver.tar.gz"
-builddir="$srcdir/$pkgname-$pkgver"
+source="$pkgname-$_srcver.tar.gz"
+builddir="$srcdir/$pkgname-$_srcver"
 options="!check"
 install="$pkgname.post-install $pkgname.post-upgrade"
 
@@ -63,5 +64,5 @@ package() {
 }
 
 sha512sums="
-@SHA512@  $pkgname-$pkgver.tar.gz
+@SHA512@  $pkgname-$_srcver.tar.gz
 "

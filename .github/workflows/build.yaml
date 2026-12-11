@@ -101,6 +101,7 @@ jobs:
       run: |
         packaging/tests/scriptlets.sh
         packaging/tests/release-notes.sh
+        packaging/tests/versions.sh
         packaging/tests/gpservice.sh target/debug/gpservice
 
   tarball:
@@ -131,6 +132,16 @@ jobs:
         # Generate the SNAPSHOT file for non-tagged commits
         if [[ "$GITHUB_REF" != refs/tags/* ]]; then
           touch SNAPSHOT
+        else
+          # A release candidate's packages carry its rc.N.
+          if [[ "$GITHUB_REF_NAME" == *-rc.* ]]; then
+            echo "${GITHUB_REF_NAME#*-}" > PRERELEASE
+          fi
+          version=$(make -s version)
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ || "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::tag $GITHUB_REF_NAME is not vX.Y.Z or vX.Y.Z-rc.N of version $version"
+            exit 1
+          fi
         fi
         make tarball
 
@@ -144,7 +155,7 @@ jobs:
 
         make init-rpm \
           REVISION='1%{?dist}' \
-          "RPM_SOURCE=https://github.com/techneut92/GlobalProtect-openconnect-dw/releases/download/${RELEASE_TAG}/%{name}-%{version}.tar.gz"
+          "RPM_SOURCE=https://github.com/techneut92/GlobalProtect-openconnect-dw/releases/download/${RELEASE_TAG}/%{name}-%{srcversion}.tar.gz"
 
         mv -v .build/rpm/*.spec ../artifacts/
 

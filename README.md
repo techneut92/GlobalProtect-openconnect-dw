@@ -336,10 +336,12 @@ Build options: `OFFLINE=1` (vendored deps). A DevContainer
 (`.devcontainer/`) is provided for a reproducible toolchain.
 
 `make rpm`, `make deb`, `make pkgbuild` and `make apk` build a package into
-`.build/`. A pre-release version must sort below its release: rpm and deb
-take a tilde (`make rpm VERSION=1.7.0~rc.1 REVISION='1%{?dist}'`), Arch no
-separator (`make pkgbuild VERSION=1.7.0rc1`, as pacman sorts a tilde above
-the release) and apk `_rcN` (`make apk VERSION=1.7.0_rc1`).
+`.build/`. A release candidate takes `PRERELEASE=rc.N` (`make rpm
+PRERELEASE=rc.1`), or a `PRERELEASE` file holding `rc.N`, which CI writes
+for a `vX.Y.Z-rc.N` tag. Its tarball and `make version` say `1.7.0-rc.1`,
+and its packages take a version that sorts below the release: rpm and deb
+`1.7.0~rc.1`, Arch `1.7.0rc1` (pacman sorts a tilde above the release) and
+apk `1.7.0_rc1`. `make package-versions` prints them.
 
 ## Distribution roadmap
 
