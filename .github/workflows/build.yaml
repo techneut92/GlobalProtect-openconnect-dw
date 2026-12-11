@@ -132,6 +132,7 @@ jobs:
         # Generate the SNAPSHOT file for non-tagged commits
         if [[ "$GITHUB_REF" != refs/tags/* ]]; then
           touch SNAPSHOT
+          echo rc.1 > PRERELEASE
         else
           # A release candidate's packages carry its rc.N.
           if [[ "$GITHUB_REF_NAME" == *-rc.* ]]; then
