@@ -72,9 +72,9 @@ A fix.'
 [ "$(notes --bullets 1.7.0)" = "$expected" ] || fail "--bullets 1.7.0: $(notes --bullets 1.7.0)"
 [ "$(notes --bullets 1.6.1)" = "Old style." ] || fail "--bullets 1.6.1: $(notes --bullets 1.6.1)"
 
-# gh-release.sh against a stand-in gh: a release candidate is a prerelease
-# that is never the latest, with the notes of [Unreleased]; a release has
-# the notes of its version.
+# gh-release.sh against a stand-in gh and the changelog above: a release
+# candidate is a prerelease that is never the latest, with the notes of
+# [Unreleased]; a release has the notes of its version.
 mkdir "$work/bin"
 cat >"$work/bin/gh" <<'EOF'
 #!/bin/sh
@@ -89,17 +89,25 @@ chmod +x "$work/bin/gh"
 release() {
   rm -rf "$work/calls"
   mkdir "$work/calls"
-  GH_CALLS=$work/calls PATH="$work/bin:$PATH" scripts/gh-release.sh "$1" >/dev/null
+  RELEASE_CHANGELOG=${2:-$work/changelog.md} GH_CALLS=$work/calls PATH="$work/bin:$PATH" \
+    scripts/gh-release.sh "$1" >/dev/null
   create=$(grep -lx create "$work"/calls/*.args || true)
 }
-version=$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -n 1)
+version=1.7.0
 
 release "v$version-rc.1"
 grep -qx -- --prerelease "$create" || fail "v$version-rc.1 is not a prerelease"
 grep -qx -- --latest=false "$create" || fail "v$version-rc.1 may become the latest release"
-expected=$(scripts/release-notes.sh Unreleased changelog.md)
+expected=$(notes Unreleased)
 [ -n "$expected" ] && [ "$(cat "${create%.args}.notes")" = "$expected" ] ||
   fail "v$version-rc.1 does not take the notes of [Unreleased]"
+
+# Right after a release, [Unreleased] is empty: a release candidate then
+# gets the plain title as its notes.
+sed '/^- Not released\.$/d' "$work/changelog.md" >"$work/released.md"
+release "v$version-rc.2" "$work/released.md"
+[ "$(cat "${create%.args}.notes")" = "Release v$version-rc.2" ] ||
+  fail "v$version-rc.2 with an empty [Unreleased]: $(cat "${create%.args}.notes")"
 
 grep -qx -- --verify-tag "$create" || fail "gh-release.sh creates a missing tag"
 if grep -qx -- --cleanup-tag "$work"/calls/*.args; then
@@ -110,8 +118,8 @@ release "v$version"
 if grep -qx -e --prerelease -e --latest=false "$create"; then
   fail "v$version is a prerelease or never the latest"
 fi
-expected=$(scripts/release-notes.sh "$version" changelog.md)
-[ "$(cat "${create%.args}.notes")" = "${expected:-Release v$version}" ] ||
+expected=$(notes "$version")
+[ -n "$expected" ] && [ "$(cat "${create%.args}.notes")" = "$expected" ] ||
   fail "v$version does not take the notes of its version"
 # shellcheck disable=SC2016
 grep -qF '"$repo_root/scripts/release-notes.sh" --bullets "$VERSION"' scripts/obs-publish.sh ||
