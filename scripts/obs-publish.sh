@@ -19,6 +19,10 @@
 set -euo pipefail
 
 VERSION="${1:?usage: obs-publish.sh <version>}"
+if [[ ! $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  echo "ERROR: OBS takes final releases (X.Y.Z) only, not ${VERSION}"
+  exit 1
+fi
 API=https://api.opensuse.org
 PRJ=home:Techneut92:gp-client
 PKG=globalprotect-openconnect-dw

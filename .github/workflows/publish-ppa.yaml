@@ -34,6 +34,10 @@ jobs:
         GH_TOKEN: ${{ github.token }}
         TAG: ${{ inputs.tag }}
       run: |
+        if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          echo "Only a final release tag (vX.Y.Z) is published to the PPA, not $TAG"
+          exit 1
+        fi
         if ! gh api "repos/${{ github.repository }}/git/ref/tags/$TAG" >/dev/null 2>&1; then
           echo "Tag $TAG does not exist"
           exit 1

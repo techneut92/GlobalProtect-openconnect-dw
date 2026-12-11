@@ -17,11 +17,20 @@ if [ -z "$TAG" ]; then
   exit 1
 fi
 
+# A release candidate (vX.Y.Z-rc.N) is a prerelease that never becomes the
+# latest release, with the notes of [Unreleased].
+NOTES_VERSION=${TAG#v}
+PRERELEASE_FLAGS=()
+if [[ $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+$ ]]; then
+  NOTES_VERSION=Unreleased
+  PRERELEASE_FLAGS=(--prerelease --latest=false)
+fi
+
 # Use this version's changelog.md section as the release notes (falls back to
 # "Release <tag>" if the section is missing).
 CHANGELOG="$PROJECT_DIR/changelog.md"
 if [ -f "$CHANGELOG" ]; then
-  NOTES="$("$SCRIPT_DIR/release-notes.sh" "${TAG#v}" "$CHANGELOG")"
+  NOTES="$("$SCRIPT_DIR/release-notes.sh" "$NOTES_VERSION" "$CHANGELOG")"
   [ -n "$NOTES" ] && RELEASE_NOTES="$NOTES"
 fi
 
@@ -51,6 +60,7 @@ release_tag() {
   gh -R "$REPO" release create "$TAG" \
     --title "$TAG" \
     --notes "$RELEASE_NOTES" \
+    "${PRERELEASE_FLAGS[@]}" \
     "$PROJECT_DIR"/.build/artifacts/artifact-source*/* \
     "$PROJECT_DIR"/.build/artifacts/artifact-gp-*/*
 }

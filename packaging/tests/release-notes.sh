@@ -72,9 +72,42 @@ A fix.'
 [ "$(notes --bullets 1.7.0)" = "$expected" ] || fail "--bullets 1.7.0: $(notes --bullets 1.7.0)"
 [ "$(notes --bullets 1.6.1)" = "Old style." ] || fail "--bullets 1.6.1: $(notes --bullets 1.6.1)"
 
-# shellcheck disable=SC2016 # literal text of the scripts
-grep -qF '"$SCRIPT_DIR/release-notes.sh" "${TAG#v}"' scripts/gh-release.sh ||
-  fail "gh-release.sh does not take its notes from release-notes.sh"
+# gh-release.sh against a stand-in gh: a release candidate is a prerelease
+# that is never the latest, with the notes of [Unreleased]; a release has
+# the notes of its version.
+mkdir "$work/bin"
+cat >"$work/bin/gh" <<'EOF'
+#!/bin/sh
+call=$GH_CALLS/$(find "$GH_CALLS" -name '*.args' | wc -l)
+printf '%s\n' "$@" >"$call.args"
+while [ $# -gt 0 ]; do
+  [ "$1" != --notes ] || printf '%s\n' "$2" >"$call.notes"
+  shift
+done
+EOF
+chmod +x "$work/bin/gh"
+release() {
+  rm -rf "$work/calls"
+  mkdir "$work/calls"
+  GH_CALLS=$work/calls PATH="$work/bin:$PATH" scripts/gh-release.sh "$1" >/dev/null
+  create=$(grep -lx create "$work"/calls/*.args || true)
+}
+version=$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -n 1)
+
+release "v$version-rc.1"
+grep -qx -- --prerelease "$create" || fail "v$version-rc.1 is not a prerelease"
+grep -qx -- --latest=false "$create" || fail "v$version-rc.1 may become the latest release"
+expected=$(scripts/release-notes.sh Unreleased changelog.md)
+[ -n "$expected" ] && [ "$(cat "${create%.args}.notes")" = "$expected" ] ||
+  fail "v$version-rc.1 does not take the notes of [Unreleased]"
+
+release "v$version"
+if grep -qx -e --prerelease -e --latest=false "$create"; then
+  fail "v$version is a prerelease or never the latest"
+fi
+expected=$(scripts/release-notes.sh "$version" changelog.md)
+[ "$(cat "${create%.args}.notes")" = "${expected:-Release v$version}" ] ||
+  fail "v$version does not take the notes of its version"
 # shellcheck disable=SC2016
 grep -qF '"$repo_root/scripts/release-notes.sh" --bullets "$VERSION"' scripts/obs-publish.sh ||
   fail "obs-publish.sh does not take its notes from release-notes.sh"

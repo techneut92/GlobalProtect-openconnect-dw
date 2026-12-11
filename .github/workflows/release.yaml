@@ -149,10 +149,11 @@ jobs:
         path: |
           build-${{ matrix.package }}/artifacts/*
 
+  # Docker images are published for final tags only, not for vX.Y.Z-rc.N.
   build-docker-image:
     needs:
     - check
-    if: ${{ inputs.release-docker }}
+    if: ${{ inputs.release-docker && !contains(inputs.tag, '-') }}
     strategy:
       fail-fast: false
       matrix:
@@ -219,7 +220,7 @@ jobs:
   publish-docker-image:
     needs:
     - build-docker-image
-    if: ${{ inputs.release-docker }}
+    if: ${{ inputs.release-docker && !contains(inputs.tag, '-') }}
     runs-on: ubuntu-latest
     steps:
     - name: Download digests
@@ -281,7 +282,8 @@ jobs:
       uses: softprops/action-gh-release@v3
       with:
         token: ${{ secrets.GH_PAT }}
-        prerelease: ${{ contains(github.ref, 'snapshot') }}
+        # A release candidate stays a prerelease, which is never the latest.
+        prerelease: ${{ contains(inputs.tag, '-rc.') || contains(inputs.tag, 'snapshot') }}
         fail_on_unmatched_files: true
         tag_name: ${{ inputs.tag }}
         files: |

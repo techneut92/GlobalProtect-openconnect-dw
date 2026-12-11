@@ -109,6 +109,23 @@ jobs:
           cd "$AUR_PACKAGE_DIR"
           runuser -u builder -- makepkg --syncdeps --noconfirm --clean --cleanbuild
 
+      # The release package names a final release tag (vX.Y.Z), never a
+      # release candidate, and only once that tag exists.
+      - name: Check the release tag
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish && !endsWith(matrix.package, '-git') }}
+        env:
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          pkgver=$(sed -n 's/^pkgver=//p' "$AUR_PACKAGE_DIR/PKGBUILD")
+          if [[ ! "$pkgver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "The AUR takes final releases only, not $pkgver" >&2
+            exit 1
+          fi
+          if ! git ls-remote --exit-code --tags "https://github.com/$REPOSITORY.git" "refs/tags/v$pkgver" >/dev/null; then
+            echo "Tag v$pkgver does not exist yet; publish after its release" >&2
+            exit 1
+          fi
+
       - name: Configure SSH
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish }}
         env:
