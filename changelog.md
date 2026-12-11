@@ -311,12 +311,14 @@
   `~/rpmbuild`, which they deleted first, and the rpm's `BuildRequires` names
   the Rust version the build needs.
 - **The release packages are built with Rust 1.95 or newer.** The rpm is now
-  built on Fedora 44 with Fedora's Rust and installs on Fedora 44 and newer;
-  the apk is built on Alpine 3.24 and installs on Alpine 3.24 and newer. The
-  deb, Arch and binary packages are built on the same distros as before, with
-  the Rust of `rust-toolchain.toml`. The rpm's `BuildRequires` and the deb's
-  `Build-Depends` take the Rust version from the workspace's `rust-version`;
-  a `RUST_VERSION` variable in the environment no longer lowers it.
+  built on Fedora 44 with Fedora's Rust and needs glibc 2.42 or newer, as in
+  Fedora 43 and newer; on Enterprise Linux 10, whose glibc is older, install
+  the COPR build. The apk is built on Alpine 3.24 and installs on Alpine 3.24
+  and newer. The deb, Arch and binary packages are built on the same distros
+  as before, with the Rust of `rust-toolchain.toml`. The rpm's
+  `BuildRequires` and the deb's `Build-Depends` take the Rust version from
+  the workspace's `rust-version`; a `RUST_VERSION` variable in the
+  environment no longer lowers it.
 - **The packages name their licences as SPDX identifiers:** `GPL-3.0-only`
   for the backend, `MIT` for gpapi and libxml2, `LGPL-2.1-only` for
   OpenConnect and `GPL-2.0-or-later` for the vpnc-script, instead of `GPL3`

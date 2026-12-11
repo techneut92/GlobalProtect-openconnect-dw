@@ -1197,6 +1197,22 @@ changes users see are listed in `changelog.md`.
   version's section of `changelog.md` under `## [X.Y.Z] - <date>` or
   `## X.Y.Z - <date>` for `gh-release.sh` and `obs-publish.sh`, checked by
   `packaging/tests/release-notes.sh`.
+- **Release candidates and package builders:** the tarball job writes the
+  `rc.N` of a `vX.Y.Z-rc.N` tag to `PRERELEASE` and fails a tag that does not
+  match `Cargo.toml`. The Makefile appends it to `VERSION` and maps it to
+  `RPM_VERSION`/`DEB_VERSION` (`1.7.0~rc.1`), `ARCH_VERSION` (`1.7.0rc1`) and
+  `APK_VERSION` (`1.7.0_rc1`), printed by `make package-versions` and checked
+  by `packaging/tests/versions.sh` (new); the spec, `PKGBUILD.in` and
+  `APKBUILD.in` unpack the tarball by `VERSION`, and the deb is built in a
+  directory named with the Debian version. `RUST_VERSION` is the workspace's
+  `rust-version`. `scripts/build-package.sh` (new) builds every format for
+  `build.yaml` and `release.yaml`: the rpm on Fedora 44 after `dnf builddep`,
+  the apk on Alpine 3.24, the binary in the Ubuntu 22.04 image with rustup,
+  the rest in the gpdev images. The APKBUILD build-depends on
+  `linux-headers`. `gh-release.sh` makes a release candidate a prerelease that
+  is never latest, with the `[Unreleased]` notes, keeps the tag when it makes
+  a release again and creates it with `--verify-tag`. COPR, OBS, the PPA, the
+  AUR and Docker publish final tags only.
 
 ### Third-party components
 
