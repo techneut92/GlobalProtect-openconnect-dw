@@ -49,13 +49,6 @@ impl GatewayAuthentication {
     })
   }
 
-  /// A tunnel session with `cookie`, over a login that saw the DER
-  /// `peer_certificate`, as a gateway login issues it.
-  #[cfg(feature = "test-support")]
-  pub fn tunnel_for_test(cookie: &str, peer_certificate: Option<Vec<u8>>) -> anyhow::Result<Self> {
-    Self::new(cookie.to_string(), TUNNEL.to_string(), peer_certificate)
-  }
-
   pub fn cookie(&self) -> &str {
     &self.cookie
   }

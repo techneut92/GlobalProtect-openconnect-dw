@@ -14,7 +14,6 @@ use super::{Active, Core, IN_USE, INTERFACE_V5, Interface, NotStarted, OBJ_PATH,
 use crate::attempt::{AttemptInput, Request, TEARDOWN_LIMIT, V5Answer};
 use crate::compat_v5;
 use crate::guard::{self, Caller, Rejection, Vetted};
-use crate::legacy::LegacyInput;
 
 pub(crate) struct Service1 {
   core: Arc<Core>,
@@ -129,10 +128,10 @@ impl Service1 {
         portal: info.portal().to_string(),
         gateway: compat_v5::gateway(info.gateway()),
         gateways: info.gateways().iter().map(compat_v5::gateway).collect(),
+        tunnel: Box::new(compat_v5::tunnel_spec(&request, vetted)),
       },
       flags: crate::attempt::AttemptFlags { v5: true },
       caller,
-      legacy: Some(LegacyInput::Cookie(Box::new(request), vetted)),
     };
     self.start(&header, caller, input).await
   }
@@ -186,7 +185,6 @@ impl Service1 {
       request: Request::SignIn(Box::new(converted)),
       flags,
       caller,
-      legacy: None,
     };
     self.start(&header, caller, input).await
   }

@@ -12,14 +12,11 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use common::constants::GP_USER_AGENT;
 use futures::future::BoxFuture;
 use gp_protocol::{
-  CertificateReason, ClientOs, ClientProfile, Extension, Failure, FailureKind, IpPreference, Secret, SessionInfo,
-  SessionWarning, TunnelAddress, TunnelConfiguration, TunnelOptions, TunnelStatistics, TunnelTransport,
+  CertificateReason, Extension, Failure, FailureKind, IpPreference, Secret, SessionInfo, SessionWarning, TunnelAddress,
+  TunnelConfiguration, TunnelOptions, TunnelStatistics, TunnelTransport,
 };
-use gpapi::gateway::GatewayAuthentication;
-use gpapi::gp_params;
 use log::{info, warn};
 use openconnect::{
   CertificateProblem, Configuration, ConnectEnd, InterfaceAddress, PeerCertRejection, Statistics, Transport, Vpn,
@@ -119,32 +116,8 @@ impl TunnelSpec {
     }
   }
 
-  /// The tunnel on the session a gateway login issued, which trusts the
-  /// certificate that login verified.
-  #[allow(dead_code, reason = "the 1.7.0 sign-in uses it")]
-  pub(crate) fn issued(gateway: impl Into<String>, authentication: &GatewayAuthentication, vetted: Vetted) -> Self {
-    let mut spec = Self::new(gateway, Secret::new(authentication.cookie()), vetted);
-    spec.peer_cert_pin = authentication.peer_cert_pin();
-    spec
-  }
-
-  /// The tunnel options and the client profile of a protocol 6 request.
-  #[allow(dead_code, reason = "the 1.7.0 sign-in uses it")]
-  pub(crate) fn with_request(mut self, options: &TunnelOptions, profile: &ClientProfile) -> Self {
-    let os = match profile.os {
-      ClientOs::Linux => gp_params::ClientOs::Linux,
-      ClientOs::Windows => gp_params::ClientOs::Windows,
-      ClientOs::Mac => gp_params::ClientOs::Mac,
-    };
-    self.user_agent = Some(profile.user_agent.clone().unwrap_or_else(|| GP_USER_AGENT.to_string()));
-    self.os = Some(os.to_openconnect_os().to_string());
-    self.os_version = profile.os_version.clone();
-    self.client_version = Some(
-      profile
-        .client_version
-        .clone()
-        .unwrap_or_else(|| os.default_client_version().to_string()),
-    );
+  /// The tunnel options of a sign-in request.
+  pub(crate) fn with_options(mut self, options: &TunnelOptions) -> Self {
     self.hip = options.hip;
     if options.reconnect_timeout_secs > 0 {
       self.reconnect_timeout = options.reconnect_timeout_secs;
@@ -162,7 +135,7 @@ impl TunnelSpec {
 }
 
 /// The address family openconnect tries first for `preference`.
-pub(crate) fn ip_family(preference: IpPreference) -> u8 {
+fn ip_family(preference: IpPreference) -> u8 {
   match preference {
     IpPreference::Auto => 0,
     IpPreference::Ipv4 => 4,
@@ -1212,64 +1185,60 @@ fn now_secs() -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
-  use std::collections::VecDeque;
-  use std::fs::{self, File};
-  use std::os::fd::OwnedFd;
+pub(crate) mod openconnect_fake {
+  //! openconnect and the host as a test drives them.
 
-  use gp_protocol::{ClientCertificate, ConnectedInfo, DisconnectReason, ServiceState, VpnState};
+  use std::collections::VecDeque;
+
   use openconnect::VpnSessionWarning;
 
   use super::*;
-  use crate::attempt::fake::{self, FakeAuth, FakeSession, SharedLog, Step};
-  use crate::attempt::{Machine, Request};
 
   /// The fake clock's start, in unix seconds.
-  const START: u64 = 1_700_000_000;
-  const PIN: &str = "pin-sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+  pub(crate) const START: u64 = 1_700_000_000;
 
   /// What a fake connection does next.
-  enum Act {
+  pub(crate) enum Act {
     Up(VpnSessionInfo),
     Reconnected,
     Transport(Transport),
     End(ConnectEnd),
   }
 
-  type Callback<T> = Mutex<Option<Box<T>>>;
+  pub(crate) type Callback<T> = Mutex<Option<Box<T>>>;
 
   /// A connection a test drives step by step.
   #[derive(Default)]
-  struct FakeLink {
-    acts: Mutex<VecDeque<Act>>,
-    woken: Condvar,
-    cancelled: AtomicBool,
+  pub(crate) struct FakeLink {
+    pub(crate) acts: Mutex<VecDeque<Act>>,
+    pub(crate) woken: Condvar,
+    pub(crate) cancelled: AtomicBool,
     /// A disconnect is not taken until released, as a logout that hangs.
-    hang: AtomicBool,
-    connects: AtomicUsize,
-    pauses: AtomicUsize,
-    configuration: Mutex<Option<Configuration>>,
-    transport: Mutex<Option<Transport>>,
-    statistics: Mutex<Option<Statistics>>,
-    error_line: Mutex<Option<String>>,
-    rejection: Mutex<Option<PeerCertRejection>>,
-    on_reconnected: Callback<dyn Fn() + Send + Sync>,
-    on_transport: Callback<dyn Fn(Transport) + Send + Sync>,
+    pub(crate) hang: AtomicBool,
+    pub(crate) connects: AtomicUsize,
+    pub(crate) pauses: AtomicUsize,
+    pub(crate) configuration: Mutex<Option<Configuration>>,
+    pub(crate) transport: Mutex<Option<Transport>>,
+    pub(crate) statistics: Mutex<Option<Statistics>>,
+    pub(crate) error_line: Mutex<Option<String>>,
+    pub(crate) rejection: Mutex<Option<PeerCertRejection>>,
+    pub(crate) on_reconnected: Callback<dyn Fn() + Send + Sync>,
+    pub(crate) on_transport: Callback<dyn Fn(Transport) + Send + Sync>,
   }
 
   impl FakeLink {
-    fn act(&self, act: Act) {
+    pub(crate) fn act(&self, act: Act) {
       locked(&self.acts).push_back(act);
       self.woken.notify_all();
     }
 
-    fn release(&self) {
+    pub(crate) fn release(&self) {
       self.hang.store(false, Ordering::SeqCst);
       let _acts = locked(&self.acts);
       self.woken.notify_all();
     }
 
-    fn cancelled(&self) -> bool {
+    pub(crate) fn cancelled(&self) -> bool {
       self.cancelled.load(Ordering::SeqCst)
     }
   }
@@ -1353,24 +1322,24 @@ mod tests {
   /// Builds fake connections, each with [`configuration`], and keeps them
   /// and the specs they were built from.
   #[derive(Default)]
-  struct FakeOpenconnect {
-    links: Mutex<Vec<Arc<FakeLink>>>,
-    specs: Mutex<Vec<TunnelSpec>>,
-    refuse: AtomicBool,
+  pub(crate) struct FakeOpenconnect {
+    pub(crate) links: Mutex<Vec<Arc<FakeLink>>>,
+    pub(crate) specs: Mutex<Vec<TunnelSpec>>,
+    pub(crate) refuse: AtomicBool,
     /// New connections hang on a disconnect.
-    hang: AtomicBool,
+    pub(crate) hang: AtomicBool,
   }
 
   impl FakeOpenconnect {
-    fn built(&self) -> usize {
+    pub(crate) fn built(&self) -> usize {
       locked(&self.links).len()
     }
 
-    fn spec(&self, index: usize) -> TunnelSpec {
+    pub(crate) fn spec(&self, index: usize) -> TunnelSpec {
       locked(&self.specs)[index].clone()
     }
 
-    async fn link(&self, index: usize) -> Arc<FakeLink> {
+    pub(crate) async fn link(&self, index: usize) -> Arc<FakeLink> {
       until(&format!("connection {index} was not built"), || self.built() > index).await;
       Arc::clone(&locked(&self.links)[index])
     }
@@ -1392,18 +1361,18 @@ mod tests {
 
   /// A clock that moves only when the tunnel waits, and a host whose routes,
   /// DNS and token are only noted.
-  struct FakeHost {
-    now: AtomicU64,
-    reachable: AtomicBool,
-    token: AtomicBool,
-    pinned: AtomicBool,
+  pub(crate) struct FakeHost {
+    pub(crate) now: AtomicU64,
+    pub(crate) reachable: AtomicBool,
+    pub(crate) token: AtomicBool,
+    pub(crate) pinned: AtomicBool,
     /// Waits block until this is cleared or the tunnel stops.
-    hold: AtomicBool,
-    log: Mutex<Vec<String>>,
+    pub(crate) hold: AtomicBool,
+    pub(crate) log: Mutex<Vec<String>>,
   }
 
   impl FakeHost {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
       Self {
         now: AtomicU64::new(START),
         reachable: AtomicBool::new(true),
@@ -1414,15 +1383,15 @@ mod tests {
       }
     }
 
-    fn note(&self, entry: String) {
+    pub(crate) fn note(&self, entry: String) {
       locked(&self.log).push(entry);
     }
 
-    fn log(&self) -> Vec<String> {
+    pub(crate) fn log(&self) -> Vec<String> {
       locked(&self.log).clone()
     }
 
-    fn noted(&self, entry: &str) -> usize {
+    pub(crate) fn noted(&self, entry: &str) -> usize {
       self.log().iter().filter(|noted| *noted == entry).count()
     }
   }
@@ -1472,33 +1441,7 @@ mod tests {
     }
   }
 
-  impl TunnelSession for FakeSession {
-    fn tunnel_spec(&self, input: &AttemptInput) -> Result<TunnelSpec, Failure> {
-      let Request::SignIn(request) = &input.request else {
-        return Err(failure::of(FailureKind::Internal, "not a sign-in", None));
-      };
-      let certificate = match &request.target.client_certificate {
-        Some(ClientCertificate::Pkcs11 { uri, .. }) => Some(Credential::Pkcs11(uri.clone())),
-        _ => None,
-      };
-      let vetted = Vetted {
-        certificate,
-        sslkey: None,
-        vpnc_script: None,
-        csd_wrapper: None,
-        uid: input.caller.uid,
-        ignore_tls_errors: false,
-      };
-      let gateway = format!("{}:4443", fake::gateway(self.id).address);
-      let mut spec = TunnelSpec::new(gateway, Secret::new(fake::SECRET_SENTINELS[0]), vetted)
-        .with_request(&request.tunnel, &request.target.profile);
-      spec.peer_cert_pin = Some(PIN.to_string());
-      spec.host_id = Some("host-1".to_string());
-      Ok(spec)
-    }
-  }
-
-  fn configuration(interface: &str) -> Configuration {
+  pub(crate) fn configuration(interface: &str) -> Configuration {
     Configuration {
       interface: interface.to_string(),
       ipv4: Some(InterfaceAddress {
@@ -1520,7 +1463,7 @@ mod tests {
     }
   }
 
-  fn session_from_openconnect(interface: &str) -> VpnSessionInfo {
+  pub(crate) fn session_from_openconnect(interface: &str) -> VpnSessionInfo {
     VpnSessionInfo {
       lifetime_secs: Some(3_600),
       user_expires: None,
@@ -1534,19 +1477,60 @@ mod tests {
     }
   }
 
-  fn runtime() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_current_thread()
-      .enable_all()
-      .build()
-      .unwrap()
-  }
-
-  async fn until(what: &str, done: impl Fn() -> bool) {
+  pub(crate) async fn until(what: &str, done: impl Fn() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while !done() {
       assert!(Instant::now() < deadline, "{what}");
       tokio::time::sleep(Duration::from_millis(5)).await;
     }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use std::fs::{self, File};
+  use std::os::fd::OwnedFd;
+
+  use gp_protocol::{ClientCertificate, ConnectedInfo, DisconnectReason, ServiceState, VpnState};
+
+  use super::openconnect_fake::*;
+  use super::*;
+  use crate::attempt::fake::{self, FakeAuth, FakeSession, SharedLog, Step};
+  use crate::attempt::{Machine, Request};
+
+  const PIN: &str = "pin-sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+
+  impl TunnelSession for FakeSession {
+    fn tunnel_spec(&self, input: &AttemptInput) -> Result<TunnelSpec, Failure> {
+      let Request::SignIn(request) = &input.request else {
+        return Err(failure::of(FailureKind::Internal, "not a sign-in", None));
+      };
+      let certificate = match &request.target.client_certificate {
+        Some(ClientCertificate::Pkcs11 { uri, .. }) => Some(Credential::Pkcs11(uri.clone())),
+        _ => None,
+      };
+      let vetted = Vetted {
+        certificate,
+        sslkey: None,
+        vpnc_script: None,
+        csd_wrapper: None,
+        uid: input.caller.uid,
+        ignore_tls_errors: false,
+      };
+      let gateway = format!("{}:4443", fake::gateway(self.id).address);
+      let mut spec =
+        TunnelSpec::new(gateway, Secret::new(fake::SECRET_SENTINELS[0]), vetted).with_options(&request.tunnel);
+      spec.peer_cert_pin = Some(PIN.to_string());
+      spec.host_id = Some("host-1".to_string());
+      Ok(spec)
+    }
+  }
+
+  fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+      .enable_all()
+      .build()
+      .unwrap()
   }
 
   /// A machine on the fake sign-in and this tunnel on fake openconnect.
@@ -2208,54 +2192,19 @@ mod tests {
   }
 
   #[test]
-  fn an_issued_session_brings_its_cookie_and_the_pin_of_the_logins_certificate() {
-    let pem = include_str!("../../../crates/gpapi/tests/files/badssl.com-client-unencrypted.pem");
-    let body: String = pem
-      .split("-----BEGIN CERTIFICATE-----")
-      .nth(1)
-      .and_then(|rest| rest.split("-----END CERTIFICATE-----").next())
-      .unwrap()
-      .split_whitespace()
-      .collect();
-    let der = gpapi::utils::base64::decode_to_vec(&body).unwrap();
-    let cookie = "authcookie=x&user=alice";
-
-    let issued = GatewayAuthentication::tunnel_for_test(cookie, Some(der)).unwrap();
-    let spec = TunnelSpec::issued("gw.example.com", &issued, self::spec().vetted);
-    assert_eq!(spec.gateway, "gw.example.com");
-    assert_eq!(spec.cookie.expose(), cookie);
-    let pin = "pin-sha256:xeS+GfyBMEE1aYu1+ap6mDdfmOfonB1OVUvHYJCHqXY=";
-    assert_eq!(spec.peer_cert_pin.as_deref(), Some(pin));
-    let mut expected = self::spec();
-    expected.peer_cert_pin = Some(pin.to_string());
-    assert!(
-      vpn_builder(&spec) == vpn_builder(&expected),
-      "the rest are the defaults"
-    );
-
-    let without = GatewayAuthentication::tunnel_for_test(cookie, None).unwrap();
-    let spec = TunnelSpec::issued("gw.example.com", &without, self::spec().vetted);
-    assert_eq!(spec.peer_cert_pin, None);
-    assert!(vpn_builder(&spec) == vpn_builder(&self::spec()));
-  }
-
-  #[test]
-  fn protocol_6_options_and_profile_become_openconnect_settings() {
-    let mut request = fake::request();
-    request.tunnel.mtu = 1300;
-    request.tunnel.reconnect_timeout_secs = 0;
-    request.tunnel.force_dpd_secs = 30;
-    request.tunnel.disable_ipv6 = true;
-    request.tunnel.no_dtls = true;
-    request.tunnel.no_xmlpost = true;
-    request.tunnel.local_hostname = Some("laptop".into());
-    request.tunnel.dns_domains = vec!["corp.example.com".into()];
-    request.tunnel.hip = true;
-    request.tunnel.gateway_ip = IpPreference::Ipv4;
-    request.target.profile.os = ClientOs::Mac;
-    request.target.profile.os_version = Some("macOS 15".into());
-    request.target.profile.client_version = Some("6.3.3-915".into());
-    let spec = self::spec().with_request(&request.tunnel, &request.target.profile);
+  fn protocol_6_tunnel_options_become_openconnect_settings() {
+    let mut options = fake::request().tunnel;
+    options.mtu = 1300;
+    options.reconnect_timeout_secs = 0;
+    options.force_dpd_secs = 30;
+    options.disable_ipv6 = true;
+    options.no_dtls = true;
+    options.no_xmlpost = true;
+    options.local_hostname = Some("laptop".into());
+    options.dns_domains = vec!["corp.example.com".into()];
+    options.hip = true;
+    options.gateway_ip = IpPreference::Ipv4;
+    let spec = self::spec().with_options(&options);
     assert_eq!(spec.mtu, 1300);
     assert_eq!(
       spec.reconnect_timeout, DEFAULT_RECONNECT_TIMEOUT,
@@ -2266,29 +2215,14 @@ mod tests {
     assert_eq!(spec.local_hostname.as_deref(), Some("laptop"));
     assert_eq!(spec.dns_domains, ["corp.example.com"]);
     assert_eq!(spec.gateway_ip_family, 4);
-    assert_eq!(spec.os.as_deref(), Some("mac-intel"));
-    assert_eq!(spec.os_version.as_deref(), Some("macOS 15"));
-    assert_eq!(spec.client_version.as_deref(), Some("6.3.3-915"));
-    assert_eq!(spec.user_agent.as_deref(), Some("PAN GlobalProtect"));
     assert_eq!(
       spec.vetted.vpnc_script.as_deref(),
       Some("/bin/sh"),
       "programs stay the vetted ones"
     );
 
-    request.tunnel.reconnect_timeout_secs = 90;
-    request.target.profile.os = ClientOs::Linux;
-    request.target.profile.client_version = None;
-    request.target.profile.user_agent = Some("Custom".into());
-    let spec = self::spec().with_request(&request.tunnel, &request.target.profile);
-    assert_eq!(spec.reconnect_timeout, 90);
-    assert_eq!(spec.os.as_deref(), Some("linux"));
-    assert_eq!(
-      spec.client_version.as_deref(),
-      Some("6.3.3-619"),
-      "the official client's"
-    );
-    assert_eq!(spec.user_agent.as_deref(), Some("Custom"));
+    options.reconnect_timeout_secs = 90;
+    assert_eq!(self::spec().with_options(&options).reconnect_timeout, 90);
     assert_eq!(
       [IpPreference::Auto, IpPreference::Ipv4, IpPreference::Ipv6].map(ip_family),
       [0, 4, 6]

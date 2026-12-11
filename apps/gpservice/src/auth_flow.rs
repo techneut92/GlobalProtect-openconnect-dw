@@ -43,8 +43,8 @@ use crate::dbus::Probing;
 use crate::failure;
 use crate::gateway_sessions::Ticket;
 use crate::guard::{Caller, Vetted};
-use crate::legacy::LegacyInput;
 use crate::session_runtime::SessionRuntime;
+use crate::vpn_task::{TunnelSession, TunnelSpec};
 
 /// How long a v5 probe may take, so neither a server that never answers nor
 /// a token that stops responding keeps the call or another user's connect
@@ -380,27 +380,6 @@ impl Client {
     }
     builder.build()
   }
-
-  pub(crate) fn identity(&self) -> Option<&ClientIdentity> {
-    self.identity.as_ref()
-  }
-
-  pub(crate) fn os_version(&self) -> Option<&str> {
-    self.os_version.as_deref()
-  }
-
-  pub(crate) fn user_agent(&self) -> &str {
-    &self.user_agent
-  }
-
-  pub(crate) fn client_version(&self) -> &str {
-    &self.client_version
-  }
-
-  #[allow(dead_code, reason = "the tunnel of 1.7.0 sends it")]
-  pub(crate) fn host_id(&self) -> &str {
-    &self.host_id
-  }
 }
 
 /// An issued gateway session: what the tunnel starts on, what the extension
@@ -429,27 +408,53 @@ impl GatewaySession {
     self.ticket.gateway()
   }
 
-  pub(crate) fn cookie(&self) -> &str {
-    self.ticket.cookie()
-  }
-
-  #[allow(dead_code, reason = "the tunnel of 1.7.0 checks it")]
-  pub(crate) fn peer_cert_pin(&self) -> Option<&str> {
-    self.peer_cert_pin.as_deref()
-  }
-
-  /// `None` for the v5 `Connect`, whose request has all the tunnel needs.
-  pub(crate) fn client(&self) -> Option<&Client> {
-    self.client.as_deref()
-  }
-
   /// A session issued to the client of `request`, which is never logged out.
   #[cfg(test)]
-  pub(crate) fn of_request(request: &ConnectAuthRequest, caller: Caller, gateway: &str, cookie: &str) -> Self {
+  fn of_request(request: &ConnectAuthRequest, caller: Caller, gateway: &str, cookie: &str) -> Self {
     Self {
       client: Some(Arc::new(Client::new(&request.target, false, caller).unwrap())),
       ..Self::given(gateway, cookie)
     }
+  }
+}
+
+impl TunnelSession for GatewaySession {
+  /// For a sign-in: the issued cookie, the pin of the certificate its login
+  /// verified, the client the sign-in presented, with its host ID, and the
+  /// request's checked tunnel options, run as the caller. For the v5
+  /// `Connect`: what its checked request names.
+  fn tunnel_spec(&self, input: &AttemptInput) -> Result<TunnelSpec, Failure> {
+    let (request, client) = match (&input.request, &self.client) {
+      (Request::GatewayCookie { tunnel, .. }, _) => return Ok((**tunnel).clone()),
+      (Request::SignIn(request), Some(client)) => (request, client),
+      (Request::SignIn(_), None) => {
+        return Err(failure::of(
+          FailureKind::Internal,
+          "The session has no client to start the tunnel with",
+          Some(self.gateway()),
+        ));
+      }
+    };
+    let identity = client.identity.as_ref();
+    let vetted = Vetted {
+      certificate: identity.map(ClientIdentity::credential),
+      sslkey: identity.and_then(ClientIdentity::key_credential),
+      vpnc_script: request.tunnel.vpnc_script.clone(),
+      csd_wrapper: None,
+      uid: input.caller.uid,
+      ignore_tls_errors: request.target.ignore_tls_errors,
+    };
+    let mut spec =
+      TunnelSpec::new(self.gateway(), Secret::new(self.ticket.cookie()), vetted).with_options(&request.tunnel);
+    spec.user_agent = Some(client.user_agent.clone());
+    spec.os = Some(client.os.to_openconnect_os().to_string());
+    spec.os_version.clone_from(&client.os_version);
+    spec.client_version = Some(client.client_version.clone());
+    spec.key_password = identity.and_then(ClientIdentity::key_password).map(Secret::new);
+    spec.peer_cert_pin.clone_from(&self.peer_cert_pin);
+    spec.host_id = Some(client.host_id.clone());
+    spec.portal.can_extend = self.runtime.can_extend();
+    Ok(spec)
   }
 }
 
@@ -466,21 +471,20 @@ impl AuthFlow for GatewayAuth {
   ) -> BoxFuture<'a, Result<Signed<GatewaySession>, Failure>> {
     Box::pin(async move {
       match &input.request {
-        Request::GatewayCookie { gateway, gateways, .. } => {
-          let cookie = match &input.legacy {
-            Some(LegacyInput::Cookie(request, _)) => request.args().cookie().to_string(),
-            None => String::new(),
-          };
-          Ok(Signed {
-            session: GatewaySession::given(&gateway.address, &cookie),
-            gateway: gateway.clone(),
-            gateways: gateways.clone(),
-            trying: None,
-            skipped: Vec::new(),
-            sign_in: SignInUse::Interactive,
-            issued: None,
-          })
-        }
+        Request::GatewayCookie {
+          gateway,
+          gateways,
+          tunnel,
+          ..
+        } => Ok(Signed {
+          session: GatewaySession::given(&gateway.address, tunnel.cookie.expose()),
+          gateway: gateway.clone(),
+          gateways: gateways.clone(),
+          trying: None,
+          skipped: Vec::new(),
+          sign_in: SignInUse::Interactive,
+          issued: None,
+        }),
         Request::SignIn(request) => {
           let client = Client::new(&request.target, input.flags.v5, input.caller)?;
           let flow = Flow {
@@ -1212,19 +1216,22 @@ fn credential(answer: &AuthCredential) -> Result<Credential, Failure> {
 #[cfg(test)]
 mod tests {
   use std::io::{Read, Write};
-  use std::net::{TcpListener, TcpStream};
+  use std::net::TcpListener;
   use std::sync::{Condvar, Mutex};
   use std::time::Instant;
 
   use gp_protocol::{
-    AuthPromptKind, DisconnectReason, Extension, PromptAnswer, ServiceState, SessionWarning, VpnState,
+    AuthPromptKind, ClientCertificate, DisconnectReason, Extension, IpPreference, PromptAnswer, SecretBytes,
+    ServiceState, SessionWarning, TunnelOptions, VpnState,
   };
-
+  use gpapi::testing::TlsServer;
   use tokio::sync::mpsc;
 
   use super::*;
   use crate::attempt::fake::{self, Events, FakeTunnel, SharedLog};
   use crate::attempt::{AttemptFlags, Machine, TunnelEnd, TunnelEvent};
+  use crate::vpn_task::VpnTunnel;
+  use crate::vpn_task::openconnect_fake::{Act, FakeHost, FakeOpenconnect, session_from_openconnect};
 
   fn current_thread() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
@@ -1376,17 +1383,36 @@ mod tests {
 
   impl Server {
     fn start(handler: impl Fn(&str, &str) -> Answer + Send + Sync + 'static) -> Self {
+      Self::serving(None, handler)
+    }
+
+    /// A server behind TLS with the certificate of `GATEWAY_PEM`.
+    fn start_tls(handler: impl Fn(&str, &str) -> Answer + Send + Sync + 'static) -> Self {
+      Self::serving(Some(TlsServer::from_pem(GATEWAY_PEM).unwrap()), handler)
+    }
+
+    fn serving(tls: Option<TlsServer>, handler: impl Fn(&str, &str) -> Answer + Send + Sync + 'static) -> Self {
       let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-      let url = format!("http://{}", listener.local_addr().unwrap());
+      let scheme = if tls.is_some() { "https" } else { "http" };
+      let url = format!("{scheme}://{}", listener.local_addr().unwrap());
       let seen = Seen::default();
       let gate = Gate::default();
       let handler: Arc<Handler> = Arc::new(handler);
+      let tls = tls.map(Arc::new);
       let (log, opened) = (Arc::clone(&seen), Arc::clone(&gate));
       thread::spawn(move || {
         for stream in listener.incoming() {
           let Ok(stream) = stream else { return };
-          let (handler, log, opened) = (Arc::clone(&handler), Arc::clone(&log), Arc::clone(&opened));
-          thread::spawn(move || serve(stream, &*handler, &log, &opened));
+          stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+          let (handler, log, opened, tls) = (Arc::clone(&handler), Arc::clone(&log), Arc::clone(&opened), tls.clone());
+          thread::spawn(move || match tls {
+            Some(tls) => {
+              if let Some(stream) = tls.accept(stream) {
+                serve(stream, &*handler, &log, &opened);
+              }
+            }
+            None => serve(stream, &*handler, &log, &opened),
+          });
         }
       });
       Self { url, seen, gate }
@@ -1422,12 +1448,11 @@ mod tests {
   }
 
   fn serve(
-    mut stream: TcpStream,
+    mut stream: impl Read + Write,
     handler: &Handler,
     seen: &Mutex<Vec<(String, String)>>,
     gate: &(Mutex<bool>, Condvar),
   ) {
-    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     let Some((path, form)) = read_request(&mut stream) else {
       return;
     };
@@ -1453,7 +1478,7 @@ mod tests {
     let _ = stream.write_all(response.as_bytes());
   }
 
-  fn read_request(stream: &mut TcpStream) -> Option<(String, String)> {
+  fn read_request(stream: &mut impl Read) -> Option<(String, String)> {
     let mut request = Vec::new();
     let mut buf = [0; 4096];
     loop {
@@ -1495,6 +1520,11 @@ mod tests {
     format!("http://{}", listener.local_addr().unwrap())
   }
 
+  /// The certificate and key the TLS gateway presents, and the
+  /// `pin-sha256:` of that certificate, as `openssl x509 -pubkey | openssl
+  /// pkey -pubin -outform der | openssl dgst -sha256 -binary | base64` gives it.
+  const GATEWAY_PEM: &[u8] = include_bytes!("../../../crates/gpapi/tests/files/badssl.com-client-unencrypted.pem");
+  const GATEWAY_PIN: &str = "pin-sha256:xeS+GfyBMEE1aYu1+ap6mDdfmOfonB1OVUvHYJCHqXY=";
   const PORTAL_PRELOGIN: &str = "<prelogin-response><status>Success</status><region>NL</region>\
     <username-label>Username</username-label><password-label>Password</password-label></prelogin-response>";
   const SAML_URL: &str = "https://idp.example.com/sso?SAMLRequest=SAMLRequest-SENTINEL-0451";
@@ -1581,7 +1611,6 @@ mod tests {
       request: Request::SignIn(Box::new(request)),
       flags: AttemptFlags { v5 },
       caller: Caller { uid: 4242 },
-      legacy: None,
     }
   }
 
@@ -2415,19 +2444,19 @@ mod tests {
     ] {
       target.profile.os = wire;
       let v6 = Client::new(&target, false, caller).unwrap();
-      assert_eq!(v6.client_version(), os.default_client_version());
-      assert!(v6.os_version().is_some());
-      assert_eq!(v6.user_agent(), common::constants::GP_USER_AGENT);
+      assert_eq!(v6.client_version, os.default_client_version());
+      assert!(v6.os_version.is_some());
+      assert_eq!(v6.user_agent, common::constants::GP_USER_AGENT);
       assert_eq!(v6.mode, PreloginBrowserMode::Embedded);
       let v5 = Client::new(&target, true, caller).unwrap();
-      assert_eq!(v5.client_version(), os.default_client_version());
-      assert_eq!(v5.os_version(), None);
+      assert_eq!(v5.client_version, os.default_client_version());
+      assert_eq!(v5.os_version, None);
       assert_eq!(v5.mode, PreloginBrowserMode::Legacy);
     }
     target.profile.client_version = Some("6.2.1-30".to_string());
     target.sso = SsoMode::External;
     let own = Client::new(&target, false, caller).unwrap();
-    assert_eq!(own.client_version(), "6.2.1-30");
+    assert_eq!(own.client_version, "6.2.1-30");
     assert_eq!(own.mode, PreloginBrowserMode::External);
   }
 
@@ -2457,6 +2486,327 @@ mod tests {
       };
       assert_eq!(failure.kind, FailureKind::Network);
       assert_eq!(failure.server.as_deref(), Some(target.server.as_str()));
+    });
+  }
+
+  const CALLER: u32 = 4242;
+  /// What the request carries after `guard::vet_sign_in`: a trusted script
+  /// at its canonical path.
+  const SCRIPT: &str = "/usr/libexec/gpclient/vpnc-script";
+
+  /// A session gw1.example.com issued with `GW-COOKIE` to the client of a
+  /// sign-in with `certificate` and `tunnel`.
+  fn issued_to(certificate: ClientCertificate, tunnel: TunnelOptions) -> (AttemptInput, GatewaySession) {
+    let mut request = fake::request();
+    request.target.client_certificate = Some(certificate);
+    request.target.profile.os_version = Some("Fedora 44".to_string());
+    request.tunnel = tunnel;
+    let session = GatewaySession::of_request(&request, Caller { uid: CALLER }, "gw1.example.com", "GW-COOKIE");
+    (input(request, false), session)
+  }
+
+  #[test]
+  fn a_sign_in_runs_its_tunnel_as_the_caller_with_its_checked_options() {
+    let tunnel = TunnelOptions {
+      mtu: 1300,
+      reconnect_timeout_secs: 120,
+      force_dpd_secs: 30,
+      disable_ipv6: true,
+      no_dtls: true,
+      no_xmlpost: true,
+      local_hostname: Some("laptop".to_string()),
+      vpnc_script: Some(SCRIPT.to_string()),
+      dns_domains: vec!["corp.example.com".to_string()],
+      hip: true,
+      gateway_ip: IpPreference::Ipv6,
+      auto_extend_session: false,
+    };
+    let certificate = ClientCertificate::Pkcs11 {
+      uri: "pkcs11:token=PIV;id=%01".to_string(),
+      pin: Some(Secret::new("4711&x")),
+    };
+    let (input, mut session) = issued_to(certificate, tunnel);
+    session.peer_cert_pin = Some(GATEWAY_PIN.to_string());
+    let spec = session.tunnel_spec(&input).unwrap();
+
+    assert_eq!(spec.gateway, "gw1.example.com");
+    assert_eq!(spec.cookie.expose(), "GW-COOKIE");
+    assert_eq!(
+      spec.vetted.uid, CALLER,
+      "the CSD wrapper and the token run as the caller"
+    );
+    assert_eq!(spec.vetted.csd_wrapper, None);
+    assert_eq!(spec.vetted.vpnc_script.as_deref(), Some(SCRIPT));
+    assert_eq!(
+      spec.vetted.certificate_arg().as_deref(),
+      Some("pkcs11:token=PIV;id=%01?pin-value=4711%26x")
+    );
+    assert_eq!(spec.vetted.sslkey_arg(), None);
+    assert!(spec.key_password.is_none());
+    assert_eq!((spec.mtu, spec.reconnect_timeout, spec.dpd_interval), (1300, 120, 30));
+    assert!(spec.no_dtls && spec.hip && spec.disable_ipv6 && spec.no_xmlpost);
+    assert_eq!(spec.dns_domains, ["corp.example.com"]);
+    assert_eq!(spec.local_hostname.as_deref(), Some("laptop"));
+    assert_eq!(spec.gateway_ip_family, 6);
+    assert_eq!(spec.os.as_deref(), Some("linux"));
+    assert_eq!(spec.os_version.as_deref(), Some("Fedora 44"));
+    assert_eq!(
+      spec.client_version.as_deref(),
+      Some(ClientOs::Linux.default_client_version())
+    );
+    assert_eq!(spec.user_agent.as_deref(), Some(common::constants::GP_USER_AGENT));
+    assert_eq!(spec.peer_cert_pin.as_deref(), Some(GATEWAY_PIN));
+    assert_eq!(spec.host_id, Some(host_utils::derive_uuid(&[])));
+    assert!(!spec.vetted.ignore_tls_errors);
+    assert!(!spec.portal.can_extend);
+    let debug = format!("{spec:?}");
+    assert!(!debug.contains("4711") && !debug.contains("GW-COOKIE"), "{debug}");
+  }
+
+  #[test]
+  fn a_certificate_file_reaches_openconnect_as_a_sealed_memfd() {
+    let certificate = ClientCertificate::File {
+      certificate: SecretBytes::new(b"CERTIFICATE".to_vec()).unwrap(),
+      key: Some(SecretBytes::new(b"KEY".to_vec()).unwrap()),
+      key_password: Some(Secret::new("hunter2-pw")),
+    };
+    let (input, session) = issued_to(certificate, fake::request().tunnel);
+    let spec = session.tunnel_spec(&input).unwrap();
+
+    for (path, contents) in [
+      (spec.vetted.certificate_arg().unwrap(), &b"CERTIFICATE"[..]),
+      (spec.vetted.sslkey_arg().unwrap(), &b"KEY"[..]),
+    ] {
+      assert!(path.starts_with("/proc/self/fd/"), "{path}");
+      let target = std::fs::read_link(&path).unwrap();
+      assert!(
+        target.to_string_lossy().starts_with("/memfd:gp-client-cert"),
+        "{}",
+        target.display()
+      );
+      assert_eq!(std::fs::read(&path).unwrap(), contents);
+    }
+    assert_eq!(spec.key_password.as_ref().map(Secret::expose), Some("hunter2-pw"));
+    assert_eq!(spec.vetted.vpnc_script, None, "openconnect's default script");
+    assert_eq!(spec.reconnect_timeout, 300, "openconnect's default without one");
+  }
+
+  #[test]
+  fn a_v5_connect_runs_its_tunnel_on_its_own_request() {
+    let gateway = WireGateway {
+      name: "GW 1".to_string(),
+      address: "gw1.example.com".to_string(),
+    };
+    let vetted = Vetted {
+      certificate: None,
+      sslkey: None,
+      vpnc_script: None,
+      csd_wrapper: None,
+      uid: CALLER,
+      ignore_tls_errors: false,
+    };
+    let mut spec = TunnelSpec::new("gw1.example.com", Secret::new("authcookie=GIVEN&user=alice"), vetted);
+    spec.os = Some("win".to_string());
+    let connect = AttemptInput {
+      request: Request::GatewayCookie {
+        portal: "vpn.example.com".to_string(),
+        gateway: gateway.clone(),
+        gateways: vec![gateway],
+        tunnel: Box::new(spec),
+      },
+      flags: AttemptFlags { v5: true },
+      caller: Caller { uid: CALLER },
+    };
+    let session = GatewaySession::given("gw1.example.com", "authcookie=GIVEN&user=alice");
+    let spec = session.tunnel_spec(&connect).unwrap();
+    assert_eq!(spec.cookie.expose(), "authcookie=GIVEN&user=alice");
+    assert_eq!(spec.os.as_deref(), Some("win"));
+    assert_eq!(spec.host_id, None);
+
+    let refused = session.tunnel_spec(&input(fake::request(), true)).unwrap_err();
+    assert_eq!(refused.kind, FailureKind::Internal);
+  }
+
+  /// The machine with this sign-in and the tunnel on fake openconnect.
+  struct Joined {
+    rig: Rig,
+    openconnect: Arc<FakeOpenconnect>,
+    host: Arc<FakeHost>,
+  }
+
+  fn joined() -> Joined {
+    let openconnect = Arc::new(FakeOpenconnect::default());
+    let host = Arc::new(FakeHost::new());
+    let tunnel = VpnTunnel::with(Arc::clone(&openconnect) as _, Arc::clone(&host) as _);
+    Joined {
+      rig: Rig {
+        machine: Machine::new(GatewayAuth, tunnel),
+        events: Events::default(),
+        _log: SharedLog::default(),
+      },
+      openconnect,
+      host,
+    }
+  }
+
+  impl Joined {
+    /// The attempt ends as the user's, and its tunnel thread with it.
+    async fn disconnect(&self) {
+      assert!(self.rig.machine.disconnect(DisconnectReason::User).await);
+      self
+        .rig
+        .until("ended by the user", |state| {
+          matches!(
+            state,
+            VpnState::Disconnected {
+              reason: DisconnectReason::User
+            }
+          )
+        })
+        .await;
+      let deadline = Instant::now() + Duration::from_secs(10);
+      while self.rig.machine.busy() {
+        assert!(Instant::now() < deadline, "the tunnel or a logout still runs");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+      }
+    }
+  }
+
+  /// A TLS gateway that issues a session with `cookie` to a login with the
+  /// portal's cookie and answers logouts.
+  fn tls_gateway(cookie: &'static str) -> Server {
+    Server::start_tls(move |path, form| match path {
+      LOGIN if form.contains("portal-userauthcookie=PORTAL-COOKIE") => Answer::Ok(session(cookie)),
+      LOGOUT => Answer::Ok(String::new()),
+      _ => Answer::Refused,
+    })
+  }
+
+  /// The whole path of a protocol 6 `ConnectAuth`: the sign-in against the
+  /// portal and a TLS gateway, the tunnel on fake openconnect with the pin of
+  /// the certificate the login saw and the host ID the sign-in sent, and the
+  /// gateway session logged out by the service only until the first `Up`.
+  #[test]
+  fn a_protocol_6_sign_in_runs_its_tunnel_and_hands_the_session_over_at_the_first_up() {
+    runtime().block_on(async {
+      let gateway = tls_gateway("E2E-COOKIE");
+      let portal = portal(&[&gateway.url]);
+      let joined = joined();
+      let mut request = sign_in(&portal.url, GatewayMode::Ask);
+      request.target.ignore_tls_errors = true;
+      request.tunnel.mtu = 1300;
+      request.tunnel.gateway_ip = IpPreference::Ipv6;
+
+      joined.rig.machine.begin(input(request.clone(), false)).unwrap();
+      joined.rig.connecting_to(&gateway.url).await;
+      let first = joined.openconnect.link(0).await;
+      let spec = joined.openconnect.spec(0);
+      assert_eq!(spec.gateway, gateway.url);
+      assert!(spec.cookie.expose().starts_with("authcookie=E2E-COOKIE&"), "{spec:?}");
+      assert_eq!(spec.peer_cert_pin.as_deref(), Some(GATEWAY_PIN));
+      assert_eq!(spec.host_id, Some(host_utils::derive_uuid(&[])));
+      assert_eq!((spec.vetted.uid, spec.vetted.ignore_tls_errors), (4242, true));
+      assert_eq!(spec.os.as_deref(), Some("linux"));
+      assert!(spec.os_version.is_some(), "the OS version the sign-in sent");
+      assert_eq!(
+        spec.client_version.as_deref(),
+        Some(ClientOs::Linux.default_client_version())
+      );
+      assert_eq!((spec.mtu, spec.gateway_ip_family), (1300, 6));
+      assert!(spec.portal.can_extend);
+
+      joined.disconnect().await;
+      assert!(first.cancelled());
+      let logouts = gateway.requested(LOGOUT, 1).await;
+      assert!(
+        logouts[0].starts_with("authcookie=E2E-COOKIE&"),
+        "a session openconnect never took over is the service's to end: {}",
+        logouts[0]
+      );
+
+      joined.rig.machine.begin(input(request, false)).unwrap();
+      let second = joined.openconnect.link(1).await;
+      second.act(Act::Up(session_from_openconnect("tun0")));
+      let state = joined
+        .rig
+        .until("connected", |state| matches!(state, VpnState::Connected { .. }))
+        .await;
+      let VpnState::Connected { info } = state else {
+        unreachable!();
+      };
+      assert_eq!(info.gateway.address, gateway.url);
+      assert_eq!(info.tunnel.interface, "tun0");
+      assert!(info.session.is_some_and(|session| session.can_extend));
+      assert_eq!(joined.openconnect.spec(1).peer_cert_pin.as_deref(), Some(GATEWAY_PIN));
+
+      joined.disconnect().await;
+      assert!(second.cancelled(), "openconnect ends the session with its logout");
+      assert!(joined.host.noted("revert tun0") >= 1, "{:?}", joined.host.log());
+      tokio::time::sleep(Duration::from_millis(200)).await;
+      assert_eq!(
+        gateway.seen(LOGOUT).len(),
+        1,
+        "openconnect owns the session from its first Up"
+      );
+      assert_eq!(joined.openconnect.built(), 2);
+    });
+  }
+
+  /// The same path for GP Client 1.6.1's `ConnectAuth`, converted at the
+  /// protocol 5 edge.
+  #[test]
+  fn a_protocol_5_sign_in_runs_its_tunnel_on_the_same_path() {
+    runtime().block_on(async {
+      let gateway = tls_gateway("V5-COOKIE");
+      let portal = portal(&[&gateway.url]);
+      let joined = joined();
+      let mut v5_request = crate::compat_v5::tests::v5_request(v5::AuthCredential::Password {
+        username: "alice".to_string(),
+        password: "hunter2-pw".to_string(),
+      });
+      v5_request.server = portal.url.clone();
+      let caller = Caller { uid: 4242 };
+      let vetted = Vetted::connect_auth(&v5_request, caller).unwrap();
+      let (converted, flags) = compat_v5::request(&v5_request, &vetted).unwrap();
+      let attempt = AttemptInput {
+        request: Request::SignIn(Box::new(converted)),
+        flags,
+        caller,
+      };
+
+      joined.rig.machine.begin(attempt).unwrap();
+      joined.rig.connecting_to(&gateway.url).await;
+      let link = joined.openconnect.link(0).await;
+      let spec = joined.openconnect.spec(0);
+      assert!(spec.cookie.expose().starts_with("authcookie=V5-COOKIE&"), "{spec:?}");
+      assert_eq!(spec.peer_cert_pin.as_deref(), Some(GATEWAY_PIN));
+      assert_eq!(spec.host_id, Some(host_utils::derive_uuid(&[])));
+      assert_eq!((spec.vetted.uid, spec.vetted.ignore_tls_errors), (4242, true));
+      assert_eq!(spec.os.as_deref(), Some("mac-intel"));
+      assert_eq!(spec.os_version.as_deref(), Some("14"), "what GP Client 1.6.1 sent");
+      assert_eq!(spec.client_version.as_deref(), Some("6.3.0"));
+      assert_eq!((spec.mtu, spec.reconnect_timeout), (1300, 120));
+      assert!(spec.no_dtls && spec.hip);
+      assert_eq!(spec.dns_domains, ["corp.example.com"]);
+      assert!(
+        gateway.seen(LOGIN)[0].contains("passwd=hunter2-pw"),
+        "the forwarded password"
+      );
+
+      link.act(Act::Up(session_from_openconnect("tun0")));
+      joined
+        .rig
+        .until("connected", |state| matches!(state, VpnState::Connected { .. }))
+        .await;
+      assert!(matches!(
+        compat_v5::state(&joined.rig.machine.current()),
+        v5::VpnState::Connected(_)
+      ));
+
+      joined.disconnect().await;
+      assert!(link.cancelled());
+      tokio::time::sleep(Duration::from_millis(200)).await;
+      assert!(gateway.seen(LOGOUT).is_empty(), "openconnect owns the session");
     });
   }
 }

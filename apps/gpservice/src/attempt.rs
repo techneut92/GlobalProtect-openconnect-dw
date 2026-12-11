@@ -23,8 +23,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::failure;
 use crate::guard::Caller;
-use crate::legacy::LegacyInput;
 use crate::session_runtime::DEFAULT_WARNING_SECS;
+use crate::vpn_task::TunnelSpec;
 
 /// How long the logout of a gateway session that never reached openconnect
 /// may take.
@@ -50,12 +50,13 @@ pub struct AttemptFlags {
 
 pub(crate) enum Request {
   SignIn(Box<ConnectAuthRequest>),
-  /// The v5 `Connect`: the caller signed in to the gateway itself.
+  /// The v5 `Connect`: the caller signed in to the gateway itself, and its
+  /// checked request is what openconnect starts from.
   GatewayCookie {
     portal: String,
     gateway: Gateway,
-    #[allow(dead_code, reason = "the 1.7.0 sign-in and tunnel use it")]
     gateways: Vec<Gateway>,
+    tunnel: Box<TunnelSpec>,
   },
 }
 
@@ -63,11 +64,7 @@ pub(crate) enum Request {
 pub(crate) struct AttemptInput {
   pub request: Request,
   pub flags: AttemptFlags,
-  #[allow(dead_code, reason = "the 1.7.0 sign-in and tunnel use it")]
   pub caller: Caller,
-  /// What the 1.6.1 engine runs on, until the sign-in and the tunnel of
-  /// 1.7.0 replace it.
-  pub legacy: Option<LegacyInput>,
 }
 
 impl AttemptInput {
@@ -241,7 +238,6 @@ pub(crate) trait TunnelRun: Send + Sync {
 pub(crate) enum Unanswered {
   Cancelled,
   /// `AuthRequired` for a v5 attempt, which GUI 1.6.1 cannot answer.
-  #[allow(dead_code, reason = "the 1.7.0 sign-in and tunnel use it")]
   NotForV5,
 }
 
@@ -251,7 +247,6 @@ pub(crate) enum GatewayChoice {
   Auto,
 }
 
-#[allow(dead_code, reason = "the 1.7.0 sign-in and tunnel use it")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AuthAnswer {
   Credential(AuthCredential),
@@ -287,7 +282,6 @@ pub(crate) enum ExtendError {
 enum Asked {
   Mfa,
   Gateway(Vec<String>),
-  #[allow(dead_code, reason = "the 1.7.0 sign-in and tunnel use it")]
   Auth(AuthPrompt),
 }
 
@@ -394,7 +388,6 @@ impl Shared {
 pub(crate) struct Attempt {
   id: u64,
   portal: String,
-  #[allow(dead_code, reason = "the 1.7.0 sign-in and tunnel use it")]
   flags: AttemptFlags,
   token: CancellationToken,
   reason: Mutex<Option<DisconnectReason>>,
@@ -410,14 +403,8 @@ impl Attempt {
     self.id
   }
 
-  #[allow(dead_code, reason = "the 1.7.0 sign-in and tunnel use it")]
-  pub(crate) fn portal(&self) -> &str {
-    &self.portal
-  }
-
   /// Cancelled by a disconnect, which the runner turns into the end of the
   /// attempt; a flow can use it to end blocking work early.
-  #[allow(dead_code, reason = "the 1.7.0 sign-in and tunnel use it")]
   pub(crate) fn token(&self) -> &CancellationToken {
     &self.token
   }
@@ -471,7 +458,6 @@ impl Attempt {
 
   /// Ask for a gateway credential. The state names only the kind of
   /// `prompt`; the prompt itself is read with `PromptDetails`.
-  #[allow(dead_code, reason = "the 1.7.0 sign-in and tunnel use it")]
   pub(crate) async fn ask_auth(
     &self,
     gateway: Gateway,
@@ -1262,37 +1248,28 @@ pub(crate) mod fake {
     pub inputs: Vec<Received>,
   }
 
-  /// The caller of an attempt and what the 1.6.1 engine would run it as.
+  /// The caller of an attempt and what its tunnel would run as.
   #[derive(Debug, Clone, Copy, PartialEq, Eq)]
   pub(crate) struct Received {
     pub caller: u32,
-    /// The uid the checks bound the request to.
+    /// The uid the checks bound the v5 `Connect` to, which openconnect's CSD
+    /// wrapper runs as.
     pub vetted_uid: Option<u32>,
-    /// The CSD uid in the request the tunnel gets.
-    pub csd_uid: Option<u32>,
-    pub ignore_tls_errors: Option<bool>,
+    pub ignore_tls_errors: bool,
   }
 
   impl Received {
     fn of(input: &AttemptInput) -> Self {
-      match (&input.legacy, &input.request) {
-        (Some(LegacyInput::Cookie(request, vetted)), _) => Self {
+      match &input.request {
+        Request::GatewayCookie { tunnel, .. } => Self {
           caller: input.caller.uid,
-          vetted_uid: Some(vetted.uid),
-          csd_uid: Some(request.args().csd_uid()),
-          ignore_tls_errors: Some(vetted.ignore_tls_errors),
+          vetted_uid: Some(tunnel.vetted.uid),
+          ignore_tls_errors: tunnel.vetted.ignore_tls_errors,
         },
-        (None, Request::SignIn(request)) => Self {
+        Request::SignIn(request) => Self {
           caller: input.caller.uid,
           vetted_uid: None,
-          csd_uid: None,
-          ignore_tls_errors: Some(request.target.ignore_tls_errors),
-        },
-        (None, Request::GatewayCookie { .. }) => Self {
-          caller: input.caller.uid,
-          vetted_uid: None,
-          csd_uid: None,
-          ignore_tls_errors: None,
+          ignore_tls_errors: request.target.ignore_tls_errors,
         },
       }
     }
@@ -1621,7 +1598,6 @@ pub(crate) mod fake {
       request: Request::SignIn(Box::new(request())),
       flags: AttemptFlags { v5 },
       caller: Caller { uid: 4242 },
-      legacy: None,
     }
   }
 

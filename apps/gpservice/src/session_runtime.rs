@@ -49,6 +49,11 @@ impl SessionRuntime {
     Self::new(false, None)
   }
 
+  /// The portal allows extending the session.
+  pub(crate) fn can_extend(&self) -> bool {
+    self.can_extend
+  }
+
   /// The session as the tunnel reported it, as `Connected` shows it.
   pub(crate) fn up(&self, reported: Option<SessionInfo>) -> Option<SessionInfo> {
     let info = compose(reported?, self.can_extend);

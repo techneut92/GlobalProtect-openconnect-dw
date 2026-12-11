@@ -14,9 +14,30 @@ use gpapi::gp_params::ClientOs;
 
 use crate::attempt::AttemptFlags;
 use crate::guard::{Credential, Vetted};
+use crate::vpn_task::TunnelSpec;
 
-pub(crate) fn connect_info(portal: String, gateway: &WireGateway, gateways: &[WireGateway]) -> v5::ConnectInfo {
-  v5::ConnectInfo::new(portal, v5_gateway(gateway), gateways.iter().map(v5_gateway).collect())
+/// What openconnect starts from for a v5 `Connect`: the caller's cookie and
+/// the settings of its request, with programs, credentials, the CSD uid and
+/// the TLS policy from `vetted` only. Its cookie comes from a sign-in
+/// elsewhere, so no host ID goes with it.
+pub(crate) fn tunnel_spec(request: &v5::ConnectRequest, vetted: Vetted) -> TunnelSpec {
+  let args = request.args();
+  let mut spec = TunnelSpec::new(request.gateway().server(), Secret::new(args.cookie()), vetted);
+  spec.user_agent = args.user_agent();
+  spec.os = args.openconnect_os();
+  spec.os_version = args.os_version();
+  spec.client_version = args.client_version();
+  spec.key_password = args.key_password().map(Secret::new);
+  spec.hip = args.hip();
+  spec.reconnect_timeout = args.reconnect_timeout();
+  spec.mtu = args.mtu();
+  spec.disable_ipv6 = args.disable_ipv6();
+  spec.no_dtls = args.no_dtls();
+  spec.local_hostname = args.local_hostname();
+  spec.dpd_interval = args.force_dpd();
+  spec.no_xmlpost = args.no_xmlpost();
+  spec.dns_domains = args.dns_domains();
+  spec
 }
 
 pub(crate) fn client_os(os: &v5::ClientOs) -> ClientOs {
@@ -573,5 +594,54 @@ pub(crate) mod tests {
       "The client key file \"/home/alice/key.pem\" is larger than 64 KiB, the most this backend accepts"
     );
     assert!(super::request(&request, &vetted(Some(at_limit()), Some(at_limit()))).is_ok());
+  }
+
+  /// The v5 `Connect`: openconnect starts from the request's cookie and
+  /// settings, with the checked programs and credentials only.
+  #[test]
+  fn a_connect_runs_on_its_request_and_the_checked_programs() {
+    let gateway = v5::Gateway::new("gw".into(), "gw.example.com:4443".into());
+    let info = v5::ConnectInfo::new("vpn.example.com".into(), gateway, vec![]);
+    let request = v5::ConnectRequest::new(info, "authcookie=x".into())
+      .with_vpnc_script("/tmp/script".to_string())
+      .with_csd_wrapper("/tmp/wrapper".to_string())
+      .with_csd_uid(0)
+      .with_certificate("/etc/shadow".to_string())
+      .with_user_agent("PAN GlobalProtect".to_string())
+      .with_os(v5::ClientOs::Windows)
+      .with_os_version("Microsoft Windows 10 Pro, 64-bit".to_string())
+      .with_client_version("6.3.0")
+      .with_key_password("hunter2-pw".to_string())
+      .with_mtu(1300)
+      .with_reconnect_timeout(120)
+      .with_no_dtls(true)
+      .with_force_dpd(30)
+      .with_dns_domains(vec!["corp.example.com".to_string()]);
+    let checked = Vetted {
+      vpnc_script: Some("/bin/sh".to_string()),
+      ignore_tls_errors: false,
+      ..vetted(None, None)
+    };
+    let spec = tunnel_spec(&request, checked);
+    assert_eq!(spec.gateway, "gw.example.com:4443");
+    assert_eq!(spec.cookie.expose(), "authcookie=x");
+    assert_eq!(spec.vetted.vpnc_script.as_deref(), Some("/bin/sh"));
+    assert_eq!(spec.vetted.csd_wrapper, None);
+    assert_eq!(spec.vetted.certificate_arg(), None);
+    assert_eq!(spec.vetted.uid, 4242);
+    assert!(!spec.vetted.ignore_tls_errors);
+    assert_eq!(spec.user_agent.as_deref(), Some("PAN GlobalProtect"));
+    assert_eq!(spec.os.as_deref(), Some("win"));
+    assert_eq!(spec.os_version.as_deref(), Some("Microsoft Windows 10 Pro, 64-bit"));
+    assert_eq!(spec.client_version.as_deref(), Some("6.3.0"));
+    assert_eq!(spec.key_password.as_ref().map(Secret::expose), Some("hunter2-pw"));
+    assert_eq!((spec.mtu, spec.reconnect_timeout, spec.dpd_interval), (1300, 120, 30));
+    assert!(spec.no_dtls && !spec.disable_ipv6 && !spec.hip && !spec.no_xmlpost);
+    assert_eq!(spec.dns_domains, ["corp.example.com"]);
+    assert_eq!(spec.gateway_ip_family, 0);
+    assert_eq!(spec.host_id, None, "the cookie comes from a sign-in elsewhere");
+    assert_eq!(spec.peer_cert_pin, None);
+    assert_eq!(spec.portal, Default::default(), "the service does not extend it");
+    assert!(!format!("{spec:?}").contains("hunter2"), "{spec:?}");
   }
 }
