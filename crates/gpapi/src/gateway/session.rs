@@ -13,7 +13,7 @@ use crate::{
   gateway::login::{GatewayLogin, gateway_login_with_extend_lifetime},
   gp_params::GpParams,
   session::SessionRequestArgs,
-  utils::{normalize_server, parse_gp_response, xml::ElementExt},
+  utils::{normalize_server, parse_gp_response, redact::redact_xml, xml::ElementExt},
 };
 
 const EXTEND_SESSION_MESSAGE: &str = "User Session Extension";
@@ -114,7 +114,7 @@ async fn extend_session_lifetime(ctx: &SessionContext) -> anyhow::Result<()> {
 
 fn validate_extension_login(login: GatewayLogin) -> anyhow::Result<()> {
   match login {
-    GatewayLogin::Cookie(_) => Ok(()),
+    GatewayLogin::Authenticated(_) => Ok(()),
     GatewayLogin::Mfa(_, _) => bail!("Session extension requires an interactive gateway challenge"),
   }
 }
@@ -150,7 +150,10 @@ fn parse_extend_session_status(root: &Element, response: &str) -> anyhow::Result
   match root.attr("status") {
     Some(status) => Ok(status.to_string()),
     None => {
-      warn!("Malformed extend-session response body: {}", response.trim());
+      warn!(
+        "Malformed extend-session response body: {}",
+        redact_xml(response.trim().as_bytes())
+      );
       bail!("Malformed extend session response")
     }
   }

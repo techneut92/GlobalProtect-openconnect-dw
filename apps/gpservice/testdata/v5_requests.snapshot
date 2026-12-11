@@ -1,0 +1,326 @@
+# The protocol 5 requests of gp-protocol 1.7.0's frozen tests/wire_v5.snapshot and
+# tests/wire_v5_variants.snapshot (commit 8f216c3), section names and bodies copied byte for byte.
+# gp-protocol never regenerates either file.
+
+## WsRequest::Connect
+{
+  "Connect": {
+    "info": {
+      "portal": "portal.example.com",
+      "gateway": {
+        "name": "Gateway-1",
+        "address": "vpn.example.com",
+        "priority": 5,
+        "priorityRules": [
+          {
+            "name": "rule",
+            "priority": 1
+          }
+        ]
+      },
+      "gateways": [
+        {
+          "name": "Gateway-1",
+          "address": "vpn.example.com",
+          "priority": 5,
+          "priorityRules": [
+            {
+              "name": "rule",
+              "priority": 1
+            }
+          ]
+        }
+      ]
+    },
+    "args": {
+      "cookie": "authcookie=AUTH",
+      "vpnc_script": "/etc/vpnc-script",
+      "user_agent": "PAN GlobalProtect",
+      "os": "Linux",
+      "os_version": "Linux 6.0",
+      "client_version": "6.0.0",
+      "certificate": "/path/cert.pem",
+      "sslkey": "/path/key.pem",
+      "key_password": "secret",
+      "hip": true,
+      "csd_uid": 1000,
+      "csd_wrapper": "/usr/bin/hipreport.sh",
+      "reconnect_timeout": 300,
+      "mtu": 1400,
+      "disable_ipv6": true,
+      "no_dtls": true,
+      "local_hostname": "host",
+      "force_dpd": 30,
+      "no_xmlpost": true,
+      "allowExtendSession": true,
+      "dns_domains": [
+        "corp.acme.example",
+        "acme.example"
+      ]
+    }
+  }
+}
+
+## WsRequest::Disconnect
+{
+  "Disconnect": null
+}
+
+## WsRequest::UpdateLogLevel
+{
+  "UpdateLogLevel": "debug"
+}
+
+## WsRequest::Probe
+{
+  "Probe": {
+    "server": "vpn.example.com",
+    "asGateway": true,
+    "certificate": "pkcs11:id=%03",
+    "sslkey": null,
+    "keyPassword": null,
+    "ignoreTlsErrors": false,
+    "os": "Linux",
+    "osVersion": "Linux",
+    "userAgent": "PAN GlobalProtect"
+  }
+}
+
+## WsRequest::ConnectAuth
+{
+  "ConnectAuth": {
+    "server": "vpn.example.com",
+    "credential": {
+      "kind": "certOnly"
+    },
+    "asGateway": false,
+    "certificate": "pkcs11:id=%03",
+    "sslkey": null,
+    "keyPassword": null,
+    "ignoreTlsErrors": false,
+    "os": "Linux",
+    "osVersion": "Linux",
+    "userAgent": "PAN GlobalProtect",
+    "args": {
+      "cookie": "authcookie=AUTH",
+      "vpnc_script": "/etc/vpnc-script",
+      "user_agent": "PAN GlobalProtect",
+      "os": "Linux",
+      "os_version": "Linux 6.0",
+      "client_version": "6.0.0",
+      "certificate": "/path/cert.pem",
+      "sslkey": "/path/key.pem",
+      "key_password": "secret",
+      "hip": true,
+      "csd_uid": 1000,
+      "csd_wrapper": "/usr/bin/hipreport.sh",
+      "reconnect_timeout": 300,
+      "mtu": 1400,
+      "disable_ipv6": true,
+      "no_dtls": true,
+      "local_hostname": "host",
+      "force_dpd": 30,
+      "no_xmlpost": true,
+      "allowExtendSession": true,
+      "dns_domains": [
+        "corp.acme.example",
+        "acme.example"
+      ]
+    }
+  }
+}
+
+## WsRequest::Connect(defaults)
+{
+  "Connect": {
+    "info": {
+      "portal": "portal.example.com",
+      "gateway": {
+        "name": "GW-1",
+        "address": "gw1.example.com",
+        "priority": 0,
+        "priorityRules": []
+      },
+      "gateways": []
+    },
+    "args": {
+      "cookie": "authcookie=AUTH",
+      "vpnc_script": null,
+      "user_agent": null,
+      "os": null,
+      "os_version": null,
+      "client_version": null,
+      "certificate": null,
+      "sslkey": null,
+      "key_password": null,
+      "hip": false,
+      "csd_uid": 0,
+      "csd_wrapper": null,
+      "reconnect_timeout": 300,
+      "mtu": 0,
+      "disable_ipv6": false,
+      "no_dtls": false,
+      "local_hostname": null,
+      "force_dpd": 0,
+      "no_xmlpost": false,
+      "allowExtendSession": false
+    }
+  }
+}
+
+## WsRequest::Probe(portal, Windows)
+{
+  "Probe": {
+    "server": "portal.example.com",
+    "asGateway": false,
+    "certificate": null,
+    "sslkey": "/path/key.pem",
+    "keyPassword": "secret",
+    "ignoreTlsErrors": true,
+    "os": "Windows",
+    "osVersion": null,
+    "userAgent": null
+  }
+}
+
+## WsRequest::ConnectAuth(Password, Mac)
+{
+  "ConnectAuth": {
+    "server": "portal.example.com",
+    "credential": {
+      "kind": "password",
+      "username": "alice",
+      "password": "hunter2-pw"
+    },
+    "asGateway": false,
+    "certificate": null,
+    "sslkey": null,
+    "keyPassword": null,
+    "ignoreTlsErrors": true,
+    "os": "Mac",
+    "osVersion": null,
+    "userAgent": null,
+    "args": {
+      "cookie": "",
+      "vpnc_script": null,
+      "user_agent": null,
+      "os": null,
+      "os_version": null,
+      "client_version": null,
+      "certificate": null,
+      "sslkey": null,
+      "key_password": null,
+      "hip": false,
+      "csd_uid": 0,
+      "csd_wrapper": null,
+      "reconnect_timeout": 300,
+      "mtu": 0,
+      "disable_ipv6": false,
+      "no_dtls": false,
+      "local_hostname": null,
+      "force_dpd": 0,
+      "no_xmlpost": false,
+      "allowExtendSession": false
+    }
+  }
+}
+
+## WsRequest::ConnectAuth(Saml)
+{
+  "ConnectAuth": {
+    "server": "portal.example.com",
+    "credential": {
+      "kind": "saml",
+      "username": "alice",
+      "prelogin_cookie": "cookie-ABCDEF",
+      "portal_userauthcookie": null
+    },
+    "asGateway": false,
+    "certificate": null,
+    "sslkey": null,
+    "keyPassword": null,
+    "ignoreTlsErrors": true,
+    "os": "Linux",
+    "osVersion": null,
+    "userAgent": null,
+    "args": {
+      "cookie": "",
+      "vpnc_script": null,
+      "user_agent": null,
+      "os": null,
+      "os_version": null,
+      "client_version": null,
+      "certificate": null,
+      "sslkey": null,
+      "key_password": null,
+      "hip": false,
+      "csd_uid": 0,
+      "csd_wrapper": null,
+      "reconnect_timeout": 300,
+      "mtu": 0,
+      "disable_ipv6": false,
+      "no_dtls": false,
+      "local_hostname": null,
+      "force_dpd": 0,
+      "no_xmlpost": false,
+      "allowExtendSession": false
+    }
+  }
+}
+
+## WsRequest::Probe(decoded without asGateway)
+{
+  "Probe": {
+    "server": "vpn.example.com",
+    "asGateway": true,
+    "certificate": null,
+    "sslkey": null,
+    "keyPassword": null,
+    "ignoreTlsErrors": false,
+    "os": "Linux",
+    "osVersion": null,
+    "userAgent": null
+  }
+}
+
+## WsRequest::ConnectAuth(decoded without asGateway and dns_domains)
+{
+  "ConnectAuth": {
+    "server": "vpn.example.com",
+    "credential": {
+      "kind": "password",
+      "username": "alice",
+      "password": "hunter2-pw"
+    },
+    "asGateway": true,
+    "certificate": null,
+    "sslkey": null,
+    "keyPassword": null,
+    "ignoreTlsErrors": false,
+    "os": "Linux",
+    "osVersion": null,
+    "userAgent": null,
+    "args": {
+      "cookie": "",
+      "vpnc_script": null,
+      "user_agent": null,
+      "os": null,
+      "os_version": null,
+      "client_version": null,
+      "certificate": null,
+      "sslkey": null,
+      "key_password": null,
+      "hip": false,
+      "csd_uid": 0,
+      "csd_wrapper": null,
+      "reconnect_timeout": 300,
+      "mtu": 0,
+      "disable_ipv6": false,
+      "no_dtls": false,
+      "local_hostname": null,
+      "force_dpd": 0,
+      "no_xmlpost": false,
+      "allowExtendSession": false
+    }
+  }
+}

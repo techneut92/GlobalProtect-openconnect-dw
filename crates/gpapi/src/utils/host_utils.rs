@@ -42,13 +42,18 @@ pub fn get_linux_os_string() -> &'static str {
   LINUX_OS_STRING.get_or_init(|| {
     #[cfg(target_os = "linux")]
     {
-      format!("Linux {}", whoami::distro())
+      format!("Linux {}", distro())
     }
     #[cfg(not(target_os = "linux"))]
     {
       format!("Linux {}", DEFAULT_LINUX_DISTRO)
     }
   })
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn distro() -> String {
+  whoami::distro().unwrap_or_else(|_| format!("Unknown {}", whoami::platform()))
 }
 
 /// On Windows, get the OS version, or fallback to default
@@ -74,10 +79,7 @@ pub fn get_windows_os_string() -> &'static str {
   WINDOWS_OS_STRING.get_or_init(|| {
     #[cfg(target_os = "windows")]
     {
-      let edition = os_info::get()
-        .edition()
-        .map(|e| e.to_string())
-        .unwrap_or_else(|| whoami::distro());
+      let edition = os_info::get().edition().map(|e| e.to_string()).unwrap_or_else(distro);
       format!("Microsoft {} , 64-bit", edition)
     }
     #[cfg(not(target_os = "windows"))]

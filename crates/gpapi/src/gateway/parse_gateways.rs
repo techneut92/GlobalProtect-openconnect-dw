@@ -5,7 +5,8 @@ use crate::utils::xml::ElementExt;
 
 use super::{Gateway, PriorityRule};
 
-pub(crate) fn parse_gateways(element: &Element, prefer_internal: bool) -> Option<Vec<Gateway>> {
+/// The gateways of a portal config, and whether they are its internal list.
+pub(crate) fn parse_gateways(element: &Element, prefer_internal: bool) -> Option<(Vec<Gateway>, bool)> {
   let node_gateways = element.descendant("gateways")?;
   let internal_gateway_list = if prefer_internal {
     info!("Try to parse the internal gateways...");
@@ -14,6 +15,7 @@ pub(crate) fn parse_gateways(element: &Element, prefer_internal: bool) -> Option
     None
   };
 
+  let internal = internal_gateway_list.is_some();
   let gateway_list = internal_gateway_list.or_else(|| {
     info!("Try to parse the external gateways...");
     node_gateways.descendant("external").and_then(|n| n.child("list"))
@@ -28,7 +30,7 @@ pub(crate) fn parse_gateways(element: &Element, prefer_internal: bool) -> Option
       let priority = parse_priority(gateway_item);
       let priority_rules = gateway_item
         .child("priority-rule")
-        .map(|n| parse_priority_rules(n))
+        .map(parse_priority_rules)
         .unwrap_or_default();
 
       Gateway {
@@ -40,7 +42,7 @@ pub(crate) fn parse_gateways(element: &Element, prefer_internal: bool) -> Option
     })
     .collect();
 
-  Some(gateways)
+  Some((gateways, internal))
 }
 
 fn parse_priority_rules(element: &Element) -> Vec<PriorityRule> {

@@ -1,0 +1,5 @@
+# Publish jobs that are not set up yet are switched off with `if: false`.
+paths:
+  .github/workflows/**/*.yaml:
+    ignore:
+      - 'constant expression "false" in condition'

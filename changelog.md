@@ -1,5 +1,461 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- **Tunnel details.** The tunnel now reports its interface, the addresses on
+  it, gateway address, MTU, DNS servers, search and split-DNS domains and
+  routes, as the vpnc-script applied them when the tunnel came up. A reconnect
+  keeps them, because the vpnc-script applies nothing new then. Routes are
+  listed in CIDR notation as the vpnc-script gets them: IPv4 networks with
+  their host bits cleared, each route once, and none that openconnect
+  discards. What a gateway sends beyond 16 KiB, or 256 entries in one list, is
+  left out, routes first, and marked as cut. It also reports whether packets
+  take ESP or TLS, and tells each time that changes, such as when ESP comes
+  back after a reconnect or the tunnel falls back to TLS. Traffic counters are
+  sampled on request.
+- **ESP with AES-GCM, and load-balanced gateways.** ESP now also comes up with
+  a gateway whose IPsec crypto profile allows only AES-GCM, which before kept
+  the tunnel on TLS. Its MTU accounts for the GCM padding, so large packets are
+  not dropped. Gateways behind GlobalProtect network load balancing (NLB) are
+  supported.
+- **Why a connection ended.** The tunnel keeps the last error of each
+  attempt, without PINs, also when its own setup failed. The errors of the
+  logout that follows a lost connection no longer replace the one that ended
+  it. A refused gateway certificate is reported with its key hash and the
+  reason: untrusted, expired, not yet valid, issued for another host, or
+  otherwise invalid.
+- **Host ID in the gateway configuration request.** When the host ID the
+  sign-in used is passed to the tunnel, the tunnel sends it as `host-id` when
+  it asks the gateway for its configuration, so a gateway whose HIP or
+  quarantine policy matches on the host ID sees the same one as at the
+  sign-in. The HIP script then also gets it, as `--host-id`. Without a host ID
+  neither is sent.
+- **IPv4 or IPv6 first.** A connection can try the gateway's IPv4 or its IPv6
+  addresses first; the other family stays as the fallback.
+- **Gateway certificate pin.** A tunnel certificate that fails verification is
+  accepted when its public key has the `pin-sha256:` hash of the certificate
+  the sign-in verified. Only a whole SHA-256 hash is taken as a pin.
+- `scripts/cargo-serial` runs cargo under a per-user lock, so only one build
+  runs on the machine at a time.
+- **Browser modes and CAS in the prelogin.** The prelogin can ask for the
+  embedded or the default browser as the official client does, and a CAS
+  sign-in, whose token the browser returns, is accepted. `gpclient` and
+  `gpauth` ask for the default browser they open; the backend still sends the
+  1.6.1 prelogin.
+- **The tunnel trusts the gateway certificate of the sign-in.** `gpclient
+  connect` gives the tunnel the `pin-sha256:` hash of the certificate its
+  gateway login was made over, and the host ID that login sent.
+- **More security products in the Linux HIP report.** Besides Microsoft
+  Defender, the report now lists ClamAV, UFW, SentinelOne and Bitdefender
+  when they are installed. They are read without sudo, from root-owned tools
+  in the system directories, and a tool that does not answer within 5 seconds
+  is left out. The report names the computer's realm or DNS domain instead of
+  `.internal`. `gpclient hip --host-id` repeats the host ID the sign-in sent.
+- `gpapi` builds a client identity from certificate and key bytes, and gives
+  the backend the prelogin's browser policy and SAML binding, the gateway
+  session with its connection type and certificate, the gateway login context
+  and a gateway logout.
+- **Protocol 6 for GP Client 2.0.** The backend now also serves
+  `io.github.techneut92.GPService2`, on the same object as `GPService1`. Both
+  share one connection attempt and one authorisation check, so GP Client 1.6.1
+  keeps working unchanged next to it. Protocol 6 names each prompt, so a late
+  or repeated answer is refused instead of answering the next prompt; only the
+  client that started a connection answers its prompts; each error has its own
+  name under `io.github.techneut92.GPService2.Error`; a disconnect from another
+  client is reported as one; and the state, the tunnel's traffic counters and
+  the vpnc-scripts a request may name can be read without a password prompt.
+  As with protocol 5, the backend serves one user at a time: state changes go
+  only to the programs of the user whose connection it is, and other users,
+  except root, read no connection and no traffic counters. Reading the state,
+  the counters or the vpnc-scripts is not an authorised call, so it does not
+  keep the backend running.
+- **The backend signs in for protocol 6.** A protocol 6 `ConnectAuth` signs
+  in to the portal and its gateways in the backend, with the gateway mode
+  of the request: ask, automatic or a fixed gateway. A gateway is signed in
+  to with the portal's cookie when the portal gave one. When it gave none, or
+  the gateway refuses it, the backend asks for that gateway's own sign-in,
+  whose prompt the client reads with `PromptDetails`, and asks again after a
+  wrong password. In automatic mode the portal's gateways are tried in order:
+  a gateway that cannot be reached, or whose sign-in fails for another reason
+  than a refused cookie, is skipped, and when a tunnel fails before it comes
+  up the next gateway is tried. The connection lists the gateways it skipped
+  and why; when no gateway is left, the failure names each one and why it
+  failed. The portal's and the gateway's MFA codes are asked for, and a code
+  the server then refuses fails as such. A gateway session that is not a
+  tunnel is logged out and refused.
+- **Saved sign-ins.** With "remember sign-in", the portal cookies of a sign-in
+  can be taken once with `TakeIssuedSignIn`, when a gateway accepted them. A
+  saved sign-in logs in to its gateway directly, without the portal: the
+  fixed gateway, or the last one. When that gateway refuses its cookie, or
+  it holds none a gateway can take, the sign-in fails as
+  `savedSignInRejected`; any other failure, such as a refused MFA code, is
+  reported as it is.
+  When it cannot be reached, a fixed gateway fails as a network error and the
+  sign-in stays saved; in ask or automatic mode the portal is asked once for
+  its other gateways.
+- **Session extension.** Where the portal allows it, the session can be
+  extended on the gateway, on request or automatically, and its new end is
+  shown. When the gateway sends no warning before the session ends, the
+  backend warns 10 minutes before. A connection made directly to a gateway,
+  or with a saved sign-in, cannot be extended, because neither asks the
+  portal whether it allows extension. The extension repeats the gateway
+  login with `extend-lifetime`; it does not send the gateway the
+  `agentmessage.esp` notice that `gpclient` sends after an extension.
+- **Client certificates as data.** A protocol 6 sign-in or probe takes the
+  certificate and key as bytes, which reach openconnect in sealed memory and
+  never as a file. A smart-card URI may name only the token and the object;
+  the PIN has its own field.
+- **Protocol 6 `Probe`** reports what the server asks for, with the SAML
+  binding and whether the system browser may be used, or a typed error.
+- **The connection state carries the tunnel details.** Protocol 6 shows in
+  `connected` and `reconnecting` the tunnel details openconnect reports and
+  whether packets take ESP or TLS. They are sent again when packets switch
+  between ESP and TLS and when the tunnel was rebuilt after a drop, and only
+  when they changed; openconnect's own reconnect keeps the details of the
+  tunnel's setup. The traffic counters come from openconnect, with their age.
+- **`SHA256SUMS` on every release.** Each GitHub release carries a
+  `SHA256SUMS` file with the SHA-256 checksum of every package and tarball on
+  it, so a download can be checked with `sha256sum --check --ignore-missing
+  SHA256SUMS`.
+- CI builds and tests every push to a feature branch, also with `cargo fmt`,
+  `clippy` and the workspace tests, which start a D-Bus daemon of their own.
+  The rpm and deb install tests check the installed `gpservice` on such a
+  bus: its version as GP Client 1.6.1 reads it, `--protocol`, both D-Bus
+  interfaces and `--stop-idle`. Nothing is published from these runs. The
+  Nix build also runs on feature branches and when `Cargo.toml` or
+  `Cargo.lock` change. Every CI job gets a read-only token, and its checkout
+  keeps no credentials; only the job that creates a GitHub release, on a tag
+  or a manual run, may write.
+- **Release candidate packages.** A `vX.Y.Z-rc.N` tag builds packages whose
+  version sorts below the release they lead to and above the one before:
+  rpm and deb `1.7.0~rc.1`, Arch `1.7.0rc1` and apk `1.7.0_rc1`. The
+  tarballs and the binary package are named `1.7.0-rc.1`; `gpservice
+  --version` prints the release version and the commit. A tag that is not
+  `vX.Y.Z` or `vX.Y.Z-rc.N` of the version in `Cargo.toml` fails the
+  build. `make` takes a release candidate from `PRERELEASE=rc.N` or a
+  `PRERELEASE` file.
+- **Release candidates are GitHub prereleases.** A `vX.Y.Z-rc.N` tag
+  publishes a GitHub prerelease, never marked as the latest release, with
+  the packages, `SHA256SUMS` and the notes under `[Unreleased]` in this
+  changelog. A tilde in a package's file name becomes a dot, as on GitHub.
+  COPR, OBS, the PPA, the AUR and Docker Hub take final releases only.
+
+### Changed
+
+- **openconnect is built from the GlobalProtect branch of yuezk/openconnect.**
+  The tunnel uses commit `d5094312` of that branch, the base the upstream
+  project uses plus its AES-GCM MTU fix, instead of openconnect's own master
+  branch. The local patches that this branch already carries are gone; the
+  security fixes of 1.6.1 for the HIP and CSD wrapper are kept.
+- **The gateway configuration request now matches the official client.**
+  Every connection now sends `clientgpversion`, with the same value as
+  `app-version`, which 1.6.1 never sent. ESP is offered as AES-256-GCM,
+  AES-128-GCM or AES-128-CBC with SHA-1, where 1.6.1 offered AES-128-CBC or
+  AES-256-CBC with SHA-1, MD5 or SHA-256. A gateway whose IPsec crypto profile
+  allows neither AES-GCM nor AES-128-CBC with SHA-1 may now keep the tunnel on
+  TLS where 1.6.1 used ESP.
+- **Connect failures keep openconnect's reason.** When the tunnel cannot be set
+  up, the error code openconnect gave is passed on instead of a generic
+  failure, so a cookie the gateway no longer accepts can be told apart from an
+  unreachable gateway. A disconnect is reported as a disconnect whatever code
+  it ended the attempt with, and a pause during the setup is never taken for
+  one.
+- **openconnect is always built with GnuTLS and its own JSON parser.** The build
+  fails instead of falling back to OpenSSL or linking a system json-parser.
+- The backend builds on gp-protocol 1.7.0 and speaks to GP Client 1.6.1
+  through its frozen protocol 5 types. A test runs a whole portal connect as
+  GP Client 1.6.1 does and checks that the client shows the same states as
+  with backend 1.6.1. The protocol 5 changes are listed below.
+- `gpapi` now owns its gateway, client OS and session types (`Gateway`,
+  `PriorityRule`, `ClientOs`, `SessionInfo`, `SessionWarning` and
+  `format_duration_secs`) instead of re-exporting them from gp-protocol, and no
+  longer depends on gp-protocol.
+- **TLS errors say what went wrong.** When the TLS connection to a portal or
+  gateway fails, the error now says whether the server's certificate has
+  expired, is not valid yet, was issued by an untrusted authority or for
+  another host, whether the server requires a client certificate or did not
+  accept the configured one, or whether no secure connection could be agreed
+  on. `gpclient` and `gpauth` suggest `--ignore-tls-errors` only when the
+  server's certificate was refused. GP Client 1.6.1 now also shows its client
+  certificate hint when the server's TLS alert says a certificate is
+  required.
+- **Building needs Rust 1.95.** Building from source now needs Rust 1.95 or
+  newer instead of 1.89, as the newest releases of the backend's dependencies
+  require it: sysinfo 0.40 and specta 2.0.0-rc.29 need 1.95.
+- **Sign-ins send what the official client sends.** Every gateway login now
+  also sends `serialno`, `preferred-ip` and `preferred-ipv6`. Gateway logins
+  and the portal configuration request now send the portal cookies with
+  `empty` for one the portal did not give, `SAMLPASS` as the password after a
+  SAML sign-in on Linux, the `portal-userauthcookie` a SAML sign-in returned,
+  and always `token`. When `gpclient connect` takes a gateway from the portal,
+  the login also names that gateway and how it was chosen (`host`, `gw`,
+  `gateway-name`, `internal`, `selection-type`, `connect-method`,
+  `client-ip`), sends the gateway's IPv4 address as `server`, and forwards the
+  password of a password sign-in.
+- **`gpclient` reports the client version of the OS it emulates.** Unless
+  `--client-version` or the portal names a version, `gpclient` reports
+  GlobalProtect 6.3.3-619 for Linux, 6.3.3-650 for Windows and 6.3.3-915 for
+  macOS, as upstream does, instead of 6.3.0-33 for every OS: in its user
+  agent, in the tunnel's configuration request and in the HIP report. The
+  `common` crate has a constant per OS in place of `GP_CLIENT_VERSION`.
+- **SAML answers are checked.** A prelogin that asks for a SAML binding other
+  than REDIRECT or POST is refused, with the binding named. A sign-in whose
+  SAML status is not 1 fails as refused by the identity provider, with that
+  status, instead of as missing sign-in data.
+- **The cookie cache of `gpclient connect` is opt-in and bound to the
+  computer.** The portal cookie is kept only with `--cookie-cache[=PATH]` or
+  `--cookie-file PATH`; 1.6.1 kept it unless `--no-cookie-cache` was given,
+  which is still accepted. The cache records the host ID and the user, is
+  used only with the same host ID and, with `--user`, the same user, and is
+  written only after a gateway accepted the cookie and offered a tunnel. A
+  network error keeps it; a password is never written. A cache written by
+  1.6.1 is not used. The cache's directory must belong to the user running
+  `gpclient` or to root and be writable only by its owner; any other is
+  refused and left as it is. A missing one is created private.
+- **A gateway that offers no tunnel is recognised.** When a gateway login
+  returns a session that is not a tunnel, `gpclient` logs that session out
+  and says so instead of starting openconnect with it. A login answer that
+  is not a usable session, such as one without a user or connection type, is
+  reported as invalid, and a session it issued is logged out. When the
+  program that asked for a gateway login stops waiting after the request went
+  out, the login is still read to the end and a session it issued is logged
+  out.
+- `gpservice --version` names the commit, as `gpservice 1.7.0 (abcdef123)`,
+  and `gpservice --protocol` prints `5 6`.
+- `gpservice --stop-idle` exits with 0 when no backend is left running, 3 when
+  the running one has a connection and was left alone, and 1 on any other
+  error. Before, it always exited with 0.
+- **Protocol 5 changes.** `ConnectAuth` refuses a certificate-only sign-in
+  (`CertOnly`), which no released GP Client sends. It also refuses a client
+  certificate or key file larger than 64 KiB, where 1.6.1 took up to 1 MiB;
+  the error names the file and the limit, and GP Client 1.6.1 shows it.
+  `SelectGateway` with a gateway that was not offered is refused and the
+  gateway list stays, where 1.6.1 ended the sign-in. During a connect the
+  state passes through `connecting` after each answered prompt, and
+  `connecting` no longer lists the portal's gateways. A disconnect during the
+  sign-in now passes through `disconnecting` as well. A `Connect` or
+  `ConnectAuth` sent while the previous connection is still being torn down
+  is answered once the teardown has ended, and the new connection starts then.
+- **The official client version by default.** A backend sign-in that names
+  no client version reports the version of the official client of its OS,
+  as `gpclient` does, for GP Client 1.6.1 too.
+- **Protocol 5 sign-ins use the same sign-in as protocol 6.** GP Client
+  1.6.1 sees the same states as before; a gateway that refuses the portal's
+  cookie still ends its sign-in, as protocol 5 has no prompt for the
+  gateway's own sign-in. The gateway login now sends what the official
+  client sends: it names the gateway and reports the choice as automatic
+  (`selection-type=auto`), also for a gateway picked from the list, sends
+  the gateway's IPv4 address as `server`, and carries the password of a
+  password sign-in to the portal, for a gateway that asks for it again. A
+  smart-card error in the portal's prelogin now ends the sign-in, where
+  1.6.1 went on without the portal's region.
+- **A dropped tunnel is rebuilt with backoff for up to 10 minutes.** When a
+  tunnel that was up loses the gateway, openconnect first reconnects in place
+  for the connection's reconnect timeout, 300 seconds unless the connection
+  sets another, and the state stays `connected` meanwhile, as in 1.6.1. When
+  that fails, the backend rebuilds the tunnel after a random wait of up to 2
+  seconds, doubling up to a minute, for 10 more minutes, where 1.6.1 gave up
+  after 10 quick tries. Before each try it checks that the gateway answers
+  on the port of its address, where 1.6.1 always tried port 443. Protocol 6
+  shows each try and when the backend gives up. A tunnel that never came up
+  is not tried again: the connection fails with openconnect's reason.
+- **A session the gateway ended is not tried again.** When the gateway no
+  longer accepts the session, the connection ends at once, where 1.6.1 tried
+  10 more times. A removed smart card also ends it during the waits between
+  tries.
+- **The tunnel takes the gateway certificate and the host ID of the
+  sign-in.** After the backend's own sign-in, also one GP Client 1.6.1 asked
+  for with `ConnectAuth`, the tunnel accepts the gateway certificate that
+  sign-in's gateway login verified, by its `pin-sha256:` hash, and sends the
+  host ID, OS version and client version that sign-in used. A `Connect` with
+  a cookie from a sign-in elsewhere sends no host ID. A protocol 6
+  connection tries the gateway's IPv4 or IPv6 address first, as its request
+  asks.
+- **After a resume the route to the gateway openconnect used is kept.** The
+  backend pins the route to the address the tunnel connected to, where 1.6.1
+  used the first address of the gateway's name.
+- **A new tunnel waits for the previous one.** openconnect starts only once
+  the previous tunnel has ended, so two never share the tunnel device, its
+  routes or its DNS settings. When the previous tunnel takes longer than 10
+  seconds, the new connection fails.
+- **Every package stops an idle backend after an install or upgrade.** The
+  backend still exits after a minute without use, and D-Bus starts the
+  installed version on the next call. Now the rpm also stops an idle backend
+  right after an install or upgrade, in `%posttrans`, so a `dnf` upgrade takes
+  effect at the next connection without `sudo gpservice --stop-idle` or a
+  reboot. The Arch and Alpine packages now also do this after a first
+  install, such as a switch from another package of this backend. A backend
+  with a VPN connection up keeps running and the install still succeeds; once
+  the connection ends, the backend exits within a minute and the next
+  connection starts the new version. On rpm-ostree there is no system bus
+  while the new deployment is put together, so there the reboot into it
+  starts the new version.
+- **The AUR packages are `globalprotect-openconnect-dw` and
+  `globalprotect-openconnect-dw-git`.** The first builds the release tag, the
+  second the newest commit on `main`; they replace this repository's
+  `globalprotect-openconnect-git` PKGBUILD. Both provide `gpclient`,
+  `gpservice` and `gpauth`, conflict with upstream's
+  `globalprotect-openconnect` and with each other, and build with Arch's
+  compiler flags, without LTO and stripping, which the bundled C libraries
+  need. Their install script only stops an idle backend.
+- **The Nix package's `gpclient.desktop` no longer claims
+  `globalprotectcallback:` links.** GP Client registers that scheme for
+  itself when it opens a browser sign-in. For `gpclient connect --browser`,
+  make `gpclient` the handler with `xdg-mime default gpclient.desktop
+  x-scheme-handler/globalprotectcallback`, or use `--browser remote` and paste
+  the link into the terminal. The other packages do not install
+  `gpclient.desktop`.
+- `make rpm` and `make srpm` build in `.build/rpmbuild` instead of
+  `~/rpmbuild`, which they deleted first, and the rpm's `BuildRequires` names
+  the Rust version the build needs.
+- **The release packages are built with Rust 1.95 or newer.** The rpm is now
+  built on Fedora 44 with Fedora's Rust and needs glibc 2.42 or newer, as in
+  Fedora 43 and newer; on Enterprise Linux 10, whose glibc is older, install
+  the COPR build. The apk is built on Alpine 3.24 and installs on Alpine 3.24
+  and newer. The deb, Arch and binary packages are built on the same distros
+  as before, with the Rust of `rust-toolchain.toml`. The rpm's
+  `BuildRequires` and the deb's `Build-Depends` take the Rust version from
+  the workspace's `rust-version`; a `RUST_VERSION` variable in the
+  environment no longer lowers it.
+- **The packages name their licences as SPDX identifiers:** `GPL-3.0-only`
+  for the backend, `MIT` for gpapi and libxml2, `LGPL-2.1-only` for
+  OpenConnect and `GPL-2.0-or-later` for the vpnc-script, instead of `GPL3`
+  or `GPL-3.0`.
+- The GitHub release notes and the Debian changelog of the OBS package are
+  taken from a version's section of this changelog under a `## [1.7.0] -
+  <date>` header as well as under the older `## 1.6.1 - <date>`.
+
+### Removed
+
+- `gpapi::service`, which re-exported the wire types and held the unused
+  `LaunchGuiRequest` and `UpdateGuiRequest`.
+- **`gpclient disconnect` no longer signals the backend.** It looked for a
+  backend lock file that is never written; it now stops only a running
+  `gpclient connect`. `gpapi::utils::lock_file` and the
+  `GP_SERVICE_LOCK_FILE` constant are gone with it.
+- **`gpclient connect --hidpi`, `--clean` and `--default-browser`.** They
+  belonged to a sign-in window `gpauth` no longer has, and `gpauth` refused
+  them, so a sign-in with any of them failed. `--browser default` replaces
+  `--default-browser`. The `webview-auth` feature of `gpclient` and `gpapi`
+  is gone with them, so a build with default features also refuses a portal
+  that does not allow sign-in in the system browser, as packaged builds did.
+- **The NetworkManager pre-down hook.** Packages no longer ship
+  `gpclient.down`, and `make install` removes a leftover copy. It ran
+  `gpclient disconnect --wait 3` before any network interface went down, also
+  one the VPN did not use: each one went down 3 seconds late, and a running
+  `gpclient connect` was stopped. Connections of the backend were never
+  affected.
+- The Nix package no longer depends on WebKitGTK, GTK 3, libsoup or
+  libappindicator, which nothing in it uses.
+- The `webview-auth` feature of the `auth` crate and the `tauri` feature of
+  `gpapi`, which nothing builds any more, and with them Tauri, WebKitGTK and
+  GTK in `Cargo.lock`. The DevContainer no longer installs the WebKitGTK,
+  appindicator, librsvg and libxdo packages.
+
+### Fixed
+
+- **`gpclient connect` no longer makes the directory of its cookie cache
+  private.** With a cache path such as `--cookie-file /tmp/cookie.json`,
+  1.6.1 run as root changed that directory to mode 0700, so `/tmp` was closed
+  to every other user. An existing directory is now left as it is.
+- **ESP leaves by the same network as the TLS connection.** With more than one
+  uplink, such as Wi-Fi and Ethernet, ESP packets were sometimes sent from
+  another address than the HTTPS connection, the gateway dropped them and the
+  tunnel fell back to TLS. They are now sent from the HTTPS connection's
+  address, unless that address is gone.
+- **A disconnect during a reconnect is no longer lost.** A disconnect that
+  arrives before the tunnel's command channel exists now ends the attempt as
+  it starts, and every later attempt of that connection. Disconnect, pause
+  and statistics requests reach only the connection they are meant for. A
+  repeated disconnect, or a pause after a disconnect such as on a resume
+  from sleep, no longer cuts short the logout of the first.
+- **The logout no longer waits for a gateway that does not answer.** It is
+  given up after 5 seconds, both on a disconnect and when a lost connection
+  ends the session. Before, the tunnel and its routes stayed up for up to
+  about 2 minutes, until the network gave up.
+- **A disconnect or pause no longer waits for a TLS handshake.** When a
+  gateway, or a middlebox in front of it, took the connection but never
+  answered the TLS handshake, a disconnect or a resume from sleep took effect
+  only after 40 seconds, also while the tunnel reconnected with its routes
+  up. Both now take effect at once. Such a handshake is still given up after
+  40 seconds, or when the 5 seconds of the logout run out.
+- **A failed TLS renegotiation no longer closes a file of the backend.** When
+  a gateway asked for a TLS renegotiation and then refused it or stopped
+  answering, the tunnel closed the connection's socket twice. The second
+  close could hit a file that another part of the backend had opened in
+  between.
+- **A connect that fails early no longer closes a file of the backend.** A
+  connect that failed before openconnect's command pipe existed, such as one
+  whose HIP wrapper could not be set up, closed the backend's standard input,
+  a descriptor that another connection could be using by then.
+- **A HIP wrapper that cannot start no longer risks a hung tunnel.** When the
+  wrapper failed to start, its forked process logged the error through the
+  backend's logger and could wait forever for a lock that another thread held
+  at that moment. The connection then hung with it, and a disconnect could not
+  end it. That process now writes to its own error output.
+- **Smart-card errors say what went wrong.** A smart-card sign-in that fails
+  now says whether the PIN was incorrect, locked or rejected, whether the card
+  was removed, or whether it could not be read, instead of a generic login
+  failure. `gpclient` and the backend no longer try a PIN the card refused a
+  second time in the same connect; cards lock after a few wrong PINs. The
+  error for a missing PIN names `gpclient`'s `--key-password` option. When no
+  smart-card module could be loaded, the next sign-in tries again, so a
+  module installed after the backend started works without restarting it.
+  The module stays loaded while the backend runs, as the tunnel uses it too.
+- **HIP reports during a `gpclient connect` session.** `gpclient hip`, which
+  the HIP wrapper runs while the tunnel is up, no longer refuses to start
+  because `gpclient connect` is running.
+- **A disconnect during the sign-in ends it.** A disconnect during the
+  prelogin, the portal configuration, an MFA prompt, the gateway choice or the
+  gateway login now ends the connection within a second, on both protocols.
+  A gateway session issued after the disconnect, or for a tunnel that failed
+  before it came up, is logged out.
+- **The vpnc-script removes every route to the gateway.** A connection adds a
+  host route to the gateway through each route that matches its address, such
+  as over both Wi-Fi and Ethernet, but the disconnect removed only one of
+  them; the others stayed until the network changed. It now removes them all,
+  as upstream does.
+- **The packages carry the licence texts.** The rpm, Arch, AUR, apk and
+  binary packages install the licences of the backend, gpapi, OpenConnect and
+  libxml2 in `/usr/share/licenses/<package>`, and the deb names them in its
+  `copyright` file. Before, those packages shipped none of them, although
+  the MIT licences of gpapi and libxml2 ask for their notice with every copy.
+- **A release made again keeps its tag.** When the release job ran again for
+  a tag, it deleted the tag with the old release, and the new release
+  created it again on the newest commit of `main`, so the tag could name
+  another commit than the one built. The tag now stays, and a release is
+  only made for a tag that exists.
+- **The APKBUILD build-depends on `linux-headers`,** which OpenConnect needs.
+  It built only where they were installed already.
+
+### Security
+
+- **libxml2 2.15.4.** Where libxml2 is linked into the backend, in the
+  packages on the GitHub release page and the Alpine package, it is now
+  2.15.4 instead of 2.9.9 from 2019, with the security fixes of every release
+  in between.
+- **Dependencies with published advisories are updated.** Every Rust
+  dependency is on its newest release, which fixes the advisories that
+  affected 1.6.1 in rustls and rustls-webpki (TLS), h2, serde_json, url,
+  webbrowser and cryptoki (smart cards).
+- **Sign-in secrets are masked in the logs.** Portal and gateway answers are
+  logged with every cookie, token, password, key, SAML message and user name
+  replaced and the queries of URLs masked; an answer that is not one XML
+  document is left out. `gpclient`, `gpauth` and the backend mask the values
+  of `authcookie`, `portal-userauthcookie`, `portal-prelogonuserauthcookie`,
+  `prelogin-cookie`, `token`, `user` and `passwd` in every log line, also in
+  openconnect's dump of the gateway configuration, and `gpclient` and `gpauth`
+  mask a smart-card PIN too. SAML sign-in data is logged by length only.
+- **Error details are masked as the logs are.** The error details the
+  backend sends now mask user names as well, with the same rule as its logs.
+  The logs now also mask `password`, `inputStr`, a smart-card PIN and quoted
+  values.
+- **`GpParams` prints no secrets.** Its debug output showed the key password,
+  the MFA answer and a PIN in the certificate URI; it now shows only whether
+  the password and the MFA answer are set, and masks the PIN.
+
 ## 1.6.1 - 2026-12-04
 
 ### Security

@@ -2,21 +2,27 @@ use std::{
   borrow::Cow,
   cell::RefCell,
   fs,
+  path::PathBuf,
   sync::{Arc, Mutex},
 };
 
 use anyhow::{Context, bail};
 use clap::Args;
-use common::constants::{GP_CLIENT_VERSION, GP_USER_AGENT};
+use common::constants::GP_USER_AGENT;
 use gpapi::{
   auth::SamlAuthResult,
   clap::{ToVerboseArg, args::Os},
   cookie_store,
-  credential::{Credential, PasswordCredential},
-  error::PortalError,
-  gateway::{GatewayLogin, SessionExtensionAuth, gateway_login},
+  credential::{AuthCookieCredential, Credential, PasswordCredential},
+  error::{NonTunnelGateway, PortalError, ProtocolError, TokenError},
+  gateway::{
+    GatewayAuthentication, GatewayLogin, GatewayLoginContext, GatewaySelection, SessionExtensionAuth, gateway_login,
+    gateway_logout,
+  },
   gp_params::{ClientOs, GpParams},
-  portal::{PortalConfig, PortalConfigResult, Prelogin, StandardPrelogin, prelogin, retrieve_config},
+  portal::{
+    PortalConfig, PortalConfigResult, Prelogin, PreloginBrowserMode, StandardPrelogin, prelogin, retrieve_config,
+  },
   process::{
     auth_launcher::SamlAuthLauncher,
     users::{get_non_root_user, get_user_by_name},
@@ -35,7 +41,7 @@ use crate::{
 };
 
 struct GatewayLoginSession {
-  cookie: String,
+  authentication: GatewayAuthentication,
   extension_auth: SessionExtensionAuth,
 }
 
@@ -58,11 +64,27 @@ pub(crate) struct ConnectArgs {
 
   #[arg(
     long,
-    help = "Path to the portal-cookie cache file. Defaults to $HOME/.config/gpclient/cookie.json"
+    value_name = "PATH",
+    help = "Read and write the portal cookie cache, optionally specify the cache file path. Defaults to $HOME/.config/gpclient/cookie.json",
+    default_missing_value = "",
+    num_args = 0..=1,
+    require_equals = true
+  )]
+  cookie_cache: Option<String>,
+
+  #[arg(
+    long,
+    value_name = "PATH",
+    conflicts_with = "cookie_cache",
+    help = "Read and write the portal cookie cache at this path"
   )]
   cookie_file: Option<String>,
 
-  #[arg(long, help = "Do not read or write the portal-cookie cache")]
+  #[arg(
+    long,
+    hide = true,
+    help = "Deprecated: the portal cookie cache is off unless `--cookie-cache` is given"
+  )]
   no_cookie_cache: bool,
 
   #[arg(long, short, help = "The VPNC script to use", required_if_eq("script_tun", "true"))]
@@ -152,18 +174,6 @@ pub(crate) struct ConnectArgs {
   )]
   no_xmlpost: bool,
 
-  #[cfg(feature = "webview-auth")]
-  #[arg(long, help = "The HiDPI mode, useful for high-resolution screens")]
-  hidpi: bool,
-
-  #[cfg(feature = "webview-auth")]
-  #[arg(long, help = "Do not reuse the remembered authentication cookie")]
-  clean: bool,
-
-  #[cfg(feature = "webview-auth")]
-  #[arg(long, help = "Deprecated: Use the `--browser` option instead")]
-  default_browser: bool,
-
   #[arg(
     long,
     help = "Use external browser authentication. With no value, auto-select Chrome, Firefox, then system default.\nUse `default` for the system default browser, `remote` for headless servers,\nor the path to the browser executable.",
@@ -194,6 +204,20 @@ impl ConnectArgs {
       Os::Mac => host_utils::get_macos_os_string(),
     }
   }
+
+  /// The portal cookie cache, which is off unless asked for and never mixes
+  /// with a cookie read from standard input.
+  fn cookie_cache_path(&self) -> Option<PathBuf> {
+    if self.no_cookie_cache || self.cookie_on_stdin {
+      return None;
+    }
+    let custom = match (self.cookie_cache.as_deref(), self.cookie_file.as_deref()) {
+      (Some(""), None) => None,
+      (Some(path), None) | (None, Some(path)) => Some(path),
+      _ => return None,
+    };
+    Some(cookie_store::cookie_path(custom))
+  }
 }
 
 pub(crate) struct ConnectHandler<'a> {
@@ -219,7 +243,11 @@ impl<'a> ConnectHandler<'a> {
     if let Some(user_agent) = self.args.user_agent.as_deref() {
       Cow::Borrowed(user_agent)
     } else {
-      let client_version = self.args.client_version.as_deref().unwrap_or(GP_CLIENT_VERSION);
+      let client_version = self
+        .args
+        .client_version
+        .as_deref()
+        .unwrap_or_else(|| ClientOs::from(&self.args.os).default_client_version());
       Cow::Owned(format!(
         "{}/{} ({})",
         GP_USER_AGENT,
@@ -238,7 +266,9 @@ impl<'a> ConnectHandler<'a> {
       .ignore_tls_errors(self.shared_args.ignore_tls_errors)
       .certificate(self.args.certificate.clone())
       .sslkey(self.args.sslkey.clone())
-      .key_password(self.latest_key_password.borrow().clone());
+      .key_password(self.latest_key_password.borrow().clone())
+      // gpauth finishes every SAML sign-in in the system browser.
+      .prelogin_browser_mode(PreloginBrowserMode::External);
 
     if let Some(local_hostname) = self.args.local_hostname.as_deref() {
       builder.computer(local_hostname);
@@ -248,11 +278,6 @@ impl<'a> ConnectHandler<'a> {
   }
 
   pub(crate) async fn handle(&self) -> anyhow::Result<()> {
-    #[cfg(feature = "webview-auth")]
-    if self.args.default_browser && self.args.browser.is_some() {
-      bail!("Cannot use `--default-browser` and `--browser` options at the same time");
-    }
-
     // Warn if deprecated options are used and will be removed in the future
     if self.args.csd_user.is_some() {
       warn!(
@@ -263,6 +288,12 @@ impl<'a> ConnectHandler<'a> {
     if self.args.csd_wrapper.is_some() {
       warn!(
         "The '--csd-wrapper' option is deprecated and will be removed in future releases, please use the '--hip' option instead"
+      );
+    }
+
+    if self.args.no_cookie_cache {
+      warn!(
+        "The '--no-cookie-cache' option is deprecated: the portal cookie cache is off unless '--cookie-cache' is given"
       );
     }
 
@@ -304,14 +335,11 @@ impl<'a> ConnectHandler<'a> {
     if as_gateway {
       info!("Treating the server as a gateway");
       return self
-        .connect_gateway_with_prelogin(server, server, self.args.client_version.as_deref(), false)
+        .connect_gateway_with_prelogin(server, server, self.args.client_version.as_deref(), false, None)
         .await;
     }
 
-    if !self.args.no_cookie_cache
-      && !self.args.cookie_on_stdin
-      && let Some(result) = self.try_cached_cookie(server).await
-    {
+    if let Some(result) = self.try_cached_cookie(server).await {
       return result;
     }
 
@@ -320,10 +348,10 @@ impl<'a> ConnectHandler<'a> {
     };
 
     warn!("Failed to connect portal with prelogin: {}", err);
-    if err.root_cause().downcast_ref::<PortalError>().is_some() {
+    if may_fall_back(&err) && err.root_cause().downcast_ref::<PortalError>().is_some() {
       info!("Trying the gateway authentication workflow...");
       self
-        .connect_gateway_with_prelogin(server, server, self.args.client_version.as_deref(), false)
+        .connect_gateway_with_prelogin(server, server, self.args.client_version.as_deref(), false, None)
         .await?;
 
       eprintln!("\nNOTE: the server may be a gateway, not a portal.");
@@ -336,49 +364,123 @@ impl<'a> ConnectHandler<'a> {
   }
 
   /// Try to connect straight to the last-used gateway with the cached portal
-  /// cookie, skipping prelogin + SAML entirely. Returns `None` (falling back to
-  /// the normal flow) if there is no usable cache or the gateway rejects it.
+  /// cookie, skipping prelogin and SAML. `None` falls back to the normal flow:
+  /// no usable cache, a rejected cookie (the cache is cleared), or a gateway
+  /// that offers no tunnel. A request that got no answer keeps the cache.
   async fn try_cached_cookie(&self, server: &str) -> Option<anyhow::Result<()>> {
-    let path = cookie_store::cookie_path(self.args.cookie_file.as_deref());
-    let stored = cookie_store::load(&path, server)?;
+    let path = self.args.cookie_cache_path()?;
+    let mut gp_params = self.build_gp_params();
+    gp_params.set_is_gateway(true);
+    let stored = cookie_store::load(&path, server, gp_params.host_id(), self.args.user.as_deref())?;
+    if !stored.auth_cookie.can_authenticate_gateway() {
+      cookie_store::clear(&path);
+      return None;
+    }
     info!(
-      "Using cached portal cookie for {} (saved_at={}, gateway={})",
-      stored.server, stored.saved_at, stored.last_gateway
+      "Using cached portal cookie (saved_at={}, gateway={})",
+      stored.saved_at, stored.last_gateway
     );
 
     let cred: Credential = (&stored.auth_cookie).into();
-    let mut gp_params = self.build_gp_params();
-    gp_params.set_is_gateway(true);
-
-    let login_session = match self.login_gateway(&stored.last_gateway, &cred, &gp_params).await {
+    let login_session = match self.login_gateway(&stored.last_gateway, &cred, &gp_params, None).await {
       Ok(s) => s,
+      Err(err) if is_network_error(&err) => {
+        warn!("Cached gateway authentication request failed: {}", err);
+        return Some(Err(err));
+      }
+      Err(err) if err.is::<NonTunnelGateway>() => {
+        info!("Cached non-tunnel login requires fresh portal discovery");
+        return None;
+      }
+      Err(err) if !may_fall_back(&err) => return Some(Err(err)),
       Err(err) => {
-        warn!(
-          "Cached cookie rejected by gateway {}: {}. Clearing cache and falling back to SAML.",
-          stored.last_gateway, err
-        );
+        warn!("Cached gateway authentication failed: {}", err);
         cookie_store::clear(&path);
         return None;
       }
     };
 
+    let cookie = login_session.authentication.cookie().to_owned();
     let result = self
       .connect_gateway(
         server,
         &stored.last_gateway,
-        &login_session.cookie,
+        login_session,
         self.args.client_version.as_deref(),
         false,
-        login_session.extension_auth,
       )
       .await;
 
     match result {
       Err(err) if !err.is::<TunnelCertRefused>() => {
-        warn!("Gateway connect failed after cached-cookie login: {}", err);
+        warn!("Cached gateway connection failed: {}", err);
+        self.logout_gateway(&stored.last_gateway, &cookie, &gp_params).await;
         None
       }
       result => Some(result),
+    }
+  }
+
+  /// The cached portal cookie as the credential of a fresh portal config,
+  /// which finds the gateways again without signing in.
+  fn cached_portal_credential(&self, portal: &str, host_id: &str) -> Option<Credential> {
+    let path = self.args.cookie_cache_path()?;
+    let stored = cookie_store::load(&path, portal, host_id, self.args.user.as_deref())?;
+    if !stored.auth_cookie.can_authenticate_gateway() {
+      cookie_store::clear(&path);
+      return None;
+    }
+    info!("Using cached credential for fresh portal discovery");
+    Some((&stored.auth_cookie).into())
+  }
+
+  fn clear_cookie_cache(&self) {
+    if let Some(path) = self.args.cookie_cache_path() {
+      cookie_store::clear(&path);
+    }
+  }
+
+  /// Saved only once a gateway accepted the cookies and offered a tunnel.
+  fn save_cookie_cache(&self, portal: &str, gateway: &str, auth_cookie: &AuthCookieCredential, host_id: &str) {
+    let Some(path) = self.args.cookie_cache_path() else {
+      return;
+    };
+    if !auth_cookie.can_authenticate_gateway() {
+      return;
+    }
+
+    let stored = cookie_store::StoredCookie::new(
+      portal.to_string(),
+      auth_cookie.username().to_string(),
+      host_id.to_string(),
+      gateway.to_string(),
+      auth_cookie.clone(),
+    );
+    match cookie_store::save(&path, &stored) {
+      Ok(()) => info!("Saved portal cookie cache to {}", path.display()),
+      Err(e) => warn!("Failed to save cookie cache to {}: {}", path.display(), e),
+    }
+  }
+
+  async fn discover_with_cached_credential(
+    &self,
+    portal: &str,
+    gp_params: &GpParams,
+  ) -> anyhow::Result<Option<PortalConfig>> {
+    let Some(cred) = self.cached_portal_credential(portal, gp_params.host_id()) else {
+      return Ok(None);
+    };
+    match self.retrieve_portal_config(portal, &cred, gp_params).await {
+      Ok(config) => Ok(Some(config)),
+      Err(err) if is_network_error(&err) => {
+        warn!("Cached portal authentication request failed: {}", err);
+        Err(err)
+      }
+      Err(err) => {
+        warn!("Cached portal authentication failed: {}", err);
+        self.clear_cookie_cache();
+        Ok(None)
+      }
     }
   }
 
@@ -387,15 +489,25 @@ impl<'a> ConnectHandler<'a> {
 
     let prelogin = prelogin(portal, &gp_params).await?;
 
-    let cred = self.obtain_credential(&prelogin, portal).await?;
-    let mut portal_config = self.retrieve_portal_config(portal, &cred, &gp_params).await?;
+    let mut portal_config = match self.discover_with_cached_credential(portal, &gp_params).await? {
+      Some(config) => config,
+      None => {
+        let cred = self.obtain_credential(&prelogin, portal).await?;
+        self.retrieve_portal_config(portal, &cred, &gp_params).await?
+      }
+    };
 
+    let selection = if self.args.gateway.is_some() {
+      GatewaySelection::Manual
+    } else {
+      portal_config.sort_gateways(prelogin.region());
+      GatewaySelection::Auto
+    };
     let selected_gateway = match &self.args.gateway {
       Some(gateway) => portal_config
         .find_gateway(gateway)
         .ok_or_else(|| anyhow::anyhow!("Cannot find gateway specified: {}", gateway))?,
       None => {
-        portal_config.sort_gateways(prelogin.region());
         let gateways = portal_config.gateways();
 
         if gateways.len() > 1 {
@@ -412,48 +524,34 @@ impl<'a> ConnectHandler<'a> {
     };
 
     let gateway = selected_gateway.server();
-    let cred: Credential = portal_config.auth_cookie().into();
-
-    if !self.args.no_cookie_cache {
-      let path = cookie_store::cookie_path(self.args.cookie_file.as_deref());
-      let stored = cookie_store::StoredCookie::new(
-        portal.to_string(),
-        cred.username().to_string(),
-        gateway.to_string(),
-        portal_config.auth_cookie().clone(),
-      );
-      match cookie_store::save(&path, &stored) {
-        Ok(()) => info!("Saved portal cookie cache to {}", path.display()),
-        Err(e) => warn!("Failed to save cookie cache to {}: {}", path.display(), e),
-      }
-    }
-
-    let login_session = match self.login_gateway(gateway, &cred, &gp_params).await {
-      Ok(login_session) => login_session,
-      Err(err) => {
-        info!("Gateway login failed: {}", err);
-        let client_version = self.args.client_version.as_deref().or_else(|| portal_config.version());
-        let allow_extend_session = portal_config.allow_extend_session().unwrap_or(false);
-        return self
-          .connect_gateway_with_prelogin(portal, gateway, client_version, allow_extend_session)
-          .await;
-      }
-    };
-
+    let context = portal_config.gateway_login_context(selected_gateway, selection);
     // Use the client version from the command line argument if specified, otherwise
     // use the version from the portal config if available
     let client_version = self.args.client_version.as_deref().or_else(|| portal_config.version());
     let allow_extend_session = portal_config.allow_extend_session().unwrap_or(false);
 
+    if !portal_config.auth_cookie().can_authenticate_gateway() {
+      info!("The portal issued no cookie for the gateway");
+      return self
+        .connect_gateway_with_prelogin(portal, gateway, client_version, allow_extend_session, Some(&context))
+        .await;
+    }
+
+    let cred = portal_config.gateway_credential();
+    let login_session = match self.login_gateway(gateway, &cred, &gp_params, Some(&context)).await {
+      Ok(login_session) => login_session,
+      Err(err) if !may_fall_back(&err) => return Err(err),
+      Err(err) => {
+        info!("Gateway login failed: {}", err);
+        return self
+          .connect_gateway_with_prelogin(portal, gateway, client_version, allow_extend_session, Some(&context))
+          .await;
+      }
+    };
+    self.save_cookie_cache(portal, gateway, portal_config.auth_cookie(), gp_params.host_id());
+
     self
-      .connect_gateway(
-        portal,
-        gateway,
-        &login_session.cookie,
-        client_version,
-        allow_extend_session,
-        login_session.extension_auth,
-      )
+      .connect_gateway(portal, gateway, login_session, client_version, allow_extend_session)
       .await
   }
 
@@ -463,6 +561,7 @@ impl<'a> ConnectHandler<'a> {
     gateway: &str,
     client_version: Option<&str>,
     allow_extend_session: bool,
+    context: Option<&GatewayLoginContext>,
   ) -> anyhow::Result<()> {
     info!("Performing the gateway authentication...");
 
@@ -472,17 +571,10 @@ impl<'a> ConnectHandler<'a> {
     let prelogin = prelogin(gateway, &gp_params).await?;
     let cred = self.obtain_credential(&prelogin, gateway).await?;
 
-    let login_session = self.login_gateway(gateway, &cred, &gp_params).await?;
+    let login_session = self.login_gateway(gateway, &cred, &gp_params, context).await?;
 
     self
-      .connect_gateway(
-        portal,
-        gateway,
-        &login_session.cookie,
-        client_version,
-        allow_extend_session,
-        login_session.extension_auth,
-      )
+      .connect_gateway(portal, gateway, login_session, client_version, allow_extend_session)
       .await
   }
 
@@ -512,19 +604,26 @@ impl<'a> ConnectHandler<'a> {
     }
   }
 
+  /// A gateway login that answers MFA challenges. A session without a tunnel
+  /// is logged out and ends in [`NonTunnelGateway`].
   async fn login_gateway(
     &self,
     gateway: &str,
     cred: &Credential,
     gp_params: &GpParams,
+    context: Option<&GatewayLoginContext>,
   ) -> anyhow::Result<GatewayLoginSession> {
     let mut gp_params = gp_params.clone();
 
     loop {
-      match gateway_login(gateway, cred, &gp_params).await? {
-        GatewayLogin::Cookie(cookie) => {
+      match gateway_login(gateway, cred, &gp_params, context).await? {
+        GatewayLogin::Authenticated(authentication) => {
+          if let Err(err) = authentication.require_tunnel() {
+            self.logout_gateway(gateway, authentication.cookie(), &gp_params).await;
+            return Err(err.into());
+          }
           return Ok(GatewayLoginSession {
-            cookie,
+            authentication,
             extension_auth: SessionExtensionAuth::new(cred.clone(), gp_params),
           });
         }
@@ -539,29 +638,42 @@ impl<'a> ConnectHandler<'a> {
     }
   }
 
+  async fn logout_gateway(&self, gateway: &str, cookie: &str, gp_params: &GpParams) {
+    if let Err(err) = gateway_logout(gateway, cookie, gp_params).await {
+      warn!("Failed to log out of gateway {}: {}", gateway, err);
+    }
+  }
+
   async fn connect_gateway(
     &self,
     portal: &str,
     gateway: &str,
-    cookie: &str,
+    login_session: GatewayLoginSession,
     client_version: Option<&str>,
     allow_extend_session: bool,
-    extension_auth: SessionExtensionAuth,
   ) -> anyhow::Result<()> {
+    let GatewayLoginSession {
+      authentication,
+      extension_auth,
+    } = login_session;
+    let cookie = authentication.cookie();
     let mtu = self.args.mtu.unwrap_or(0);
     let (hip, csd_wrapper) = self.determine_hip_script();
     let hip_user = self.determine_hip_user();
     let csd_uid = get_uid(&hip_user)?;
 
-    let os = ClientOs::from(&self.args.os).to_openconnect_os().to_owned();
+    let client_os = ClientOs::from(&self.args.os);
+    let os = client_os.to_openconnect_os().to_owned();
     let os_version = self.args.os_version().to_owned();
-    let client_version = client_version.map(|s| s.to_owned());
+    let client_version = client_version
+      .unwrap_or_else(|| client_os.default_client_version())
+      .to_owned();
     let session_ctx = build_session_context(SessionContextInput {
       portal: portal.to_string(),
       gateway: gateway.to_string(),
       cookie: cookie.to_string(),
       user_agent: self.user_agent().into_owned(),
-      os: ClientOs::from(&self.args.os),
+      os: client_os,
       os_version: os_version.clone(),
       client_version: client_version.clone(),
       certificate: self.args.certificate.clone(),
@@ -577,7 +689,7 @@ impl<'a> ConnectHandler<'a> {
       .user_agent(self.user_agent().into_owned())
       .os(Some(os))
       .os_version(Some(os_version))
-      .client_version(client_version)
+      .client_version(Some(client_version))
       // openconnect can't use our custom `winsign:` scheme (it'd try to open it as
       // a file). Drop it so the tunnel attempts cookie-only mTLS — works if the
       // gateway doesn't require the client cert for the tunnel itself.
@@ -601,6 +713,8 @@ impl<'a> ConnectHandler<'a> {
       .dpd_interval(self.args.dpd_interval.unwrap_or(0))
       .no_xmlpost(self.args.no_xmlpost)
       .ignore_tls_errors(self.shared_args.ignore_tls_errors)
+      .host_id(self.build_gp_params().host_id().to_owned())
+      .peer_cert_pin(authentication.peer_cert_pin())
       .build()?;
 
     let vpn = Arc::new(vpn);
@@ -655,15 +769,9 @@ impl<'a> ConnectHandler<'a> {
 
     match prelogin {
       Prelogin::Saml(prelogin) => {
-        let browser = if prelogin.support_default_browser() {
-          self.args.browser.as_deref()
-        } else if !cfg!(feature = "webview-auth") {
-          bail!(
-            "The server does not support authentication via the default browser and the gpclient is not built with the `webview-auth` feature"
-          );
-        } else {
-          None
-        };
+        if !prelogin.support_default_browser() {
+          bail!("The server does not support authentication in the system browser, which gpauth signs in with");
+        }
         let os_version = self.args.os_version();
         let verbose = self.shared_args.verbose.to_verbose_arg();
         let user_agent = self.user_agent();
@@ -672,19 +780,11 @@ impl<'a> ConnectHandler<'a> {
           .saml_request(prelogin.saml_request())
           .user_agent(&user_agent)
           .os(self.args.os.as_str())
-          .os_version(Some(&os_version))
+          .os_version(Some(os_version))
           .fix_openssl(self.shared_args.fix_openssl)
           .ignore_tls_errors(self.shared_args.ignore_tls_errors)
-          .browser(browser)
+          .browser(self.args.browser.as_deref())
           .verbose(verbose);
-
-        #[cfg(feature = "webview-auth")]
-        let use_default_browser = prelogin.support_default_browser() && self.args.default_browser;
-        #[cfg(feature = "webview-auth")]
-        let auth_launcher = auth_launcher
-          .hidpi(self.args.hidpi)
-          .clean(self.args.clean)
-          .default_browser(use_default_browser);
 
         let cred = auth_launcher.launch().await?;
         Ok(cred)
@@ -812,15 +912,249 @@ fn tunnel_cert_refused(gateway: &str) -> anyhow::Error {
   anyhow::Error::new(TunnelCertRefused(gateway.to_string())).context(PortalError::TlsError)
 }
 
+/// Whether a failed sign-in may fall back to another way in. Not after a
+/// smart-card error: the fallback would use the card again with the same PIN,
+/// and a card locks after a few wrong ones. Not after a protocol error or on a
+/// gateway without a tunnel either: another sign-in ends the same way.
+fn may_fall_back(err: &anyhow::Error) -> bool {
+  TokenError::from_error(err).is_none() && !err.is::<ProtocolError>() && !err.is::<NonTunnelGateway>()
+}
+
+/// A request that got no answer, which says nothing about the cookie it sent.
+fn is_network_error(err: &anyhow::Error) -> bool {
+  matches!(err.downcast_ref::<PortalError>(), Some(PortalError::NetworkError(_)))
+}
+
 #[cfg(test)]
 mod tests {
+  use std::{
+    io::{Read, Write},
+    net::TcpListener,
+    sync::mpsc,
+    thread,
+  };
+
+  use gpapi::{
+    clap::InfoLevelVerbosity,
+    error::{CertificateReason, ServerTlsErrorKind, TokenErrorKind},
+  };
+
   use super::*;
+
+  #[test]
+  fn a_smart_card_error_ends_the_connect_instead_of_falling_back() {
+    let pin_incorrect = || TokenError::new(TokenErrorKind::PinIncorrect, "C_Login returned PinIncorrect");
+    for err in [
+      anyhow::Error::new(pin_incorrect()),
+      anyhow::Error::new(PortalError::TlsError).context(pin_incorrect()),
+      anyhow::Error::new(pin_incorrect()).context("gateway login failed"),
+    ] {
+      assert!(!may_fall_back(&err), "{err:?}");
+    }
+    assert!(may_fall_back(&anyhow::anyhow!("the gateway rejected the cookie")));
+    assert!(may_fall_back(&anyhow::Error::new(PortalError::TlsError)));
+  }
+
+  #[derive(clap::Parser)]
+  struct TestCli {
+    #[command(flatten)]
+    args: ConnectArgs,
+  }
+
+  fn connect_args(args: &[&str]) -> Result<ConnectArgs, clap::Error> {
+    use clap::Parser;
+    TestCli::try_parse_from([&["gpclient"], args].concat()).map(|cli| cli.args)
+  }
+
+  #[test]
+  fn the_cookie_cache_is_off_unless_asked_for() {
+    let path = |args: &[&str]| connect_args(args).unwrap().cookie_cache_path();
+
+    assert_eq!(path(&["vpn.example.com"]), None);
+    assert_eq!(
+      path(&["--cookie-cache", "vpn.example.com"]),
+      Some(cookie_store::cookie_path(None))
+    );
+    assert_eq!(
+      path(&["--cookie-cache=/tmp/gp/cookie.json", "vpn.example.com"]),
+      Some(PathBuf::from("/tmp/gp/cookie.json"))
+    );
+    assert_eq!(
+      path(&["--cookie-file", "/tmp/gp/cookie.json", "vpn.example.com"]),
+      Some(PathBuf::from("/tmp/gp/cookie.json"))
+    );
+    assert_eq!(path(&["--cookie-cache", "--cookie-on-stdin", "vpn.example.com"]), None);
+    assert_eq!(path(&["--cookie-cache", "--no-cookie-cache", "vpn.example.com"]), None);
+    assert!(connect_args(&["--cookie-cache=/a", "--cookie-file", "/b", "vpn.example.com"]).is_err());
+  }
+
+  #[test]
+  fn a_protocol_error_or_a_gateway_without_a_tunnel_ends_the_connect() {
+    assert!(!may_fall_back(&ProtocolError::InvalidGatewayLogin.into()));
+    assert!(!may_fall_back(
+      &anyhow::Error::new(ProtocolError::UnsupportedSamlBinding("ARTIFACT".into())).context("prelogin")
+    ));
+    assert!(!may_fall_back(
+      &NonTunnelGateway {
+        connection_type: "internal".into()
+      }
+      .into()
+    ));
+  }
+
+  #[tokio::test]
+  async fn only_a_request_without_an_answer_is_a_network_error() {
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")
+      .unwrap()
+      .local_addr()
+      .unwrap();
+    let refused = reqwest::get(format!("http://{closed}/")).await.unwrap_err();
+    assert!(is_network_error(
+      &anyhow::Error::new(PortalError::NetworkError(refused)).context("cached login")
+    ));
+
+    assert!(!is_network_error(&anyhow::anyhow!(
+      "Gateway login error: Invalid cookie"
+    )));
+    assert!(!is_network_error(&anyhow::Error::new(PortalError::TlsError)));
+  }
 
   #[test]
   fn refused_tunnel_certificate_suggests_ignoring_tls_errors_without_another_login() {
     let err = tunnel_cert_refused("vpn.example.com");
-    assert!(err.downcast_ref::<PortalError>().is_some_and(PortalError::is_tls_error));
+    assert_eq!(
+      ServerTlsErrorKind::from_error(&err),
+      Some(ServerTlsErrorKind::ServerCertificate(CertificateReason::Invalid))
+    );
     assert!(err.root_cause().downcast_ref::<PortalError>().is_none());
     assert!(err.is::<TunnelCertRefused>());
+  }
+
+  /// A gateway login answer for a session of `mode`, with no user when
+  /// `user` is empty.
+  fn jnlp(mode: &str, user: &str) -> String {
+    let mut args = vec![""; 19];
+    args[1] = "AUTHCOOKIE";
+    args[3] = "vpn.example.com";
+    args[4] = user;
+    args[12] = mode;
+    let args: String = args.iter().map(|arg| format!("<argument>{arg}</argument>")).collect();
+    format!("<jnlp><application-desc>{args}</application-desc></jnlp>")
+  }
+
+  fn answer(status: &str, body: &str) -> String {
+    format!(
+      "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+      body.len()
+    )
+  }
+
+  /// A plain HTTP gateway that answers its connections in turn with
+  /// `answers` and reports each request line.
+  fn serve(answers: Vec<String>) -> (String, mpsc::Receiver<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+      for answer in answers {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = Vec::new();
+        let mut buf = [0; 4096];
+        let line = loop {
+          let n = stream.read(&mut buf).unwrap();
+          request.extend_from_slice(&buf[..n]);
+          let text = String::from_utf8_lossy(&request);
+          let Some(end) = text.find("\r\n\r\n") else {
+            assert!(n > 0, "request ended early");
+            continue;
+          };
+          let length = text[..end]
+            .lines()
+            .find_map(|line| {
+              line
+                .to_ascii_lowercase()
+                .strip_prefix("content-length:")
+                .map(str::to_owned)
+            })
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+          if n == 0 || request.len() >= end + 4 + length {
+            break text.lines().next().unwrap_or_default().to_string();
+          }
+        };
+        tx.send(line).unwrap();
+        stream.write_all(answer.as_bytes()).unwrap();
+      }
+    });
+    (address, rx)
+  }
+
+  /// What a connect with `--cookie-cache` makes of a cache whose gateway is
+  /// at `gateway`, and whether the cache is still there afterwards.
+  async fn cached_connect(gateway: &str) -> (Option<anyhow::Result<()>>, bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cookie.json");
+    let args = connect_args(&[&format!("--cookie-cache={}", path.display()), "vpn.example.com"]).unwrap();
+    let verbose = InfoLevelVerbosity::new(0, 0);
+    let shared_args = SharedArgs {
+      fix_openssl: false,
+      ignore_tls_errors: false,
+      verbose: &verbose,
+    };
+    let handler = ConnectHandler::new(&args, &shared_args);
+    let stored = cookie_store::StoredCookie::new(
+      "vpn.example.com".to_string(),
+      "alice".to_string(),
+      handler.build_gp_params().host_id().to_string(),
+      gateway.to_string(),
+      AuthCookieCredential::new("alice", "user-auth", "prelogon-auth"),
+    );
+    cookie_store::save(&path, &stored).unwrap();
+
+    let result = handler.try_cached_cookie("vpn.example.com").await;
+    (result, path.exists())
+  }
+
+  #[tokio::test]
+  async fn a_cached_cookie_the_gateway_cannot_be_reached_with_is_kept() {
+    let closed = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let (result, kept) = cached_connect(&format!("http://{closed}")).await;
+
+    let err = result.unwrap().unwrap_err();
+    assert!(is_network_error(&err), "{err:?}");
+    assert!(kept);
+  }
+
+  #[tokio::test]
+  async fn a_cached_cookie_the_gateway_refuses_is_cleared_for_a_fresh_sign_in() {
+    let (gateway, requests) = serve(vec![answer("512 Custom", "Invalid Credential")]);
+    let (result, kept) = cached_connect(&gateway).await;
+
+    assert!(result.is_none());
+    assert!(!kept);
+    assert_eq!(requests.recv().unwrap(), "POST /ssl-vpn/login.esp HTTP/1.1");
+  }
+
+  #[tokio::test]
+  async fn a_cached_login_to_a_gateway_without_a_tunnel_is_logged_out_and_falls_back() {
+    let (gateway, requests) = serve(vec![answer("200 OK", &jnlp("internal", "alice")), answer("200 OK", "")]);
+    let (result, kept) = cached_connect(&gateway).await;
+
+    assert!(result.is_none());
+    assert!(kept);
+    assert_eq!(requests.recv().unwrap(), "POST /ssl-vpn/login.esp HTTP/1.1");
+    assert_eq!(requests.recv().unwrap(), "POST /ssl-vpn/logout.esp HTTP/1.1");
+  }
+
+  #[tokio::test]
+  async fn an_invalid_cached_login_answer_ends_the_connect_and_keeps_the_cache() {
+    let (gateway, requests) = serve(vec![answer("200 OK", &jnlp("tunnel", "")), answer("200 OK", "")]);
+    let (result, kept) = cached_connect(&gateway).await;
+
+    let err = result.unwrap().unwrap_err();
+    assert_eq!(err.downcast_ref(), Some(&ProtocolError::InvalidGatewayLogin));
+    assert!(kept);
+    assert_eq!(requests.recv().unwrap(), "POST /ssl-vpn/login.esp HTTP/1.1");
+    assert_eq!(requests.recv().unwrap(), "POST /ssl-vpn/logout.esp HTTP/1.1");
   }
 }

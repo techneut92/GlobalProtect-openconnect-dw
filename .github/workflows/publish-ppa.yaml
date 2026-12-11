@@ -19,16 +19,25 @@ on:
         description: 'Rust version to use'
         type: "string"
         required: true
-        default: "1.89"
+        default: "1.95"
+
+permissions: {}
+
 jobs:
   check:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
     - name: Check tag exists
       env:
         GH_TOKEN: ${{ github.token }}
         TAG: ${{ inputs.tag }}
       run: |
+        if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          echo "Only a final release tag (vX.Y.Z) is published to the PPA, not $TAG"
+          exit 1
+        fi
         if ! gh api "repos/${{ github.repository }}/git/ref/tags/$TAG" >/dev/null 2>&1; then
           echo "Tag $TAG does not exist"
           exit 1
@@ -115,10 +124,12 @@ jobs:
         cd publish-ppa
 
         # Rename the source tarball without the offline suffix
-        mv -v *.tar.gz $(basename *.tar.gz .offline.tar.gz).tar.gz
+        set -- ./*.offline.tar.gz
+        tarball=$(basename "$1" .offline.tar.gz).tar.gz
+        mv -v "$1" "$tarball"
 
         # Extract the source tarball
-        tar -xzf *.tar.gz
+        tar -xzf "$tarball"
 
         # Prepare the debian directory with custom files
         cd globalprotect-openconnect-*/
@@ -131,6 +142,7 @@ jobs:
         cp -v packaging/deb/compat .build/debian/compat
         cp -v packaging/deb/postrm .build/debian/postrm
         cp -v packaging/deb/postinst .build/debian/postinst
+        cp -v packaging/deb/copyright .build/debian/copyright
 
         # Update the control file with the correct Rust version
         sed -i "s/@RUST_VERSION@/${{ inputs.rust }}/g" .build/debian/control

@@ -14,13 +14,13 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
-use anyhow::{anyhow, bail, Context, Result};
-use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use anyhow::{Context, Result, anyhow, bail};
+use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use log::info;
 use rustls::{
+  ClientConfig, SignatureAlgorithm, SignatureScheme,
   pki_types::CertificateDer,
   sign::{CertifiedKey, Signer, SigningKey},
-  ClientConfig, SignatureAlgorithm, SignatureScheme,
 };
 
 /// Locate powershell.exe: env override, then the standard Windows path (works
@@ -68,15 +68,19 @@ fn run_powershell(script: &str, stdin_data: Option<&str>) -> Result<String> {
   }
   let out = child.wait_with_output()?;
   if !out.status.success() {
-    bail!("powershell signer failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    bail!(
+      "powershell signer failed: {}",
+      String::from_utf8_lossy(&out.stderr).trim()
+    );
   }
   Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
 /// Fetch the certificate (DER) from the Windows store by thumbprint.
 fn fetch_cert_der(thumbprint: &str) -> Result<Vec<u8>> {
-  let script =
-    format!("$c=Get-Item 'Cert:\\CurrentUser\\My\\{thumbprint}' -ErrorAction Stop; [Convert]::ToBase64String($c.RawData)");
+  let script = format!(
+    "$c=Get-Item 'Cert:\\CurrentUser\\My\\{thumbprint}' -ErrorAction Stop; [Convert]::ToBase64String($c.RawData)"
+  );
   let b64 = run_powershell(&script, None)?;
   B64.decode(b64.trim()).context("failed to decode cert from Windows")
 }
@@ -135,8 +139,11 @@ impl Signer for WindowsSigner {
        }};[Convert]::ToBase64String($sig)",
       tp = self.thumbprint,
     );
-    let out = run_powershell(&script, Some(&b64msg)).map_err(|e| rustls::Error::General(format!("windows sign: {e}")))?;
-    B64.decode(out.trim()).map_err(|e| rustls::Error::General(format!("bad signature b64: {e}")))
+    let out =
+      run_powershell(&script, Some(&b64msg)).map_err(|e| rustls::Error::General(format!("windows sign: {e}")))?;
+    B64
+      .decode(out.trim())
+      .map_err(|e| rustls::Error::General(format!("bad signature b64: {e}")))
   }
 
   fn scheme(&self) -> SignatureScheme {

@@ -1,5 +1,9 @@
-post_upgrade() {
-  # A running gpservice keeps the binary it started from; stop it while no VPN
-  # connection is up, so the next connection starts this version.
+# A running gpservice keeps the binary it started from; stop it while no VPN
+# connection is up, so the next connection starts this version.
+post_install() {
   /usr/bin/gpservice --stop-idle || true
+}
+
+post_upgrade() {
+  post_install
 }

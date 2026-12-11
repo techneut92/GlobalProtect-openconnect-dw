@@ -1,0 +1,57 @@
+Subject: [PATCH] Expose why the main loop is ending
+
+Add openconnect_get_quit_reason(), so that a caller can tell the messages of
+the session's closing, its logout and the tun teardown, apart from those
+that led to it.
+---
+diff --git a/libopenconnect.map.in b/libopenconnect.map.in
+index 3e25da5..1068d9a 100644
+--- a/libopenconnect.map.in
++++ b/libopenconnect.map.in
+@@ -149,6 +149,7 @@ OPENCONNECT_5_9 {
+ 	openconnect_set_tunnel_handler;
+ 	openconnect_get_udp_state;
+ 	openconnect_set_udp_state_handler;
++	openconnect_get_quit_reason;
+ } OPENCONNECT_5_8;
+ 
+ OPENCONNECT_PRIVATE {
+diff --git a/libopenconnect5.symbols b/libopenconnect5.symbols
+index 95c79b1..043f753 100644
+--- a/libopenconnect5.symbols
++++ b/libopenconnect5.symbols
+@@ -112,3 +112,4 @@ libopenconnect.so.5 libopenconnect5 #MINVER#
+  openconnect_set_sni@OPENCONNECT_5_9 9.12
+  openconnect_get_udp_state@OPENCONNECT_5_9 9.12
+  openconnect_set_udp_state_handler@OPENCONNECT_5_9 9.12
++ openconnect_get_quit_reason@OPENCONNECT_5_9 9.12
+diff --git a/library.c b/library.c
+index e80600b..cd783df 100644
+--- a/library.c
++++ b/library.c
+@@ -1799,6 +1799,11 @@ void openconnect_set_tunnel_handler(struct openconnect_info *vpninfo,
+ 	vpninfo->tunnel_handler = handler;
+ }
+ 
++const char *openconnect_get_quit_reason(struct openconnect_info *vpninfo)
++{
++	return vpninfo->quit_reason;
++}
++
+ #ifndef _WIN32
+ /* Consumes fd on all paths. Callback configuration avoids OS device creation. */
+ int openconnect_setup_tun_fd_with_config(struct openconnect_info *vpninfo, int fd)
+diff --git a/openconnect.h b/openconnect.h
+index 1d50fbf..9425604 100644
+--- a/openconnect.h
++++ b/openconnect.h
+@@ -814,6 +814,9 @@ int openconnect_setup_dtls(struct openconnect_info *vpninfo, int dtls_attempt_pe
+ int openconnect_mainloop(struct openconnect_info *vpninfo,
+ 			 int reconnect_timeout,
+ 			 int reconnect_interval);
++/* Why the main loop is ending, or NULL while it runs. Once this is set,
++ * openconnect is closing the session: its logout and the tun teardown. */
++const char *openconnect_get_quit_reason(struct openconnect_info *vpninfo);
+ 
+ /* The first (privdata) argument to each of these functions is either
+ 			the privdata argument provided to openconnect_vpninfo_new_with_cbdata(),

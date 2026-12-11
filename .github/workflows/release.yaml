@@ -51,12 +51,17 @@ on:
         required: true
         default: true
 
+# The jobs write with the GH_PAT secret; the built-in token only reads.
+permissions: {}
+
 jobs:
   check:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
     - name: Check tag exists
-      uses: mukunku/tag-exists-action@v1.6.0
+      uses: mukunku/tag-exists-action@v1.7.0
       id: check-tag
       with:
         tag: ${{ inputs.tag }}
@@ -76,7 +81,7 @@ jobs:
     steps:
     - name: Set up matrix
       id: set-matrix
-      uses: actions/github-script@v7
+      uses: actions/github-script@v9
       with:
         result-encoding: string
         script: |
@@ -103,9 +108,18 @@ jobs:
     strategy:
       matrix: ${{ fromJson(needs.setup-matrix.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
     steps:
     - name: Prepare workspace
       run: rm -rf build-${{ matrix.package }} && mkdir -p build-${{ matrix.package }}
+
+    - name: Checkout the build script
+      uses: actions/checkout@v7
+      with:
+        path: gp
+        sparse-checkout: scripts
+        persist-credentials: false
 
     - name: Download ${{ inputs.tag }} source code
       env:
@@ -119,22 +133,12 @@ jobs:
     # Docker Hub login disabled — yuezk/gpdev builder images are pulled anonymously.
     # - name: Docker Login
     #   run: echo ${{ secrets.DOCKER_HUB_TOKEN }} | docker login -u ${{ secrets.DOCKER_HUB_USERNAME }} --password-stdin
-    - name: Build ${{ matrix.package }} package in Docker
-      # LIBXML2_STATIC is needed to avoid the dynamic linking issue on different distros
-      run: |
-        docker run --pull=always --rm \
-          -v $(pwd)/build-${{ matrix.package }}:/workspace \
-          -e COREPACK_INTEGRITY_KEYS=0 \
-          -e LIBXML2_STATIC=1 \
-          yuezk/gpdev:${{ matrix.package }}-builder-tauri2
-
-    - name: Install ${{ matrix.package }} package in Docker
-      run: |
-        docker run --pull=always --rm \
-          -e COREPACK_INTEGRITY_KEYS=0 \
-          -v $(pwd)/build-${{ matrix.package }}:/workspace \
-          yuezk/gpdev:${{ matrix.package }}-builder-tauri2 \
-          bash install.sh
+    # The install tests of the packages are in build.yaml; the install.sh of
+    # the gpdev images checks for the upstream GUI, which this backend lacks.
+    - name: Build ${{ matrix.package }} package in a container
+      env:
+        PACKAGE: ${{ matrix.package }}
+      run: gp/scripts/build-package.sh "$PACKAGE" "build-$PACKAGE"
 
     - name: Upload ${{ matrix.package }} package
       uses: actions/upload-artifact@v7
@@ -145,10 +149,11 @@ jobs:
         path: |
           build-${{ matrix.package }}/artifacts/*
 
+  # Docker images are published for final tags only, not for vX.Y.Z-rc.N.
   build-docker-image:
     needs:
     - check
-    if: ${{ inputs.release-docker }}
+    if: ${{ inputs.release-docker && !contains(inputs.tag, '-') }}
     strategy:
       fail-fast: false
       matrix:
@@ -215,7 +220,7 @@ jobs:
   publish-docker-image:
     needs:
     - build-docker-image
-    if: ${{ inputs.release-docker }}
+    if: ${{ inputs.release-docker && !contains(inputs.tag, '-') }}
     runs-on: ubuntu-latest
     steps:
     - name: Download digests
@@ -244,8 +249,10 @@ jobs:
           tags+=(-t "$IMAGE:$VERSION" -t "$IMAGE:latest")
         fi
 
-        docker buildx imagetools create "${tags[@]}" \
-          $(printf "$IMAGE@sha256:%s " *)
+        for digest in *; do
+          tags+=("$IMAGE@sha256:$digest")
+        done
+        docker buildx imagetools create "${tags[@]}"
 
         docker buildx imagetools inspect "$IMAGE:$TAG"
 
@@ -261,7 +268,7 @@ jobs:
       uses: actions/download-artifact@v8
       with:
         path: gh-release
-    - name: Rename APK artifacts
+    - name: Rename artifacts
       run: |
         shopt -s nullglob
 
@@ -271,12 +278,31 @@ jobs:
         for file in gh-release/artifact-ubuntu-24.04-arm-apk/*.apk; do
           mv "$file" "${file%.apk}-aarch64.apk"
         done
+        # GitHub renames the tilde of a release candidate's rpm and deb to a
+        # dot; use those names, so the upload replaces the assets.
+        for file in gh-release/artifact-*/*~*; do
+          name=$(basename "$file")
+          mv "$file" "$(dirname "$file")/${name//\~/.}"
+        done
     - name: Update release
-      uses: softprops/action-gh-release@v1
+      uses: softprops/action-gh-release@v3
       with:
         token: ${{ secrets.GH_PAT }}
-        prerelease: ${{ contains(github.ref, 'snapshot') }}
+        # A release candidate stays a prerelease, which is never the latest.
+        prerelease: ${{ contains(inputs.tag, '-rc.') || contains(inputs.tag, 'snapshot') }}
         fail_on_unmatched_files: true
         tag_name: ${{ inputs.tag }}
         files: |
           gh-release/artifact-*/*
+    # The release now mixes rebuilt and earlier assets: checksum all of them.
+    - name: Attach SHA256SUMS
+      env:
+        GH_TOKEN: ${{ secrets.GH_PAT }}
+        TAG: ${{ inputs.tag }}
+      run: |
+        mkdir assets
+        gh -R techneut92/GlobalProtect-openconnect-dw release download "$TAG" --dir assets
+        rm -f assets/SHA256SUMS
+        (cd assets && sha256sum -- * > ../SHA256SUMS)
+        cat SHA256SUMS
+        gh -R techneut92/GlobalProtect-openconnect-dw release upload "$TAG" SHA256SUMS --clobber
