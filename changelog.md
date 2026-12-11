@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-11
+
 ### Added
 
 - **Tunnel details.** The tunnel now reports its interface, the addresses on
@@ -71,6 +73,7 @@
   except root, read no connection and no traffic counters. Reading the state,
   the counters or the vpnc-scripts is not an authorised call, so it does not
   keep the backend running.
+  The protocol comes from the gp-protocol crate, version 1.7.0 on crates.io.
 - **The backend signs in for protocol 6.** A protocol 6 `ConnectAuth` signs
   in to the portal and its gateways in the backend, with the gateway mode
   of the request: ask, automatic or a fixed gateway. A gateway is signed in

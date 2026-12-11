@@ -27,8 +27,9 @@ if [[ $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+$ ]]; then
 fi
 
 # Use this version's changelog.md section as the release notes (falls back to
-# "Release <tag>" if the section is missing).
-CHANGELOG="$PROJECT_DIR/changelog.md"
+# "Release <tag>" if the section is missing or empty). RELEASE_CHANGELOG names
+# another changelog, for the tests.
+CHANGELOG="${RELEASE_CHANGELOG:-$PROJECT_DIR/changelog.md}"
 if [ -f "$CHANGELOG" ]; then
   NOTES="$("$SCRIPT_DIR/release-notes.sh" "$NOTES_VERSION" "$CHANGELOG")"
   [ -n "$NOTES" ] && RELEASE_NOTES="$NOTES"
