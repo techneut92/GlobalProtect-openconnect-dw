@@ -8,6 +8,7 @@
 .cargo
 .build
 SNAPSHOT
+PRERELEASE
 OFFLINE_BUILD
 
 # Tauri generated files

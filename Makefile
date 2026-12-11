@@ -7,7 +7,14 @@ DISABLE_RUST_TOOLCHAIN ?= 0
 RUST_VERSION := $(shell sed -n 's/^rust-version *= *"\(.*\)"/\1/p' Cargo.toml | head -n 1)
 IGNORE_RUST_VERSION ?= 0
 
-VERSION = $(shell grep '^version' Cargo.toml | head -1 | sed 's/version *= *"\(.*\)"/\1/')
+# A release candidate, tag vX.Y.Z-rc.N, carries rc.N in the PRERELEASE file.
+PRERELEASE = $(shell cat PRERELEASE 2>/dev/null)
+VERSION = $(shell grep '^version' Cargo.toml | head -1 | sed 's/version *= *"\(.*\)"/\1/')$(if $(PRERELEASE),-$(PRERELEASE))
+# The package versions sort a release candidate below its release.
+RPM_VERSION = $(subst -,~,$(VERSION))
+DEB_VERSION = $(RPM_VERSION)
+ARCH_VERSION = $(subst -rc.,rc,$(VERSION))
+APK_VERSION = $(subst -rc.,_rc,$(VERSION))
 REVISION ?= 1
 RPM_SOURCE ?= %{name}.tar.gz
 
@@ -51,6 +58,12 @@ default: build
 
 version:
 	@echo $(VERSION)
+
+package-versions:
+	@echo "rpm $(RPM_VERSION)"
+	@echo "deb $(DEB_VERSION)"
+	@echo "arch $(ARCH_VERSION)"
+	@echo "apk $(APK_VERSION)"
 
 clean-tarball:
 	rm -rf .build/tarball
@@ -153,37 +166,41 @@ uninstall:
 clean-debian:
 	rm -rf .build/deb
 
+# debmake takes the package and version from the directory name, up to its
+# last hyphen, so the directory carries the Debian version.
+DEB_SRC = .build/deb/$(PKG_NAME)-$(DEB_VERSION)
+
 # Generate the debian package structure, without the changelog
 init-debian: clean-debian tarball
-	mkdir -p .build/deb
-	cp .build/tarball/${PKG}.tar.gz .build/deb
+	mkdir -p $(DEB_SRC)
+	cp .build/tarball/${PKG}.tar.gz $(DEB_SRC).tar.gz
 
-	tar -xzf .build/deb/${PKG}.tar.gz -C .build/deb
-	cd .build/deb/${PKG} && debmake
+	tar -xzf $(DEB_SRC).tar.gz -C $(DEB_SRC) --strip-components=1
+	cd $(DEB_SRC) && debmake
 
-	cp -f packaging/deb/control.in .build/deb/$(PKG)/debian/control
-	cp -f packaging/deb/rules.in .build/deb/$(PKG)/debian/rules
-	cp -f packaging/deb/postrm .build/deb/$(PKG)/debian/postrm
-	cp -f packaging/deb/postinst .build/deb/$(PKG)/debian/postinst
-	cp -f packaging/deb/compat .build/deb/$(PKG)/debian/compat
-	cp -f packaging/deb/copyright .build/deb/$(PKG)/debian/copyright
+	cp -f packaging/deb/control.in $(DEB_SRC)/debian/control
+	cp -f packaging/deb/rules.in $(DEB_SRC)/debian/rules
+	cp -f packaging/deb/postrm $(DEB_SRC)/debian/postrm
+	cp -f packaging/deb/postinst $(DEB_SRC)/debian/postinst
+	cp -f packaging/deb/compat $(DEB_SRC)/debian/compat
+	cp -f packaging/deb/copyright $(DEB_SRC)/debian/copyright
 
 	# Backend binary package file list (dh_install reads this glob)
-	cp -f packaging/deb/globalprotect-openconnect-dw.install .build/deb/$(PKG)/debian/globalprotect-openconnect-dw.install
+	cp -f packaging/deb/globalprotect-openconnect-dw.install $(DEB_SRC)/debian/globalprotect-openconnect-dw.install
 
-	sed -i "s/@RUST_VERSION@/$(RUST_VERSION)/g" .build/deb/$(PKG)/debian/control
+	sed -i "s/@RUST_VERSION@/$(RUST_VERSION)/g" $(DEB_SRC)/debian/control
 
-	sed -i "s/@RUST_VERSION@/$(RUST_VERSION)/g" .build/deb/$(PKG)/debian/rules
+	sed -i "s/@RUST_VERSION@/$(RUST_VERSION)/g" $(DEB_SRC)/debian/rules
 
-	rm -f .build/deb/$(PKG)/debian/changelog
+	rm -f $(DEB_SRC)/debian/changelog
 
 deb: init-debian
-	cd .build/deb/$(PKG) && dch --create --distribution unstable --package $(PKG_NAME) --newversion $(VERSION)-$(REVISION) "Bugfix and improvements."
+	cd $(DEB_SRC) && dch --create --distribution unstable --package $(PKG_NAME) --newversion $(DEB_VERSION)-$(REVISION) "Bugfix and improvements."
 
 	# Install build dependencies
-	cd .build/deb/$(PKG) && sudo mk-build-deps --install --remove debian/control || echo "mk-build-deps failed, continuing"
+	cd $(DEB_SRC) && sudo mk-build-deps --install --remove debian/control || echo "mk-build-deps failed, continuing"
 
-	cd .build/deb/$(PKG) && debuild --preserve-env -e PATH -us -uc -b -d
+	cd $(DEB_SRC) && debuild --preserve-env -e PATH -us -uc -b -d
 
 check-ppa:
 	if [ $(OFFLINE) -eq 0 ]; then \
@@ -195,13 +212,13 @@ ppa: check-ppa init-debian
 	$(eval SERIES_VER = $(shell distro-info --series $(SERIES) -r | cut -d' ' -f1))
 	@echo "Building for $(SERIES) $(SERIES_VER)"
 
-	rm -rf .build/deb/$(PKG)/debian/changelog
-	cd .build/deb/$(PKG) && dch --create --distribution $(SERIES) --package $(PKG_NAME) --newversion $(VERSION)-$(REVISION)ppa$(PPA_REVISION)~ubuntu$(SERIES_VER) "Bugfix and improvements."
+	rm -rf $(DEB_SRC)/debian/changelog
+	cd $(DEB_SRC) && dch --create --distribution $(SERIES) --package $(PKG_NAME) --newversion $(DEB_VERSION)-$(REVISION)ppa$(PPA_REVISION)~ubuntu$(SERIES_VER) "Bugfix and improvements."
 
-	cd .build/deb/$(PKG) && echo "y" | debuild -e PATH -S -sa -k"$(GPG_KEY_ID)" -p"gpg --batch --passphrase $(GPG_KEY_PASS) --pinentry-mode loopback"
+	cd $(DEB_SRC) && echo "y" | debuild -e PATH -S -sa -k"$(GPG_KEY_ID)" -p"gpg --batch --passphrase $(GPG_KEY_PASS) --pinentry-mode loopback"
 
 	if [ $(PUBLISH) -eq 1 ]; then \
-		cd .build/deb/$(PKG) && dput ppa:techneut92/globalprotect-openconnect-dw ../*.changes; \
+		cd $(DEB_SRC) && dput ppa:techneut92/globalprotect-openconnect-dw ../*.changes; \
 	else \
 		echo "Skipping ppa publish (PUBLISH=0)"; \
 	fi
@@ -219,6 +236,7 @@ init-rpm: clean-rpm
 	cp packaging/rpm/globalprotect-openconnect.spec.in .build/rpm/globalprotect-openconnect.spec
 	cp packaging/rpm/globalprotect-openconnect.changes.in .build/rpm/globalprotect-openconnect.changes
 
+	sed -i "s/@RPM_VERSION@/$(RPM_VERSION)/g" .build/rpm/globalprotect-openconnect.spec
 	sed -i "s/@VERSION@/$(VERSION)/g" .build/rpm/globalprotect-openconnect.spec
 	sed -i "s/@REVISION@/$(REVISION)/g" .build/rpm/globalprotect-openconnect.spec
 	sed -i "s/@RUST_VERSION@/$(RUST_VERSION)/g" .build/rpm/globalprotect-openconnect.spec
@@ -262,6 +280,7 @@ init-pkgbuild: clean-pkgbuild tarball
 	cp packaging/pkgbuild/gpservice.install .build/pkgbuild/gpservice.install
 
 	sed -i "s/@PKG_NAME@/$(PKG_NAME)/g" .build/pkgbuild/PKGBUILD
+	sed -i "s/@ARCH_VERSION@/$(ARCH_VERSION)/g" .build/pkgbuild/PKGBUILD
 	sed -i "s/@VERSION@/$(VERSION)/g" .build/pkgbuild/PKGBUILD
 	sed -i "s/@REVISION@/$(REVISION)/g" .build/pkgbuild/PKGBUILD
 
@@ -280,6 +299,7 @@ init-apk: clean-apk tarball
 	cp packaging/apk/post-upgrade .build/apk/$(PKG_NAME).post-upgrade
 
 	sed -i "s/@PKG_NAME@/$(PKG_NAME)/g" .build/apk/APKBUILD
+	sed -i "s/@APK_VERSION@/$(APK_VERSION)/g" .build/apk/APKBUILD
 	sed -i "s/@VERSION@/$(VERSION)/g" .build/apk/APKBUILD
 	sed -i "s/@REVISION@/$(REVISION)/g" .build/apk/APKBUILD
 	checksum=$$(sha512sum .build/apk/${PKG}.tar.gz | cut -d' ' -f1); \

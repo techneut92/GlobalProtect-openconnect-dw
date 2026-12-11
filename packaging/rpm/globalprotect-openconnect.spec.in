@@ -1,5 +1,8 @@
+# The release version, with a release candidate's -rc.N, names the tarball.
+%global srcversion @VERSION@
+
 Name:           globalprotect-openconnect-dw
-Version:        @VERSION@
+Version:        @RPM_VERSION@
 Release:        @REVISION@
 Summary:        GlobalProtect VPN backend (PKCS#11 fork) powered by OpenConnect
 Group:          Productivity/Networking/PPP
@@ -50,7 +53,7 @@ PKCS#11 (YubiKey PIV), certificate, and password authentication. The graphical
 client is packaged separately (a Flatpak).
 
 %prep
-%setup
+%setup -n %{name}-%{srcversion}
 
 %build
 # The injected RUSTFLAGS could fail the build
@@ -85,5 +88,5 @@ make build
 %license %{_licensedir}/%{name}
 
 %changelog
-* @DATE@ Dylan Westra <dylanwestra@gmail.com> - @VERSION@
+* @DATE@ Dylan Westra <dylanwestra@gmail.com> - @RPM_VERSION@
 - Backend-only fork with PKCS#11 / smart-card prelogin mTLS support
