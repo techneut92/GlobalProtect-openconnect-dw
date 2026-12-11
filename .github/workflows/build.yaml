@@ -207,11 +207,19 @@ jobs:
         package: [deb, rpm, pkg, apk, binary, ubuntu-rolling]
     runs-on: ${{ matrix.os.runner }}
     name: build-gp (${{ matrix.package }}, ${{ matrix.os.arch }})
+    permissions:
+      contents: read
     steps:
     - name: Prepare workspace
       run: |
         rm -rf build-gp-${{ matrix.package }}
         mkdir -p build-gp-${{ matrix.package }}
+    - name: Checkout the build script
+      uses: actions/checkout@v7
+      with:
+        path: gp
+        sparse-checkout: scripts
+        persist-credentials: false
     - name: Download tarball
       uses: actions/download-artifact@v8
       with:
@@ -222,14 +230,10 @@ jobs:
     # hit Docker Hub pull rate limits.
     # - name: Docker Login
     #   run: echo ${{ secrets.DOCKER_HUB_TOKEN }} | docker login -u ${{ secrets.DOCKER_HUB_USERNAME }} --password-stdin
-    - name: Build ${{ matrix.package }} package in Docker
-      # LIBXML2_STATIC is needed to avoid the dynamic linking issue on different distros
-      run: |
-        docker run --pull=always --rm \
-          -e COREPACK_INTEGRITY_KEYS=0 \
-          -e LIBXML2_STATIC=1 \
-          -v "$PWD/build-gp-${{ matrix.package }}:/workspace" \
-          yuezk/gpdev:${{ matrix.package }}-builder-tauri2
+    - name: Build ${{ matrix.package }} package in a container
+      env:
+        PACKAGE: ${{ matrix.package }}
+      run: gp/scripts/build-package.sh "$PACKAGE" "build-gp-$PACKAGE"
     # The in-container "install.sh" smoke-test is dropped: it runs `dpkg -i`/`rpm -i`
     # without dependency resolution in a minimal builder image that lacks our
     # runtime deps (openconnect/opensc/pcsc-lite/...), so it fails even

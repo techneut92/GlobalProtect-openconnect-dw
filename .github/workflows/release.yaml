@@ -108,9 +108,18 @@ jobs:
     strategy:
       matrix: ${{ fromJson(needs.setup-matrix.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
     steps:
     - name: Prepare workspace
       run: rm -rf build-${{ matrix.package }} && mkdir -p build-${{ matrix.package }}
+
+    - name: Checkout the build script
+      uses: actions/checkout@v7
+      with:
+        path: gp
+        sparse-checkout: scripts
+        persist-credentials: false
 
     - name: Download ${{ inputs.tag }} source code
       env:
@@ -124,22 +133,12 @@ jobs:
     # Docker Hub login disabled — yuezk/gpdev builder images are pulled anonymously.
     # - name: Docker Login
     #   run: echo ${{ secrets.DOCKER_HUB_TOKEN }} | docker login -u ${{ secrets.DOCKER_HUB_USERNAME }} --password-stdin
-    - name: Build ${{ matrix.package }} package in Docker
-      # LIBXML2_STATIC is needed to avoid the dynamic linking issue on different distros
-      run: |
-        docker run --pull=always --rm \
-          -v "$PWD/build-${{ matrix.package }}:/workspace" \
-          -e COREPACK_INTEGRITY_KEYS=0 \
-          -e LIBXML2_STATIC=1 \
-          yuezk/gpdev:${{ matrix.package }}-builder-tauri2
-
-    - name: Install ${{ matrix.package }} package in Docker
-      run: |
-        docker run --pull=always --rm \
-          -e COREPACK_INTEGRITY_KEYS=0 \
-          -v "$PWD/build-${{ matrix.package }}:/workspace" \
-          yuezk/gpdev:${{ matrix.package }}-builder-tauri2 \
-          bash install.sh
+    # The install tests of the packages are in build.yaml; the install.sh of
+    # the gpdev images checks for the upstream GUI, which this backend lacks.
+    - name: Build ${{ matrix.package }} package in a container
+      env:
+        PACKAGE: ${{ matrix.package }}
+      run: gp/scripts/build-package.sh "$PACKAGE" "build-$PACKAGE"
 
     - name: Upload ${{ matrix.package }} package
       uses: actions/upload-artifact@v7
