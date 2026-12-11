@@ -18,14 +18,10 @@ if [ -z "$TAG" ]; then
 fi
 
 # Use this version's changelog.md section as the release notes (falls back to
-# "Release <tag>" if the section is missing). Header format: "## <version> - <date>".
+# "Release <tag>" if the section is missing).
 CHANGELOG="$PROJECT_DIR/changelog.md"
 if [ -f "$CHANGELOG" ]; then
-  NOTES="$(awk -v v="${TAG#v}" '
-    index($0, "## " v) == 1 { p = 1; next }   # this version header — start, drop it
-    /^## [0-9]/ { if (p) exit }               # next version header — stop
-    p
-  ' "$CHANGELOG")"
+  NOTES="$("$SCRIPT_DIR/release-notes.sh" "${TAG#v}" "$CHANGELOG")"
   [ -n "$NOTES" ] && RELEASE_NOTES="$NOTES"
 fi
 
@@ -46,13 +42,13 @@ release_snapshot() {
 
 release_tag() {
   echo "Removing existing release..."
-  gh -R "$REPO" release delete $TAG --yes --cleanup-tag || true
+  gh -R "$REPO" release delete "$TAG" --yes --cleanup-tag || true
 
   echo "Creating release..."
   # Upload the source tarballs and all native packages (deb/rpm/apk/pkg/binary)
   # built by the build-gp matrix. This repo is backend-only; the graphical
   # client (gp-client) is released from its own project.
-  gh -R "$REPO" release create $TAG \
+  gh -R "$REPO" release create "$TAG" \
     --title "$TAG" \
     --notes "$RELEASE_NOTES" \
     "$PROJECT_DIR"/.build/artifacts/artifact-source*/* \

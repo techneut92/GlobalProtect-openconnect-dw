@@ -48,7 +48,6 @@
           inherit pname version;
           src = self;
 
-          # Must be set to true to avoid issues with the Tauri build process
           singleStep = true;
 
           buildInputs =
@@ -63,11 +62,6 @@
               gmp
             ]
             ++ lib.optionals stdenv.isLinux [
-              glib
-              gtk3
-              libsoup_3
-              webkitgtk_4_1
-              glib-networking
               openssl
             ];
 
@@ -81,15 +75,6 @@
             ]
             ++ lib.optionals stdenv.isLinux [
               autoPatchelfHook
-              wrapGAppsHook4
-            ];
-
-          runtimeDependencies =
-            with pkgs;
-            [ ]
-            ++ lib.optionals stdenv.isLinux [
-              libappindicator-gtk3
-              glib-networking
             ];
 
           overrideMain =
@@ -109,14 +94,10 @@
 
           postInstall = ''
             cp -r packaging/files/usr/share $out/share
-            cp -r packaging/files/usr/lib $out/lib
             cp -r packaging/files/usr/libexec $out/libexec
 
-            # Point the SSO-callback scheme handler at the store gpclient.
+            # Point the SSO-callback handler at the store gpclient.
             substituteInPlace $out/share/applications/gpclient.desktop \
-              --replace-fail /usr/bin/gpclient $out/bin/gpclient
-
-            substituteInPlace $out/lib/NetworkManager/dispatcher.d/pre-down.d/gpclient.down \
               --replace-fail /usr/bin/gpclient $out/bin/gpclient
 
             substituteInPlace $out/libexec/gpclient/hipreport.sh \

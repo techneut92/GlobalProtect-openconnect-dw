@@ -14,11 +14,11 @@ version = "1.7.0"
 authors = ["Dylan Westra <dylanwestra@gmail.com>"]
 homepage = "https://github.com/techneut92/GlobalProtect-openconnect-dw"
 edition = "2024"
-license = "GPL-3.0"
+license = "GPL-3.0-only"
 
 [workspace.dependencies]
-# A local path for now; a git rev once gp-protocol 1.7.0 is tagged, then its crates.io release before backend 1.7.0 ships.
-gp-protocol = { path = "../gp-protocol", version = "=1.7.0" }
+# Pinned by rev until gp-protocol 1.7.0 is on crates.io, which it must be before backend 1.7.0 ships.
+gp-protocol = { git = "https://github.com/techneut92/gp-protocol", rev = "0c00fa4b0545e2b84f058012e6c9fded44a41dec", version = "=1.7.0" }
 anyhow = "1.0"
 askama = { version = "0.16", default-features = false, features = ["derive", "std"] }
 base64 = "0.23"
@@ -61,9 +61,6 @@ uuid = "1"
 netdev = "0.48"
 machine-uid = "0.6"
 jiff = "1"
-
-# Tauri dependencies
-tauri = { version = "2" }
 specta = "=2.0.0-rc.29"
 
 [profile.release]

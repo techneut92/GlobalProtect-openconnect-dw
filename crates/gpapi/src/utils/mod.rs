@@ -9,8 +9,6 @@ pub mod openssl;
 pub mod pkcs11;
 pub mod redact;
 pub mod request;
-#[cfg(feature = "tauri")]
-pub mod window;
 pub mod winsign;
 
 mod shutdown_signal;

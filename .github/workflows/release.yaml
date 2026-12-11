@@ -51,9 +51,14 @@ on:
         required: true
         default: true
 
+# The jobs write with the GH_PAT secret; the built-in token only reads.
+permissions: {}
+
 jobs:
   check:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
     - name: Check tag exists
       uses: mukunku/tag-exists-action@v1.7.0
@@ -123,7 +128,7 @@ jobs:
       # LIBXML2_STATIC is needed to avoid the dynamic linking issue on different distros
       run: |
         docker run --pull=always --rm \
-          -v $(pwd)/build-${{ matrix.package }}:/workspace \
+          -v "$PWD/build-${{ matrix.package }}:/workspace" \
           -e COREPACK_INTEGRITY_KEYS=0 \
           -e LIBXML2_STATIC=1 \
           yuezk/gpdev:${{ matrix.package }}-builder-tauri2
@@ -132,7 +137,7 @@ jobs:
       run: |
         docker run --pull=always --rm \
           -e COREPACK_INTEGRITY_KEYS=0 \
-          -v $(pwd)/build-${{ matrix.package }}:/workspace \
+          -v "$PWD/build-${{ matrix.package }}:/workspace" \
           yuezk/gpdev:${{ matrix.package }}-builder-tauri2 \
           bash install.sh
 
@@ -244,8 +249,10 @@ jobs:
           tags+=(-t "$IMAGE:$VERSION" -t "$IMAGE:latest")
         fi
 
-        docker buildx imagetools create "${tags[@]}" \
-          $(printf "$IMAGE@sha256:%s " *)
+        for digest in *; do
+          tags+=("$IMAGE@sha256:$digest")
+        done
+        docker buildx imagetools create "${tags[@]}"
 
         docker buildx imagetools inspect "$IMAGE:$TAG"
 
@@ -280,3 +287,15 @@ jobs:
         tag_name: ${{ inputs.tag }}
         files: |
           gh-release/artifact-*/*
+    # The release now mixes rebuilt and earlier assets: checksum all of them.
+    - name: Attach SHA256SUMS
+      env:
+        GH_TOKEN: ${{ secrets.GH_PAT }}
+        TAG: ${{ inputs.tag }}
+      run: |
+        mkdir assets
+        gh -R techneut92/GlobalProtect-openconnect-dw release download "$TAG" --dir assets
+        rm -f assets/SHA256SUMS
+        (cd assets && sha256sum -- * > ../SHA256SUMS)
+        cat SHA256SUMS
+        gh -R techneut92/GlobalProtect-openconnect-dw release upload "$TAG" SHA256SUMS --clobber

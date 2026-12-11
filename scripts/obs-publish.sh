@@ -41,11 +41,11 @@ sed -i -E "s/^Version: [0-9.]+-[0-9]+$/Version: ${VERSION}-1/" "$PKG.dsc"
 grep -q "^Version: ${VERSION}-1$" "$PKG.dsc" \
   || { echo "ERROR: $PKG.dsc Version was not updated to ${VERSION}-1"; exit 1; }
 
-# 3. The install list and maintainer scripts in packaging/deb/ replace OBS's
-#    copies (debtransform reads debian.<name> as debian/<name>), so the OBS
-#    package cannot drift from the other debs. No other OBS file may still
-#    name a file the package no longer ships.
-DEB_FILES=(globalprotect-openconnect-dw.install postinst postrm)
+# 3. The install list, maintainer scripts and copyright in packaging/deb/
+#    replace OBS's copies (debtransform reads debian.<name> as debian/<name>),
+#    so the OBS package cannot drift from the other debs. No other OBS file
+#    may still name a file the package no longer ships.
+DEB_FILES=(globalprotect-openconnect-dw.install postinst postrm copyright)
 for file in "${DEB_FILES[@]}"; do
   cp "$repo_root/packaging/deb/$file" "debian.$file"
 done
@@ -60,14 +60,7 @@ done
 
 # 4. debian.changelog → prepend an entry generated from changelog.md's section
 #    for this release (fall back to a generic line if the section is missing).
-notes="$(awk -v ver="$VERSION" '
-  function flush() { if (buf != "") { print buf; buf = "" } }
-  $0 ~ "^## "ver" "  {grab=1; next}
-  grab && /^## /     {flush(); exit}
-  grab && /^- /      {flush(); buf = substr($0, 3); next}
-  grab && buf != "" && /^[ ]+[^ ]/ {sub(/^[ ]+/, ""); buf = buf " " $0}
-  END {flush()}
-' "$repo_root/changelog.md" | sed -E 's/\*\*//g; s/[[:space:]]+/ /g')"
+notes="$("$repo_root/scripts/release-notes.sh" --bullets "$VERSION" "$repo_root/changelog.md")"
 [ -n "$notes" ] || notes="Update to ${VERSION}. See https://github.com/techneut92/GlobalProtect-openconnect-dw/releases/tag/v${VERSION}"
 
 {

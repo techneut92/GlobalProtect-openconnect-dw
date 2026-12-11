@@ -98,7 +98,11 @@
 - **Session extension.** Where the portal allows it, the session can be
   extended on the gateway, on request or automatically, and its new end is
   shown. When the gateway sends no warning before the session ends, the
-  backend warns 10 minutes before.
+  backend warns 10 minutes before. A connection made directly to a gateway,
+  or with a saved sign-in, cannot be extended, because neither asks the
+  portal whether it allows extension. The extension repeats the gateway
+  login with `extend-lifetime`; it does not send the gateway the
+  `agentmessage.esp` notice that `gpclient` sends after an extension.
 - **Client certificates as data.** A protocol 6 sign-in or probe takes the
   certificate and key as bytes, which reach openconnect in sealed memory and
   never as a file. A smart-card URI may name only the token and the object;
@@ -111,6 +115,19 @@
   between ESP and TLS and when the tunnel was rebuilt after a drop, and only
   when they changed; openconnect's own reconnect keeps the details of the
   tunnel's setup. The traffic counters come from openconnect, with their age.
+- **`SHA256SUMS` on every release.** Each GitHub release carries a
+  `SHA256SUMS` file with the SHA-256 checksum of every package and tarball on
+  it, so a download can be checked with `sha256sum --check --ignore-missing
+  SHA256SUMS`.
+- CI builds and tests every push to a feature branch, also with `cargo fmt`,
+  `clippy` and the workspace tests, which start a D-Bus daemon of their own.
+  The rpm and deb install tests check the installed `gpservice` on such a
+  bus: its version as GP Client 1.6.1 reads it, `--protocol`, both D-Bus
+  interfaces and `--stop-idle`. Nothing is published from these runs. The
+  Nix build also runs on feature branches and when `Cargo.toml` or
+  `Cargo.lock` change. Every CI job gets a read-only token, and its checkout
+  keeps no credentials; only the job that creates a GitHub release, on a tag
+  or a manual run, may write.
 
 ### Changed
 
@@ -153,7 +170,7 @@
   required.
 - **Building needs Rust 1.95.** Building from source now needs Rust 1.95 or
   newer instead of 1.89, as the newest releases of the backend's dependencies
-  require it.
+  require it: sysinfo 0.40 and specta 2.0.0-rc.29 need 1.95.
 - **Sign-ins send what the official client sends.** Every gateway login now
   also sends `serialno`, `preferred-ip` and `preferred-ipv6`. Gateway logins
   and the portal configuration request now send the portal cookies with
@@ -250,6 +267,43 @@
   the previous tunnel has ended, so two never share the tunnel device, its
   routes or its DNS settings. When the previous tunnel takes longer than 10
   seconds, the new connection fails.
+- **Every package stops an idle backend after an install or upgrade.** The
+  backend still exits after a minute without use, and D-Bus starts the
+  installed version on the next call. Now the rpm also stops an idle backend
+  right after an install or upgrade, in `%posttrans`, so a `dnf` upgrade takes
+  effect at the next connection without `sudo gpservice --stop-idle` or a
+  reboot. The Arch and Alpine packages now also do this after a first
+  install, such as a switch from another package of this backend. A backend
+  with a VPN connection up keeps running and the install still succeeds; once
+  the connection ends, the backend exits within a minute and the next
+  connection starts the new version. On rpm-ostree there is no system bus
+  while the new deployment is put together, so there the reboot into it
+  starts the new version.
+- **The AUR packages are `globalprotect-openconnect-dw` and
+  `globalprotect-openconnect-dw-git`.** The first builds the release tag, the
+  second the newest commit on `main`; they replace this repository's
+  `globalprotect-openconnect-git` PKGBUILD. Both provide `gpclient`,
+  `gpservice` and `gpauth`, conflict with upstream's
+  `globalprotect-openconnect` and with each other, and build with Arch's
+  compiler flags, without LTO and stripping, which the bundled C libraries
+  need. Their install script only stops an idle backend.
+- **The Nix package's `gpclient.desktop` no longer claims
+  `globalprotectcallback:` links.** GP Client registers that scheme for
+  itself when it opens a browser sign-in. For `gpclient connect --browser`,
+  make `gpclient` the handler with `xdg-mime default gpclient.desktop
+  x-scheme-handler/globalprotectcallback`, or use `--browser remote` and paste
+  the link into the terminal. The other packages do not install
+  `gpclient.desktop`.
+- `make rpm` and `make srpm` build in `.build/rpmbuild` instead of
+  `~/rpmbuild`, which they deleted first, and the rpm's `BuildRequires` names
+  the Rust version the build needs.
+- **The packages name their licences as SPDX identifiers:** `GPL-3.0-only`
+  for the backend, `MIT` for gpapi and libxml2, `LGPL-2.1-only` for
+  OpenConnect and `GPL-2.0-or-later` for the vpnc-script, instead of `GPL3`
+  or `GPL-3.0`.
+- The GitHub release notes and the Debian changelog of the OBS package are
+  taken from a version's section of this changelog under a `## [1.7.0] -
+  <date>` header as well as under the older `## 1.6.1 - <date>`.
 
 ### Removed
 
@@ -265,6 +319,18 @@
   `--default-browser`. The `webview-auth` feature of `gpclient` and `gpapi`
   is gone with them, so a build with default features also refuses a portal
   that does not allow sign-in in the system browser, as packaged builds did.
+- **The NetworkManager pre-down hook.** Packages no longer ship
+  `gpclient.down`, and `make install` removes a leftover copy. It ran
+  `gpclient disconnect --wait 3` before any network interface went down, also
+  one the VPN did not use: each one went down 3 seconds late, and a running
+  `gpclient connect` was stopped. Connections of the backend were never
+  affected.
+- The Nix package no longer depends on WebKitGTK, GTK 3, libsoup or
+  libappindicator, which nothing in it uses.
+- The `webview-auth` feature of the `auth` crate and the `tauri` feature of
+  `gpapi`, which nothing builds any more, and with them Tauri, WebKitGTK and
+  GTK in `Cargo.lock`. The DevContainer no longer installs the WebKitGTK,
+  appindicator, librsvg and libxdo packages.
 
 ### Fixed
 
@@ -324,6 +390,16 @@
   gateway login now ends the connection within a second, on both protocols.
   A gateway session issued after the disconnect, or for a tunnel that failed
   before it came up, is logged out.
+- **The vpnc-script removes every route to the gateway.** A connection adds a
+  host route to the gateway through each route that matches its address, such
+  as over both Wi-Fi and Ethernet, but the disconnect removed only one of
+  them; the others stayed until the network changed. It now removes them all,
+  as upstream does.
+- **The packages carry the licence texts.** The rpm, Arch, AUR, apk and
+  binary packages install the licences of the backend, gpapi, OpenConnect and
+  libxml2 in `/usr/share/licenses/<package>`, and the deb names them in its
+  `copyright` file. Before, those packages shipped none of them, although
+  the MIT licences of gpapi and libxml2 ask for their notice with every copy.
 
 ### Security
 

@@ -6,28 +6,38 @@ on:
     paths:
       - "flake.nix"
       - "flake.lock"
+      - "**/Cargo.toml"
+      - "Cargo.lock"
       - ".github/workflows/nix.yaml"
   push:
     branches:
       - main
+      - "feat/**"
       - "fix-nix-flake**"
     paths:
       - "flake.nix"
       - "flake.lock"
+      - "**/Cargo.toml"
+      - "Cargo.lock"
       - ".github/workflows/nix.yaml"
 
 concurrency:
   group: nix-${{ github.ref }}
   cancel-in-progress: true
 
+permissions: {}
+
 jobs:
   nix-build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Checkout (with submodules)
         uses: actions/checkout@v7
         with:
           submodules: recursive
+          persist-credentials: false
 
       - name: Install Nix
         uses: cachix/install-nix-action@v32

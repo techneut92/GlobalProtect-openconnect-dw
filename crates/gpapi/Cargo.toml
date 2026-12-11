@@ -40,7 +40,6 @@ uuid = { workspace = true, features = ["v5"] }
 jiff.workspace = true
 
 # Optional dependencies for features
-tauri = { workspace = true, optional = true }
 clap = { workspace = true, optional = true }
 clap-verbosity-flag = { workspace = true, optional = true }
 
@@ -51,15 +50,10 @@ log-reload = { version = "0.1", optional = true }
 [target.'cfg(any(target_os="macos", target_os="windows"))'.dependencies]
 os_info = { version = "3", default-features = false }
 
-# Dependencies for Linux and other OSes only
-[target.'cfg(not(any(target_os="macos", target_os="windows")))'.dependencies]
-gtk = { version = "0.19", optional = true }
-
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 
 [features]
-tauri = ["dep:tauri", "dep:gtk"]
 clap = ["dep:clap", "dep:clap-verbosity-flag"]
 logger = ["dep:env_logger", "dep:log-reload"]
 # A TLS test server for the tests of other crates.

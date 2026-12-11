@@ -15,6 +15,8 @@ PPA_REVISION ?= 1
 # (gpservice/gpclient/gpauth); the GUI ships separately as a Flatpak.
 PKG_NAME = globalprotect-openconnect-dw
 PKG = $(PKG_NAME)-$(VERSION)
+# The licence texts of the backend and of the code built into it.
+LICENSEDIR ?= /usr/share/licenses/$(PKG_NAME)
 SERIES ?= $(shell lsb_release -cs)
 PUBLISH ?= 0
 
@@ -25,6 +27,12 @@ export OFFLINE_BUILD = $(shell test -f OFFLINE_BUILD && echo "1" || echo "0")
 # If OFFLINE is not set, use OFFLINE_BUILD
 ifndef OFFLINE
 	OFFLINE = $(OFFLINE_BUILD)
+endif
+
+# A tarball has no .git, so it carries the commit `gpservice --version` names.
+GIT_COMMIT = $(shell cat GIT_COMMIT 2>/dev/null || { test -z "$$(git rev-parse --show-prefix 2>/dev/null)" && git rev-parse --short=9 HEAD; } 2>/dev/null)
+ifneq ($(wildcard GIT_COMMIT),)
+export GPSERVICE_GIT_COMMIT = $(shell cat GIT_COMMIT)
 endif
 
 CARGO_BUILD_ARGS = --release
@@ -62,7 +70,8 @@ tarball: clean-tarball
 	fi
 
 	@echo "Creating tarball..."
-	tar --exclude .vendor --exclude target --transform 's,^,${PKG}/,' -czf .build/tarball/${PKG}.tar.gz * .cargo
+	echo "$(GIT_COMMIT)" > .build/tarball/GIT_COMMIT
+	tar --exclude .vendor --exclude target --transform 's,^,${PKG}/,' -czf .build/tarball/${PKG}.tar.gz * .cargo -C .build/tarball GIT_COMMIT
 
 build: build-rs
 
@@ -76,10 +85,7 @@ build-rs:
 		rm -vf rust-toolchain.toml; \
 	fi
 
-	# The whole backend stays lean + webkit-free: gpauth is now a browser-only
-	# SAML helper. The GUI ships separately as an external Flatpak app (gp-client),
-	# so nothing here pulls in webkit2gtk.
-	$(CARGO) build $(CARGO_BUILD_ARGS) -p gpclient -p gpservice -p gpauth --no-default-features
+	$(CARGO) build $(CARGO_BUILD_ARGS) -p gpclient -p gpservice -p gpauth
 
 clean:
 	$(CARGO) clean
@@ -97,9 +103,8 @@ install:
 	install -Dm755 packaging/files/usr/libexec/gpclient/vpnc-script $(DESTDIR)/usr/libexec/gpclient/vpnc-script
 	install -Dm755 packaging/files/usr/libexec/gpclient/hipreport.sh $(DESTDIR)/usr/libexec/gpclient/hipreport.sh
 
-	# NetworkManager disconnect hook. Earlier releases also shipped a resume
-	# hook; remove a leftover copy.
-	install -Dm755 packaging/files/usr/lib/NetworkManager/dispatcher.d/pre-down.d/gpclient.down $(DESTDIR)/usr/lib/NetworkManager/dispatcher.d/pre-down.d/gpclient.down
+	# Earlier releases shipped NetworkManager hooks; remove leftover copies.
+	rm -f $(DESTDIR)/usr/lib/NetworkManager/dispatcher.d/pre-down.d/gpclient.down
 	rm -f $(DESTDIR)/usr/lib/NetworkManager/dispatcher.d/gpclient-nm-hook
 
 	# D-Bus system service (the host backend a Flatpak/native GUI talks to) + the
@@ -110,10 +115,15 @@ install:
 	install -Dm644 packaging/files/usr/share/polkit-1/actions/io.github.techneut92.gpservice.policy $(DESTDIR)/usr/share/polkit-1/actions/io.github.techneut92.gpservice.policy
 	rm -f $(DESTDIR)/usr/share/polkit-1/rules.d/49-gpservice.rules
 
+	install -Dm644 LICENSE $(DESTDIR)$(LICENSEDIR)/LICENSE
+	install -Dm644 crates/gpapi/LICENSE $(DESTDIR)$(LICENSEDIR)/LICENSE-gpapi
+	install -Dm644 crates/openconnect/deps/openconnect/COPYING.LGPL $(DESTDIR)$(LICENSEDIR)/LICENSE-openconnect
+	install -Dm644 crates/openconnect/deps/libxml2/Copyright $(DESTDIR)$(LICENSEDIR)/LICENSE-libxml2
+
 	# A running gpservice keeps the binary it started from; stop it while no VPN
 	# connection is up, so the next connection starts this version. Package
-	# builds install into DESTDIR; the deb, Arch and apk packages run it from
-	# their upgrade hooks.
+	# builds install into DESTDIR; the packages run it from their install and
+	# upgrade scripts.
 	if [ -z "$(DESTDIR)" ]; then /usr/bin/gpservice --stop-idle || true; fi
 
 uninstall:
@@ -134,6 +144,10 @@ uninstall:
 	rm -f $(DESTDIR)/usr/share/polkit-1/rules.d/49-gpservice.rules
 	rm -f $(DESTDIR)/usr/share/polkit-1/actions/io.github.techneut92.gpservice.policy
 
+	rm -f $(DESTDIR)$(LICENSEDIR)/LICENSE $(DESTDIR)$(LICENSEDIR)/LICENSE-gpapi
+	rm -f $(DESTDIR)$(LICENSEDIR)/LICENSE-openconnect $(DESTDIR)$(LICENSEDIR)/LICENSE-libxml2
+	rmdir $(DESTDIR)$(LICENSEDIR) 2>/dev/null || true
+
 clean-debian:
 	rm -rf .build/deb
 
@@ -150,6 +164,7 @@ init-debian: clean-debian tarball
 	cp -f packaging/deb/postrm .build/deb/$(PKG)/debian/postrm
 	cp -f packaging/deb/postinst .build/deb/$(PKG)/debian/postinst
 	cp -f packaging/deb/compat .build/deb/$(PKG)/debian/compat
+	cp -f packaging/deb/copyright .build/deb/$(PKG)/debian/copyright
 
 	# Backend binary package file list (dh_install reads this glob)
 	cp -f packaging/deb/globalprotect-openconnect-dw.install .build/deb/$(PKG)/debian/globalprotect-openconnect-dw.install
@@ -189,8 +204,11 @@ ppa: check-ppa init-debian
 		echo "Skipping ppa publish (PUBLISH=0)"; \
 	fi
 
+# rpmbuild's own tree, inside .build so a build never touches ~/rpmbuild.
+RPM_TOPDIR = $(CURDIR)/.build/rpmbuild
+
 clean-rpm:
-	rm -rf .build/rpm
+	rm -rf .build/rpm .build/rpmbuild
 
 # Generate RPM sepc file
 init-rpm: clean-rpm
@@ -201,6 +219,7 @@ init-rpm: clean-rpm
 
 	sed -i "s/@VERSION@/$(VERSION)/g" .build/rpm/globalprotect-openconnect.spec
 	sed -i "s/@REVISION@/$(REVISION)/g" .build/rpm/globalprotect-openconnect.spec
+	sed -i "s/@RUST_VERSION@/$(RUST_VERSION)/g" .build/rpm/globalprotect-openconnect.spec
 	sed -i "s|@SOURCE@|$(RPM_SOURCE)|g" .build/rpm/globalprotect-openconnect.spec
 	sed -i "s/@DATE@/$(shell LC_ALL=en.US date "+%a %b %d %Y")/g" .build/rpm/globalprotect-openconnect.spec
 
@@ -208,31 +227,27 @@ init-rpm: clean-rpm
 	sed -i "s/@DATE@/$(shell LC_ALL=en.US date -u "+%a %b %e %T %Z %Y")/g" .build/rpm/globalprotect-openconnect.changes
 
 rpm: init-rpm tarball
-	rm -rf $(HOME)/rpmbuild
-	rpmdev-setuptree
-
-	cp .build/tarball/${PKG}.tar.gz $(HOME)/rpmbuild/SOURCES/${PKG_NAME}.tar.gz
-	rpmbuild -ba .build/rpm/globalprotect-openconnect.spec
+	mkdir -p $(RPM_TOPDIR)/SOURCES
+	cp .build/tarball/${PKG}.tar.gz $(RPM_TOPDIR)/SOURCES/${PKG_NAME}.tar.gz
+	rpmbuild -ba --define "_topdir $(RPM_TOPDIR)" .build/rpm/globalprotect-openconnect.spec
 
 	# Copy RPM package from build directory
-	cp $(HOME)/rpmbuild/RPMS/$(shell uname -m)/$(PKG_NAME)*.rpm .build/rpm
+	cp $(RPM_TOPDIR)/RPMS/$(shell uname -m)/$(PKG_NAME)*.rpm .build/rpm
 
 	# Copy the SRPM only for x86_64.
 	if [ "$(shell uname -m)" = "x86_64" ]; then \
-		cp $(HOME)/rpmbuild/SRPMS/$(PKG_NAME)*.rpm .build/rpm; \
+		cp $(RPM_TOPDIR)/SRPMS/$(PKG_NAME)*.rpm .build/rpm; \
 	fi
 
 # Build ONLY the source RPM (no local compile) — COPR/mock builds it in a clean
 # chroot per target. Pair with OFFLINE=1 so the vendored crates are baked into
 # the source tarball (COPR build roots have no network).
 srpm: init-rpm tarball
-	rm -rf $(HOME)/rpmbuild
-	rpmdev-setuptree
+	mkdir -p $(RPM_TOPDIR)/SOURCES
+	cp .build/tarball/${PKG}.tar.gz $(RPM_TOPDIR)/SOURCES/${PKG_NAME}.tar.gz
+	rpmbuild -bs --define "_topdir $(RPM_TOPDIR)" .build/rpm/globalprotect-openconnect.spec
 
-	cp .build/tarball/${PKG}.tar.gz $(HOME)/rpmbuild/SOURCES/${PKG_NAME}.tar.gz
-	rpmbuild -bs .build/rpm/globalprotect-openconnect.spec
-
-	cp $(HOME)/rpmbuild/SRPMS/$(PKG_NAME)*.src.rpm .build/rpm
+	cp $(RPM_TOPDIR)/SRPMS/$(PKG_NAME)*.src.rpm .build/rpm
 
 clean-pkgbuild:
 	rm -rf .build/pkgbuild
@@ -259,6 +274,7 @@ init-apk: clean-apk tarball
 
 	cp .build/tarball/${PKG}.tar.gz .build/apk
 	cp packaging/apk/APKBUILD.in .build/apk/APKBUILD
+	cp packaging/apk/post-install .build/apk/$(PKG_NAME).post-install
 	cp packaging/apk/post-upgrade .build/apk/$(PKG_NAME).post-upgrade
 
 	sed -i "s/@PKG_NAME@/$(PKG_NAME)/g" .build/apk/APKBUILD

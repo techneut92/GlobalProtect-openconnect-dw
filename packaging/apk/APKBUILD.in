@@ -6,7 +6,7 @@ pkgrel=@REVISION@
 pkgdesc="GlobalProtect VPN backend (PKCS#11 fork), based on OpenConnect. Smart-card / SSO / certificate auth."
 url="https://github.com/techneut92/GlobalProtect-openconnect-dw"
 arch="x86_64 aarch64"
-license="GPL-3.0-only"
+license="GPL-3.0-only AND MIT AND LGPL-2.1-only AND GPL-2.0-or-later"
 depends="
 	dbus
 	gmp
@@ -45,7 +45,7 @@ makedepends="
 source="$pkgname-$pkgver.tar.gz"
 builddir="$srcdir/$pkgname-$pkgver"
 options="!check"
-install="$pkgname.post-upgrade"
+install="$pkgname.post-install $pkgname.post-upgrade"
 
 build() {
 	cd "$builddir"
@@ -59,7 +59,7 @@ build() {
 package() {
 	cd "$builddir"
 
-	make install DESTDIR="$pkgdir"
+	make install DESTDIR="$pkgdir" LICENSEDIR="/usr/share/licenses/$pkgname"
 }
 
 sha512sums="
