@@ -101,6 +101,11 @@ expected=$(scripts/release-notes.sh Unreleased changelog.md)
 [ -n "$expected" ] && [ "$(cat "${create%.args}.notes")" = "$expected" ] ||
   fail "v$version-rc.1 does not take the notes of [Unreleased]"
 
+grep -qx -- --verify-tag "$create" || fail "gh-release.sh creates a missing tag"
+if grep -qx -- --cleanup-tag "$work"/calls/*.args; then
+  fail "gh-release.sh deletes the tag of the release it makes again"
+fi
+
 release "v$version"
 if grep -qx -e --prerelease -e --latest=false "$create"; then
   fail "v$version is a prerelease or never the latest"
