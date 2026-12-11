@@ -4,8 +4,7 @@ use std::time::{Duration, Instant};
 use std::{sync::Arc, thread};
 
 use gp_protocol::v5::{
-  ConnectAuthRequest, ConnectInfo, ConnectRequest, ConnectedInfo, DisconnectReason, SessionInfo, SessionWarning,
-  VpnState,
+  ConnectInfo, ConnectRequest, ConnectedInfo, DisconnectReason, SessionInfo, SessionWarning, VpnState,
 };
 use gpapi::utils::pkcs11::token_present;
 use log::{info, warn};
@@ -19,7 +18,6 @@ use crate::guard::{Credential, Vetted};
 /// A request from the D-Bus front-end, already admitted and vetted there.
 pub(crate) enum ServiceRequest {
   Connect(Box<ConnectRequest>, Vetted, Starting),
-  ConnectAuth(Box<ConnectAuthRequest>, Vetted, Starting),
   Disconnect,
 }
 
@@ -94,18 +92,6 @@ impl VpnTaskContext {
       user_disconnect: Arc::new(AtomicBool::new(false)),
       gateway_route: Default::default(),
     }
-  }
-
-  /// Build an MFA prompter that emits `MfaChallenge` on this task's state
-  /// channel and awaits the code parked in `slot` (resolved by `submit_mfa`).
-  pub fn mfa_prompter(&self, slot: crate::auth_flow::MfaSlot) -> crate::auth_flow::MfaPrompter {
-    crate::auth_flow::MfaPrompter::new(self.vpn_state_tx.clone(), slot)
-  }
-
-  /// Build a gateway prompter that emits `GatewaySelect` on this task's state
-  /// channel and awaits the pick parked in `slot` (resolved by `select_gateway`).
-  pub fn gateway_prompter(&self, slot: crate::auth_flow::GatewaySlot) -> crate::auth_flow::GatewayPrompter {
-    crate::auth_flow::GatewayPrompter::new(self.vpn_state_tx.clone(), slot)
   }
 
   /// Count a connect as [`busy`](Self::busy) until the guard drops.
@@ -635,17 +621,10 @@ pub(crate) struct VpnTask {
   req_rx: mpsc::Receiver<ServiceRequest>,
   ctx: Arc<VpnTaskContext>,
   cancel_token: CancellationToken,
-  mfa_slot: crate::auth_flow::MfaSlot,
-  gw_slot: crate::auth_flow::GatewaySlot,
 }
 
 impl VpnTask {
-  pub fn new(
-    req_rx: mpsc::Receiver<ServiceRequest>,
-    vpn_state_tx: watch::Sender<VpnState>,
-    mfa_slot: crate::auth_flow::MfaSlot,
-    gw_slot: crate::auth_flow::GatewaySlot,
-  ) -> Self {
+  pub fn new(req_rx: mpsc::Receiver<ServiceRequest>, vpn_state_tx: watch::Sender<VpnState>) -> Self {
     let ctx = Arc::new(VpnTaskContext::new(vpn_state_tx));
     let cancel_token = CancellationToken::new();
 
@@ -653,8 +632,6 @@ impl VpnTask {
       req_rx,
       ctx,
       cancel_token,
-      mfa_slot,
-      gw_slot,
     }
   }
 
@@ -691,51 +668,18 @@ impl VpnTask {
       if matches!(req, ServiceRequest::Disconnect) {
         std::mem::take(&mut sign_ins).cancel();
       }
-      tokio::spawn(process_request(
-        req,
-        self.ctx.clone(),
-        sign_ins.clone(),
-        self.mfa_slot.clone(),
-        self.gw_slot.clone(),
-      ));
+      tokio::spawn(process_request(req, self.ctx.clone(), sign_ins.clone()));
     }
   }
 }
 
-async fn process_request(
-  req: ServiceRequest,
-  ctx: Arc<VpnTaskContext>,
-  cancelled: CancellationToken,
-  mfa_slot: crate::auth_flow::MfaSlot,
-  gw_slot: crate::auth_flow::GatewaySlot,
-) {
+async fn process_request(req: ServiceRequest, ctx: Arc<VpnTaskContext>, _cancelled: CancellationToken) {
   match req {
     ServiceRequest::Connect(req, vetted, _starting) => {
       ctx.connect(*req, vetted).await;
     }
     ServiceRequest::Disconnect => {
       ctx.disconnect().await;
-    }
-    ServiceRequest::ConnectAuth(req, vetted, _starting) => {
-      // v3 handoff: the backend authenticates (prelogin + gateway login,
-      // including any interactive MFA challenge) then starts the tunnel via the
-      // normal connect path, so state broadcasting is unchanged.
-      let mfa = ctx.mfa_prompter(mfa_slot);
-      let gw = ctx.gateway_prompter(gw_slot);
-      let signed_in = tokio::select! {
-        biased;
-        () = cancelled.cancelled() => Err(anyhow::anyhow!("cancelled by a disconnect")),
-        signed_in = crate::auth_flow::build_connect_request(&req, &vetted, &mfa, &gw) => signed_in,
-      };
-      match signed_in {
-        Ok(request) => ctx.connect(request, vetted).await,
-        Err(err) => {
-          warn!("ConnectAuth failed: {:#}", err);
-          // Surface the failure as a return to Disconnected (the GUI shows the
-          // error via its own probe/labels; a dedicated error channel is TODO).
-          ctx.fail_connect().await;
-        }
-      }
     }
   }
 }
@@ -745,7 +689,7 @@ mod tests {
   use std::fs::{self, File};
   use std::os::fd::OwnedFd;
 
-  use gp_protocol::v5::{AuthCredential, Gateway};
+  use gp_protocol::v5::Gateway;
 
   use super::*;
 
@@ -895,52 +839,6 @@ mod tests {
       assert!(matches!(*state_rx.borrow_and_update(), VpnState::Disconnected(_)));
 
       end(&ctx, release).await;
-    });
-  }
-
-  fn sign_in_to(server: String) -> Box<ConnectAuthRequest> {
-    Box::new(ConnectAuthRequest {
-      server,
-      credential: AuthCredential::Password {
-        username: "user".to_string(),
-        password: "secret".to_string(),
-      },
-      as_gateway: true,
-      certificate: None,
-      sslkey: None,
-      key_password: None,
-      ignore_tls_errors: false,
-      os: None,
-      os_version: None,
-      user_agent: None,
-      args: request().args().clone(),
-    })
-  }
-
-  #[test]
-  fn a_disconnect_ends_the_sign_ins_queued_before_it_and_no_later_one() {
-    block_on(async {
-      let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-      let server = format!("127.0.0.1:{}", silent.local_addr().unwrap().port());
-      let (req_tx, req_rx) = mpsc::channel(4);
-      let (state_tx, _state_rx) = watch::channel(VpnState::disconnected());
-      let mut task = VpnTask::new(req_rx, state_tx, Default::default(), Default::default());
-      let ctx = task.context();
-      tokio::spawn(async move { task.recv().await });
-
-      req_tx.send(ServiceRequest::Disconnect).await.unwrap();
-      let sign_in = ServiceRequest::ConnectAuth(sign_in_to(server), vetted(false), ctx.starting());
-      req_tx.send(sign_in).await.unwrap();
-      tokio::time::sleep(Duration::from_millis(300)).await;
-      assert!(ctx.busy(), "the sign-in ended before the server answered");
-
-      req_tx.send(ServiceRequest::Disconnect).await.unwrap();
-      let deadline = Instant::now() + Duration::from_secs(5);
-      while ctx.busy() {
-        assert!(Instant::now() < deadline, "the disconnect left the sign-in running");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-      }
-      drop(silent);
     });
   }
 

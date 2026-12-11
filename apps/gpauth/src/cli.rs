@@ -157,3 +157,43 @@ pub fn print_auth_result(auth_result: anyhow::Result<SamlAuthData>) {
 
   println!("{}", json!(auth_result));
 }
+
+#[cfg(test)]
+mod tests {
+  use gpapi::process::auth_launcher::SamlAuthLauncher;
+
+  use super::*;
+
+  fn parse(launcher: &SamlAuthLauncher) -> Cli {
+    let args = launcher.args();
+    Cli::try_parse_from(std::iter::once("gpauth").chain(args.iter().copied()))
+      .unwrap_or_else(|err| panic!("gpauth refuses {args:?}: {err}"))
+  }
+
+  #[test]
+  fn gpauth_takes_every_argument_gpclient_starts_it_with() {
+    let launcher = SamlAuthLauncher::new("vpn.example.com")
+      .gateway(true)
+      .saml_request("<html>SAML</html>")
+      .user_agent("PAN GlobalProtect")
+      .os("Windows")
+      .os_version(Some("Microsoft Windows 11 Pro , 64-bit"))
+      .fix_openssl(true)
+      .ignore_tls_errors(true)
+      .browser(Some("default"))
+      .verbose(Some("-vv"));
+    let cli = parse(&launcher);
+    assert_eq!(cli.server, "vpn.example.com");
+    assert!(cli.gateway && cli.fix_openssl && cli.ignore_tls_errors);
+    assert_eq!(cli.saml_request.as_deref(), Some("<html>SAML</html>"));
+    assert_eq!(cli.user_agent, "PAN GlobalProtect");
+    assert_eq!(cli.os.as_str(), "Windows");
+    assert_eq!(cli.os_version.as_deref(), Some("Microsoft Windows 11 Pro , 64-bit"));
+    assert_eq!(cli.browser.as_deref(), Some("default"));
+
+    let plain = SamlAuthLauncher::new("vpn.example.com");
+    assert_eq!(plain.args(), ["vpn.example.com"]);
+    let cli = parse(&plain);
+    assert!(!cli.gateway && cli.browser.is_none());
+  }
+}

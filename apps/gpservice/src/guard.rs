@@ -23,6 +23,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gp_protocol::v5::{AuthCredential, ConnectArgs, ConnectAuthRequest, ConnectRequest, ProbeRequest};
+use gp_protocol::{
+  AuthCredential as WireCredential, ClientCertificate, ConnectAuthRequest as WireRequest, Failure, FailureKind,
+  GatewayMode, RejectedField, Secret, Target,
+};
 use gpapi::utils::pkcs11::{Pkcs11Component, is_pkcs11_uri, pkcs11_attribute_names};
 use gpapi::utils::redact::redact_pkcs11_pin;
 #[cfg(not(any(target_arch = "x86", target_arch = "arm")))]
@@ -30,6 +34,9 @@ use libc::{SYS_setgroups as SYS_SETGROUPS, SYS_setresgid as SYS_SETRESGID, SYS_s
 #[cfg(any(target_arch = "x86", target_arch = "arm"))]
 use libc::{SYS_setgroups32 as SYS_SETGROUPS, SYS_setresgid32 as SYS_SETRESGID, SYS_setresuid32 as SYS_SETRESUID};
 use libc::{c_int, c_long};
+use log::warn;
+
+use crate::failure;
 
 /// The only directories a caller-chosen vpnc-script or CSD wrapper may live in.
 /// `/usr/libexec/gpclient` holds the scripts this project's packages install.
@@ -861,12 +868,7 @@ fn copy_regular_file(file: &OwnedFd, limit: usize) -> io::Result<OwnedFd> {
   if usize::try_from(stat.st_size).ok().is_none_or(|size| size > limit) {
     return Err(too_large());
   }
-  let flags = libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING;
-  // SAFETY: a NUL-terminated name and plain flags.
-  let copy = unsafe { libc::syscall(libc::SYS_memfd_create, c"gpservice-credential".as_ptr(), flags) };
-  cvt(copy)?;
-  // SAFETY: memfd_create returned a new descriptor that nothing else owns.
-  let copy = unsafe { OwnedFd::from_raw_fd(copy as RawFd) };
+  let copy = Memfd::new()?;
   let mut buf = [0u8; 16 * 1024];
   let mut total = 0;
   loop {
@@ -884,28 +886,248 @@ fn copy_regular_file(file: &OwnedFd, limit: usize) -> io::Result<OwnedFd> {
     if total > limit {
       return Err(too_large());
     }
-    let mut chunk = &buf[..read];
-    while !chunk.is_empty() {
+    copy.write(&buf[..read])?;
+  }
+  copy.seal()
+}
+
+/// A new in-memory file for a client certificate or key, named so in
+/// `/proc/<pid>/fd`: written, then sealed against any change. Raw syscalls
+/// only, so the helper can run it.
+pub(crate) struct Memfd(OwnedFd);
+
+impl Memfd {
+  pub(crate) fn new() -> io::Result<Self> {
+    let flags = libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING;
+    // SAFETY: a NUL-terminated name and plain flags.
+    let fd = unsafe { libc::syscall(libc::SYS_memfd_create, c"gp-client-cert".as_ptr(), flags) };
+    cvt(fd)?;
+    // SAFETY: memfd_create returned a new descriptor that nothing else owns.
+    Ok(Self(unsafe { OwnedFd::from_raw_fd(fd as RawFd) }))
+  }
+
+  pub(crate) fn write(&self, mut bytes: &[u8]) -> io::Result<()> {
+    while !bytes.is_empty() {
       // SAFETY: writes from a buffer of the length passed.
-      let written = unsafe { libc::write(copy.as_raw_fd(), chunk.as_ptr().cast(), chunk.len()) };
+      let written = unsafe { libc::write(self.0.as_raw_fd(), bytes.as_ptr().cast(), bytes.len()) };
       match usize::try_from(written) {
         Ok(0) => return Err(io::Error::from_raw_os_error(libc::EIO)),
-        Ok(written) => chunk = &chunk[written..],
+        Ok(written) => bytes = &bytes[written..],
         Err(_) => match io::Error::last_os_error() {
           err if err.kind() == io::ErrorKind::Interrupted => continue,
           err => return Err(err),
         },
       }
     }
+    Ok(())
   }
-  let seals = libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
-  // SAFETY: F_ADD_SEALS takes one integer.
-  cvt(unsafe { libc::fcntl(copy.as_raw_fd(), libc::F_ADD_SEALS, seals) }.into())?;
-  // SAFETY: plain arguments on an open descriptor.
-  if unsafe { libc::lseek(copy.as_raw_fd(), 0, libc::SEEK_SET) } < 0 {
-    return Err(io::Error::last_os_error());
+
+  /// The file sealed against any change, read from its start.
+  pub(crate) fn seal(self) -> io::Result<OwnedFd> {
+    let seals = libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
+    // SAFETY: F_ADD_SEALS takes one integer.
+    cvt(unsafe { libc::fcntl(self.0.as_raw_fd(), libc::F_ADD_SEALS, seals) }.into())?;
+    // SAFETY: plain arguments on an open descriptor.
+    if unsafe { libc::lseek(self.0.as_raw_fd(), 0, libc::SEEK_SET) } < 0 {
+      return Err(io::Error::last_os_error());
+    }
+    Ok(self.0)
   }
-  Ok(copy)
+}
+
+/// `bytes` in a new sealed in-memory file.
+pub(crate) fn sealed(bytes: &[u8]) -> io::Result<OwnedFd> {
+  let memfd = Memfd::new()?;
+  memfd.write(bytes)?;
+  memfd.seal()
+}
+
+/// Why a protocol 6 request is refused before anything runs.
+#[derive(Debug)]
+pub(crate) enum Refusal {
+  /// The request asks for something the service does not allow: `Rejected`.
+  Rejected(Failure),
+  /// The request is malformed: `InvalidRequest`.
+  Invalid(String),
+}
+
+impl Refusal {
+  fn of(caller: Caller, rejection: Rejection) -> Self {
+    warn!("rejected a request from uid {}: {}", caller.uid, rejection.logged());
+    let detail = rejection.to_string();
+    let field = match &rejection {
+      Rejection::Program { .. } => RejectedField::VpncScript,
+      Rejection::Pkcs11Attribute { .. } => RejectedField::Pkcs11Uri,
+      Rejection::File { what, .. } if *what == "client key" => RejectedField::Key,
+      Rejection::File { .. } => RejectedField::Certificate,
+      Rejection::ControlCharacter { .. } => return Self::Invalid(detail),
+    };
+    refused(FailureKind::RequestRejected { field }, &detail)
+  }
+}
+
+fn refused(kind: FailureKind, detail: &str) -> Refusal {
+  Refusal::Rejected(failure::of(kind, detail, None))
+}
+
+/// The target of a v6 `Probe` or `ConnectAuth`: plain texts and a client
+/// certificate the service can use. Certificate and key are bytes, at most
+/// [`gp_protocol::SecretBytes::MAX_LEN`] each, which the request's parser
+/// already enforced.
+pub(crate) fn vet_target(target: &Target, caller: Caller) -> Result<(), Refusal> {
+  let profile = &target.profile;
+  plain("server", &target.server)
+    .and_then(|()| {
+      plain_text([
+        ("OS version", profile.os_version.as_deref()),
+        ("user agent", profile.user_agent.as_deref()),
+        ("client version", profile.client_version.as_deref()),
+      ])
+    })
+    .map_err(|rejection| Refusal::of(caller, rejection))?;
+  match &target.client_certificate {
+    None => Ok(()),
+    Some(ClientCertificate::Pkcs11 { uri, pin }) => {
+      plain("client certificate", uri)
+        .and_then(|()| plain_text([("PIN", pin.as_ref().map(Secret::expose))]))
+        .map_err(|rejection| Refusal::of(caller, rejection))?;
+      pkcs11_object(uri)
+    }
+    Some(ClientCertificate::File {
+      certificate,
+      key,
+      key_password,
+    }) => {
+      let empty = |field, what| {
+        refused(
+          FailureKind::RequestRejected { field },
+          &format!("The client {what} is empty"),
+        )
+      };
+      if certificate.expose().is_empty() {
+        return Err(empty(RejectedField::Certificate, "certificate"));
+      }
+      if key.as_ref().is_some_and(|key| key.expose().is_empty()) {
+        return Err(empty(RejectedField::Key, "key"));
+      }
+      plain_text([("key password", key_password.as_ref().map(Secret::expose))])
+        .map_err(|rejection| Refusal::of(caller, rejection))
+    }
+  }
+}
+
+/// A v6 `pkcs11:` URI names a token and an object only; the PIN travels on
+/// its own (design 3.6).
+fn pkcs11_object(uri: &str) -> Result<(), Refusal> {
+  let rejected = |detail: String| {
+    refused(
+      FailureKind::RequestRejected {
+        field: RejectedField::Pkcs11Uri,
+      },
+      &detail,
+    )
+  };
+  if !is_pkcs11_uri(uri) {
+    return Err(rejected("The client certificate is not a pkcs11: URI".to_string()));
+  }
+  let refused_attribute = pkcs11_attribute_names(uri)
+    .into_iter()
+    .find(|(component, name)| *component == Pkcs11Component::Query || !PKCS11_PATH_ATTRIBUTES.contains(&name.as_str()));
+  match refused_attribute {
+    None => Ok(()),
+    Some((_, name)) => Err(rejected(format!(
+      "The client certificate uses {}, which is not accepted. A pkcs11: URI may only name a token and an \
+       object; the PIN goes in its own field",
+      Pkcs11Attribute::new(&name)
+    ))),
+  }
+}
+
+/// A v6 `ConnectAuth`, checked as [`vet_target`] does and with its
+/// vpnc-script replaced by the canonical path of a trusted program.
+pub(crate) fn vet_sign_in(request: &mut WireRequest, caller: Caller) -> Result<(), Refusal> {
+  vet_sign_in_at(request, caller, &Anchor::system())
+}
+
+fn vet_sign_in_at(request: &mut WireRequest, caller: Caller, anchor: &Anchor) -> Result<(), Refusal> {
+  vet_target(&request.target, caller)?;
+  let texts = |request: &WireRequest| -> Result<(), Rejection> {
+    match &request.credential {
+      WireCredential::Password { username, password } => plain_text([
+        ("username", Some(username.as_str())),
+        ("password", Some(password.expose())),
+      ])?,
+      WireCredential::Saml {
+        username,
+        prelogin_cookie,
+        portal_userauthcookie,
+        token,
+      } => plain_text([
+        ("username", Some(username.as_str())),
+        ("prelogin cookie", prelogin_cookie.as_ref().map(Secret::expose)),
+        ("portal user cookie", portal_userauthcookie.as_ref().map(Secret::expose)),
+        ("token", token.as_ref().map(Secret::expose)),
+      ])?,
+      WireCredential::SavedSignIn { sign_in } => plain_text([
+        ("saved server", Some(sign_in.server.as_str())),
+        ("username", Some(sign_in.username.as_str())),
+        ("host ID", Some(sign_in.host_id.as_str())),
+        ("last gateway", Some(sign_in.last_gateway.address.as_str())),
+        ("last gateway name", Some(sign_in.last_gateway.name.as_str())),
+        ("portal user cookie", Some(sign_in.user_auth_cookie.expose())),
+        (
+          "portal prelogon cookie",
+          sign_in.prelogon_user_auth_cookie.as_ref().map(Secret::expose),
+        ),
+      ])?,
+    }
+    if let GatewayMode::Fixed { address } = &request.gateway {
+      plain("gateway", address)?;
+    }
+    plain_text([("local hostname", request.tunnel.local_hostname.as_deref())])?;
+    plain_text(
+      request
+        .tunnel
+        .dns_domains
+        .iter()
+        .map(|domain| ("DNS domain", Some(domain))),
+    )
+  };
+  texts(request).map_err(|rejection| Refusal::of(caller, rejection))?;
+  let script = request
+    .tunnel
+    .vpnc_script
+    .as_deref()
+    .map(str::trim)
+    .filter(|script| !script.is_empty())
+    .map(|script| plain("vpnc-script", script).and_then(|()| trusted_program("vpnc-script", script, caller, anchor)))
+    .transpose()
+    .map_err(|rejection| Refusal::of(caller, rejection))?;
+  request.tunnel.vpnc_script = script;
+  Ok(())
+}
+
+/// The executables in the allowed directories that a request may name as
+/// its vpnc-script, sorted.
+pub(crate) fn vpnc_scripts() -> Vec<String> {
+  // SAFETY: geteuid cannot fail.
+  let caller = Caller {
+    uid: unsafe { libc::geteuid() },
+  };
+  vpnc_scripts_at(caller, &Anchor::system())
+}
+
+fn vpnc_scripts_at(caller: Caller, anchor: &Anchor) -> Vec<String> {
+  let mut scripts: Vec<String> = TRUSTED_PROGRAM_DIRS
+    .iter()
+    .filter_map(|dir| fs::read_dir(anchor.root.join(dir.trim_start_matches('/'))).ok())
+    .flat_map(|entries| entries.filter_map(Result::ok))
+    .map(|entry| entry.path().to_string_lossy().into_owned())
+    .filter(|path| trusted_program("vpnc-script", path, caller, anchor).is_ok())
+    .collect();
+  scripts.sort();
+  scripts.dedup();
+  scripts
 }
 
 #[cfg(test)]
@@ -1893,5 +2115,103 @@ mod tests {
     assert!(matches!(Vetted::connect(req, me()), Err(Rejection::File { .. })));
     let req = connect_request(|req| req.with_sslkey(link));
     assert!(matches!(Vetted::connect(req, me()), Err(Rejection::File { .. })));
+  }
+
+  fn wire_request(certificate: Option<ClientCertificate>, vpnc_script: Option<&str>) -> WireRequest {
+    let mut request = crate::attempt::fake::request();
+    request.target.client_certificate = certificate;
+    request.tunnel.vpnc_script = vpnc_script.map(str::to_owned);
+    request
+  }
+
+  fn rejected_kind(refusal: Refusal) -> FailureKind {
+    match refusal {
+      Refusal::Rejected(failure) => failure.kind,
+      Refusal::Invalid(message) => panic!("invalid: {message}"),
+    }
+  }
+
+  #[test]
+  fn v6_refusals_name_the_field() {
+    let rejected = |field| FailureKind::RequestRejected { field };
+    let with_pin = ClientCertificate::Pkcs11 {
+      uri: "pkcs11:id=%01?pin-value=1234".to_string(),
+      pin: None,
+    };
+    let refused = vet_target(&wire_request(Some(with_pin), None).target, me()).unwrap_err();
+    assert_eq!(rejected_kind(refused), rejected(RejectedField::Pkcs11Uri));
+    let module = ClientCertificate::Pkcs11 {
+      uri: "pkcs11:module-path=/tmp/evil.so;id=%01".to_string(),
+      pin: None,
+    };
+    let mut request = wire_request(Some(module), None);
+    assert_eq!(
+      rejected_kind(vet_sign_in(&mut request, me()).unwrap_err()),
+      rejected(RejectedField::Pkcs11Uri)
+    );
+    let mut request = wire_request(None, Some("/tmp/script.sh"));
+    assert_eq!(
+      rejected_kind(vet_sign_in(&mut request, me()).unwrap_err()),
+      rejected(RejectedField::VpncScript)
+    );
+    let empty = ClientCertificate::File {
+      certificate: gp_protocol::SecretBytes::default(),
+      key: None,
+      key_password: None,
+    };
+    let refused = vet_target(&wire_request(Some(empty), None).target, me()).unwrap_err();
+    assert_eq!(rejected_kind(refused), rejected(RejectedField::Certificate));
+    let mut nul = wire_request(None, None);
+    nul.target.profile.user_agent = Some("x\0".to_string());
+    assert!(matches!(vet_sign_in(&mut nul, me()), Err(Refusal::Invalid(_))));
+    let mut fixed = wire_request(None, None);
+    fixed.gateway = GatewayMode::Fixed {
+      address: "gw\n.example.com".to_string(),
+    };
+    assert!(matches!(vet_sign_in(&mut fixed, me()), Err(Refusal::Invalid(_))));
+  }
+
+  #[test]
+  fn a_v6_sign_in_keeps_a_token_uri_and_the_canonical_trusted_script() {
+    let (dir, anchor) = anchored_tree();
+    let script = script(dir.path(), "etc/vpnc", "vpnc-script", 0o755);
+    let smart_card = ClientCertificate::Pkcs11 {
+      uri: "pkcs11:token=PIV;id=%01;type=cert".to_string(),
+      pin: Some(Secret::new("S3cr3t-PIN-4711")),
+    };
+    let padded = format!("  {}  ", script.display());
+    let mut request = wire_request(Some(smart_card), Some(&padded));
+    vet_sign_in_at(&mut request, me(), &anchor).unwrap();
+    assert_eq!(request.tunnel.vpnc_script.as_deref(), Some(canonical(&script).as_str()));
+
+    let mut blank = wire_request(None, Some("   "));
+    vet_sign_in_at(&mut blank, me(), &anchor).unwrap();
+    assert_eq!(blank.tunnel.vpnc_script, None);
+  }
+
+  #[test]
+  fn listed_scripts_pass_the_checks() {
+    let (dir, anchor) = anchored_tree();
+    let good = script(dir.path(), "etc/vpnc", "vpnc-script", 0o755);
+    let other = script(dir.path(), "usr/libexec/gpclient", "hipreport.sh", 0o755);
+    script(dir.path(), "etc/vpnc", "not-executable", 0o644);
+    script(dir.path(), "etc/vpnc", "group-writable", 0o775);
+    script(dir.path(), "opt/elsewhere", "outside", 0o755);
+    let outside = dir.path().join("opt/elsewhere/outside");
+    symlink(&outside, dir.path().join("etc/vpnc/link-outside")).unwrap();
+    let listed = vpnc_scripts_at(me(), &anchor);
+    assert_eq!(
+      listed,
+      vec![
+        good.to_string_lossy().into_owned(),
+        other.to_string_lossy().into_owned()
+      ]
+    );
+
+    let stranger = Anchor {
+      owner: anchor.owner + 1,
+      ..anchor
+    };
+    assert!(vpnc_scripts_at(me(), &stranger).is_empty());
   }
 }

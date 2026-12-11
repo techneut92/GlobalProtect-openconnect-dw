@@ -174,18 +174,6 @@ pub(crate) struct ConnectArgs {
   )]
   no_xmlpost: bool,
 
-  #[cfg(feature = "webview-auth")]
-  #[arg(long, help = "The HiDPI mode, useful for high-resolution screens")]
-  hidpi: bool,
-
-  #[cfg(feature = "webview-auth")]
-  #[arg(long, help = "Do not reuse the remembered authentication cookie")]
-  clean: bool,
-
-  #[cfg(feature = "webview-auth")]
-  #[arg(long, help = "Deprecated: Use the `--browser` option instead")]
-  default_browser: bool,
-
   #[arg(
     long,
     help = "Use external browser authentication. With no value, auto-select Chrome, Firefox, then system default.\nUse `default` for the system default browser, `remote` for headless servers,\nor the path to the browser executable.",
@@ -290,11 +278,6 @@ impl<'a> ConnectHandler<'a> {
   }
 
   pub(crate) async fn handle(&self) -> anyhow::Result<()> {
-    #[cfg(feature = "webview-auth")]
-    if self.args.default_browser && self.args.browser.is_some() {
-      bail!("Cannot use `--default-browser` and `--browser` options at the same time");
-    }
-
     // Warn if deprecated options are used and will be removed in the future
     if self.args.csd_user.is_some() {
       warn!(
@@ -786,15 +769,9 @@ impl<'a> ConnectHandler<'a> {
 
     match prelogin {
       Prelogin::Saml(prelogin) => {
-        let browser = if prelogin.support_default_browser() {
-          self.args.browser.as_deref()
-        } else if !cfg!(feature = "webview-auth") {
-          bail!(
-            "The server does not support authentication via the default browser and the gpclient is not built with the `webview-auth` feature"
-          );
-        } else {
-          None
-        };
+        if !prelogin.support_default_browser() {
+          bail!("The server does not support authentication in the system browser, which gpauth signs in with");
+        }
         let os_version = self.args.os_version();
         let verbose = self.shared_args.verbose.to_verbose_arg();
         let user_agent = self.user_agent();
@@ -806,16 +783,8 @@ impl<'a> ConnectHandler<'a> {
           .os_version(Some(os_version))
           .fix_openssl(self.shared_args.fix_openssl)
           .ignore_tls_errors(self.shared_args.ignore_tls_errors)
-          .browser(browser)
+          .browser(self.args.browser.as_deref())
           .verbose(verbose);
-
-        #[cfg(feature = "webview-auth")]
-        let use_default_browser = prelogin.support_default_browser() && self.args.default_browser;
-        #[cfg(feature = "webview-auth")]
-        let auth_launcher = auth_launcher
-          .hidpi(self.args.hidpi)
-          .clean(self.args.clean)
-          .default_browser(use_default_browser);
 
         let cred = auth_launcher.launch().await?;
         Ok(cred)

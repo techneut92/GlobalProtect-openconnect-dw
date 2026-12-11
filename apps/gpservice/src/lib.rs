@@ -5,12 +5,15 @@ mod attempt;
 mod auth_flow;
 mod backoff;
 mod cli;
+mod client_identity;
 pub mod compat_v5;
 mod dbus;
 mod failure;
 mod gateway_pin;
+mod gateway_sessions;
 mod guard;
 mod legacy;
+mod session_runtime;
 mod sleep_monitor;
 mod upgrade;
 #[allow(dead_code)] // the 1.6.1 request queue, which the attempt machine replaced; B5 rewrites the module

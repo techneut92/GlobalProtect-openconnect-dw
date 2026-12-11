@@ -10,10 +10,11 @@ use xmltree::{Element, EmitterConfig, XMLNode};
 
 const MASK: &str = "[**********]";
 
-/// The form and query parameters that carry a sign-in secret or the user name.
+/// The form and query parameters that carry a sign-in secret, an MFA answer
+/// or the user name; a quoted value is masked up to its closing quote.
 static SECRET_PARAM: LazyLock<Regex> = LazyLock::new(|| {
   Regex::new(
-    r"(^|[?&\s\x22'(,])(portal-prelogonuserauthcookie|portal-userauthcookie|prelogin-cookie|authcookie|passwd|token|user)=([^&;\s\x22'<>]*)",
+    r#"(^|[?&\s\x22'(,])(portal-prelogonuserauthcookie|portal-userauthcookie|prelogin-cookie|authcookie|passwd|password|inputStr|token|user)=('[^']*'?|"[^"]*"?|[^&;\s\x22'<>]*)"#,
   )
   .unwrap()
 });
@@ -21,7 +22,7 @@ static SECRET_PARAM: LazyLock<Regex> = LazyLock::new(|| {
 /// The same values as XML elements, as in a login or config response.
 static SECRET_ELEMENT: LazyLock<Regex> = LazyLock::new(|| {
   Regex::new(
-    r"(?s)(<(?:portal-prelogonuserauthcookie|portal-userauthcookie|prelogin-cookie|authcookie|token|user|saml-username|username)>)(<!\[CDATA\[.*?\]\]>|[^<]*)",
+    r"(?s)(<(?:portal-prelogonuserauthcookie|portal-userauthcookie|prelogin-cookie|authcookie|passwd|password|token|user|saml-username|username)>)(<!\[CDATA\[.*?\]\]>|[^<]*)",
   )
   .unwrap()
 });
@@ -29,7 +30,7 @@ static SECRET_ELEMENT: LazyLock<Regex> = LazyLock::new(|| {
 /// The same values in the JSON of a SAML result or a cached cookie.
 static SECRET_JSON: LazyLock<Regex> = LazyLock::new(|| {
   Regex::new(
-    r#"("(?:preloginCookie|portalUserauthcookie|userAuthCookie|prelogonUserAuthCookie|token|username)"\s*:\s*")([^"]*)"#,
+    r#"("(?:preloginCookie|portalUserauthcookie|userAuthCookie|prelogonUserAuthCookie|passwd|password|pin|token|user|username)"\s*:\s*")([^"]*)"#,
   )
   .unwrap()
 });
@@ -113,12 +114,17 @@ impl Redaction {
   }
 }
 
-/// Mask the sign-in cookies, the CAS token, the password and the user name
-/// wherever a log line carries them: as form or query parameters, XML
-/// elements or JSON fields, and in openconnect's dump of the getconfig answer.
-/// Positional, so a short value never masks the wrong part of the line.
+/// Mask the sign-in cookies, the CAS token, passwords, MFA answers, PINs and
+/// the user name wherever a text carries them: as form or query parameters,
+/// XML elements or JSON fields, as a `pkcs11:` URI's `pin-value`, and in
+/// openconnect's dump of the getconfig answer. Positional, so a short value
+/// never masks the wrong part of the line. The one redaction of the logs and
+/// of the failure details gpservice sends.
 pub fn redact_secrets(text: &str) -> Cow<'_, str> {
   let mut text = Cow::Borrowed(text);
+  if text.contains("pin-value=") {
+    text = Cow::Owned(redact_pkcs11_pin(&text));
+  }
   if let Some(pos) = text.find(GETCONFIG_DUMP) {
     let (head, body) = text.split_at(pos + GETCONFIG_DUMP.len());
     text = Cow::Owned(format!("{head}\n{}", redact_xml(body.trim().as_bytes())));
@@ -525,6 +531,25 @@ mod tests {
       redact_secrets(short),
       "https://gw.example.test/ssl-vpn/login.esp?user=[**********]&clientos=a"
     );
+  }
+
+  #[test]
+  fn passwords_mfa_answers_pins_and_quoted_values_are_masked() {
+    let canaries = ["cookie-ABCDEF", "hunter2-pw", "S3cr3t-PIN-4711", "alice"];
+    for line in [
+      "{\"passwd\":\"hunter2-pw\",\"user\":\"alice\"}",
+      "pkcs11:id=%01?pin-value=S3cr3t-PIN-4711 refused",
+      "password='hunter2-pw' inputStr=cookie-ABCDEF",
+      "passwd=\"hunter2-pw S3cr3t-PIN-4711\" refused",
+      "{\"password\":\"hunter2-pw S3cr3t-PIN-4711\"}",
+      "<password>hunter2-pw</password> user=\"alice\"",
+    ] {
+      let redacted = redact_secrets(line);
+      for canary in canaries {
+        assert!(!redacted.contains(canary), "{redacted}");
+      }
+      assert_eq!(redact_secrets(&redacted), redacted, "masking twice changes nothing");
+    }
   }
 
   #[test]

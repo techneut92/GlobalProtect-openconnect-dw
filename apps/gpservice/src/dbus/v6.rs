@@ -12,8 +12,7 @@ use zbus::object_server::SignalEmitter;
 use super::{Active, Core, IN_USE, Interface, NotStarted, RESTARTING, Refused, state_json};
 use crate::attempt::{AnswerError, AttemptFlags, AttemptInput, ExtendError, Request};
 use crate::cli::VERSION;
-use crate::guard::{self, Caller};
-use crate::legacy::{self, Refusal};
+use crate::guard::{self, Caller, Refusal};
 
 #[derive(Debug, zbus::DBusError)]
 #[zbus(prefix = "io.github.techneut92.GPService2.Error")]
@@ -108,16 +107,16 @@ impl Service2 {
     let (caller, _active) = self.admit(&header).await?;
     let request: ProbeRequest = parse(&request, "ProbeRequest")?;
     let probing = self.core.start_probe(caller).ok_or_else(in_use)?;
-    let (request, vetted) = self
+    let target = self
       .core
-      .vet(move || legacy::vet_probe(&request.target, caller))
+      .vet(move || guard::vet_target(&request.target, caller).map(|()| request.target))
       .await
       .ok_or_else(|| V6Error::ZBus(zbus::Error::Failure("request check failed".into())))?
       .map_err(refused)?;
     let reply = self
       .core
       .tokio
-      .spawn(legacy::probe(request, vetted, probing))
+      .spawn(crate::auth_flow::probe_target(target, caller, probing))
       .await
       .map_err(|e| V6Error::ZBus(zbus::Error::Failure(format!("probe task failed: {e}"))))?;
     json(&reply)
@@ -130,10 +129,12 @@ impl Service2 {
     if self.core.machine.active() {
       return Err(V6Error::Busy("An attempt is running".into()));
     }
-    let checked = request.clone();
-    let legacy = self
+    let request = self
       .core
-      .vet(move || legacy::vet_sign_in(&checked, caller))
+      .vet(move || {
+        let mut request = request;
+        guard::vet_sign_in(&mut request, caller).map(|()| request)
+      })
       .await
       .ok_or_else(|| V6Error::ZBus(zbus::Error::Failure("request check failed".into())))?
       .map_err(refused)?;
@@ -141,7 +142,7 @@ impl Service2 {
       request: Request::SignIn(Box::new(request)),
       flags: AttemptFlags::default(),
       caller,
-      legacy: Some(legacy),
+      legacy: None,
     };
     self.core.start(&header, caller, input).map_err(|not| match not {
       NotStarted::InUse => in_use(),
@@ -222,7 +223,7 @@ impl Service2 {
   pub(crate) async fn vpnc_scripts(&self) -> Result<Vec<String>> {
     self
       .core
-      .vet(|| Ok::<_, ()>(legacy::vpnc_scripts()))
+      .vet(|| Ok::<_, ()>(guard::vpnc_scripts()))
       .await
       .and_then(|scripts| scripts.ok())
       .ok_or_else(|| V6Error::ZBus(zbus::Error::Failure("listing the scripts failed".into())))

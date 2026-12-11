@@ -61,5 +61,4 @@ tokio = { workspace = true, features = ["rt-multi-thread"] }
 [features]
 tauri = ["dep:tauri", "dep:gtk"]
 clap = ["dep:clap", "dep:clap-verbosity-flag"]
-webview-auth = []
 logger = ["dep:env_logger", "dep:log-reload"]

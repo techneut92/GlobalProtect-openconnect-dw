@@ -1,3 +1,4 @@
+use std::fmt;
 use std::time::Duration;
 
 use common::constants::{GP_CLIENT_VERSION_LINUX, GP_CLIENT_VERSION_MACOS, GP_CLIENT_VERSION_WINDOWS, GP_USER_AGENT};
@@ -8,6 +9,7 @@ use specta::Type;
 
 use crate::portal::PreloginBrowserMode;
 use crate::utils::host_utils;
+use crate::utils::redact::redact_pkcs11_pin;
 use crate::utils::request::{ClientCertificateData, create_identity, create_identity_from_bytes};
 
 /// Client OS reported to the portal/gateway and carried in connect requests.
@@ -80,7 +82,7 @@ impl From<&str> for ClientOs {
   }
 }
 
-#[derive(Debug, Serialize, Deserialize, Type, Default, Clone)]
+#[derive(Serialize, Deserialize, Type, Default, Clone)]
 pub struct GpParams {
   is_gateway: bool,
   user_agent: String,
@@ -112,6 +114,32 @@ pub struct GpParams {
   // Used for MFA
   input_str: Option<String>,
   otp: Option<String>,
+}
+
+/// The key password, a PIN in the certificate URI and the MFA answer never
+/// show.
+impl fmt::Debug for GpParams {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("GpParams")
+      .field("is_gateway", &self.is_gateway)
+      .field("user_agent", &self.user_agent)
+      .field("client_os", &self.client_os)
+      .field("os_version", &self.os_version)
+      .field("client_version", &self.client_version)
+      .field("computer", &self.computer)
+      .field("host_id", &self.host_id)
+      .field("serialno", &self.serialno)
+      .field("prelogin_browser_mode", &self.prelogin_browser_mode)
+      .field("ignore_tls_errors", &self.ignore_tls_errors)
+      .field("certificate", &self.certificate.as_deref().map(redact_pkcs11_pin))
+      .field("sslkey", &self.sslkey)
+      .field("key_password", &self.key_password.is_some())
+      .field("certificate_data", &self.certificate_data)
+      .field("pkcs11_user", &self.pkcs11_user)
+      .field("input_str", &self.input_str.is_some())
+      .field("otp", &self.otp.is_some())
+      .finish()
+  }
 }
 
 /// Stable per-machine UUID (same derivation the HIP report uses)
@@ -453,6 +481,22 @@ mod tests {
     test_support::{http_response, issue, serve_tls},
     utils::pkcs11::build_client_config,
   };
+
+  #[test]
+  fn debug_shows_no_key_password_pin_or_mfa_answer() {
+    let mut params = GpParams::builder()
+      .certificate(Some("pkcs11:id=%01?pin-value=S3cr3t-PIN-4711".to_string()))
+      .key_password(Some("hunter2-pw".to_string()))
+      .build();
+    params.set_input_str("INPUT-SENTINEL");
+    params.set_otp("123456");
+    let debug = format!("{params:?}");
+    for secret in ["hunter2-pw", "S3cr3t-PIN-4711", "INPUT-SENTINEL", "123456"] {
+      assert!(!debug.contains(secret), "{debug}");
+    }
+    assert!(debug.contains("key_password: true"), "{debug}");
+    assert!(debug.contains("pkcs11:id=%01?pin-value="), "{debug}");
+  }
 
   #[test]
   fn each_client_os_reports_its_own_client_version() {

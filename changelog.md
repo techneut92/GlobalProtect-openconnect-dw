@@ -71,6 +71,40 @@
   except root, read no connection and no traffic counters. Reading the state,
   the counters or the vpnc-scripts is not an authorised call, so it does not
   keep the backend running.
+- **The backend signs in for protocol 6.** A protocol 6 `ConnectAuth` signs
+  in to the portal and its gateways in the backend, with the gateway mode
+  of the request: ask, automatic or a fixed gateway. A gateway is signed in
+  to with the portal's cookie when the portal gave one. When it gave none, or
+  the gateway refuses it, the backend asks for that gateway's own sign-in,
+  whose prompt the client reads with `PromptDetails`, and asks again after a
+  wrong password. In automatic mode the portal's gateways are tried in order:
+  a gateway that cannot be reached, or whose sign-in fails for another reason
+  than a refused cookie, is skipped, and when a tunnel fails before it comes
+  up the next gateway is tried. The connection lists the gateways it skipped
+  and why; when no gateway is left, the failure names each one and why it
+  failed. The portal's and the gateway's MFA codes are asked for, and a code
+  the server then refuses fails as such. A gateway session that is not a
+  tunnel is logged out and refused.
+- **Saved sign-ins.** With "remember sign-in", the portal cookies of a sign-in
+  can be taken once with `TakeIssuedSignIn`, when a gateway accepted them. A
+  saved sign-in logs in to its gateway directly, without the portal: the
+  fixed gateway, or the last one. When that gateway refuses its cookie, or
+  it holds none a gateway can take, the sign-in fails as
+  `savedSignInRejected`; any other failure, such as a refused MFA code, is
+  reported as it is.
+  When it cannot be reached, a fixed gateway fails as a network error and the
+  sign-in stays saved; in ask or automatic mode the portal is asked once for
+  its other gateways.
+- **Session extension.** Where the portal allows it, the session can be
+  extended on the gateway, on request or automatically, and its new end is
+  shown. When the gateway sends no warning before the session ends, the
+  backend warns 10 minutes before.
+- **Client certificates as data.** A protocol 6 sign-in or probe takes the
+  certificate and key as bytes, which reach openconnect in sealed memory and
+  never as a file. A smart-card URI may name only the token and the object;
+  the PIN has its own field.
+- **Protocol 6 `Probe`** reports what the server asks for, with the SAML
+  binding and whether the system browser may be used, or a typed error.
 
 ### Changed
 
@@ -168,6 +202,19 @@
   sign-in now passes through `disconnecting` as well. A `Connect` or
   `ConnectAuth` sent while the previous connection is still being torn down
   is answered once the teardown has ended, and the new connection starts then.
+- **The official client version by default.** A backend sign-in that names
+  no client version reports the version of the official client of its OS,
+  as `gpclient` does, for GP Client 1.6.1 too.
+- **Protocol 5 sign-ins use the same sign-in as protocol 6.** GP Client
+  1.6.1 sees the same states as before; a gateway that refuses the portal's
+  cookie still ends its sign-in, as protocol 5 has no prompt for the
+  gateway's own sign-in. The gateway login now sends what the official
+  client sends: it names the gateway and reports the choice as automatic
+  (`selection-type=auto`), also for a gateway picked from the list, sends
+  the gateway's IPv4 address as `server`, and carries the password of a
+  password sign-in to the portal, for a gateway that asks for it again. A
+  smart-card error in the portal's prelogin now ends the sign-in, where
+  1.6.1 went on without the portal's region.
 
 ### Removed
 
@@ -177,6 +224,12 @@
   backend lock file that is never written; it now stops only a running
   `gpclient connect`. `gpapi::utils::lock_file` and the
   `GP_SERVICE_LOCK_FILE` constant are gone with it.
+- **`gpclient connect --hidpi`, `--clean` and `--default-browser`.** They
+  belonged to a sign-in window `gpauth` no longer has, and `gpauth` refused
+  them, so a sign-in with any of them failed. `--browser default` replaces
+  `--default-browser`. The `webview-auth` feature of `gpclient` and `gpapi`
+  is gone with them, so a build with default features also refuses a portal
+  that does not allow sign-in in the system browser, as packaged builds did.
 
 ### Fixed
 
@@ -231,6 +284,11 @@
 - **HIP reports during a `gpclient connect` session.** `gpclient hip`, which
   the HIP wrapper runs while the tunnel is up, no longer refuses to start
   because `gpclient connect` is running.
+- **A disconnect during the sign-in ends it.** A disconnect during the
+  prelogin, the portal configuration, an MFA prompt, the gateway choice or the
+  gateway login now ends the connection within a second, on both protocols.
+  A gateway session issued after the disconnect, or for a tunnel that failed
+  before it came up, is logged out.
 
 ### Security
 
@@ -250,6 +308,13 @@
   `prelogin-cookie`, `token`, `user` and `passwd` in every log line, also in
   openconnect's dump of the gateway configuration, and `gpclient` and `gpauth`
   mask a smart-card PIN too. SAML sign-in data is logged by length only.
+- **Error details are masked as the logs are.** The error details the
+  backend sends now mask user names as well, with the same rule as its logs.
+  The logs now also mask `password`, `inputStr`, a smart-card PIN and quoted
+  values.
+- **`GpParams` prints no secrets.** Its debug output showed the key password,
+  the MFA answer and a PIN in the certificate URI; it now shows only whether
+  the password and the MFA answer are set, and masks the PIN.
 
 ## 1.6.1 - 2026-12-04
 
