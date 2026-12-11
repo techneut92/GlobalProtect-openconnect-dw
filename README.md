@@ -132,8 +132,9 @@ sudo dnf copr enable techneut92/globalprotect-openconnect-dw
 sudo dnf install globalprotect-openconnect-dw
 ```
 
-The `.rpm` on the release page needs a newer glibc than Enterprise Linux 10
-has; take the COPR build.
+The `.rpm` on the release page needs glibc 2.42 (Fedora 43 or newer), more
+than Enterprise Linux 10 has. On EL 10, take the COPR build; COPR can build
+1.7.0 for EL 10 only when its Rust is 1.95 or newer.
 
 > EL **9** is not built: its Rust (1.84) is older than the 1.95 the backend
 > needs.
@@ -363,8 +364,9 @@ take final releases. The channels:
 - **Debian/Ubuntu PPA and openSUSE OBS:** constrained, as building needs
   Rust 1.95 or newer, so these source-build services work only on distros
   that ship a recent Rust (Fedora, openSUSE Tumbleweed, the newest EL and
-  Ubuntu). Debian 13 and older, Ubuntu LTS and EL 9 ship an older Rust; their
-  users take the prebuilt `.deb` or `.rpm` from GitHub Releases.
+  Ubuntu). Debian 13 and older and Ubuntu LTS ship an older Rust; their users
+  take the prebuilt `.deb` from GitHub Releases. The prebuilt `.rpm` needs
+  glibc 2.42, so Enterprise Linux has no 1.7.0 package yet.
 - **NixOS flake:** `flake.nix` builds the whole workspace from source and is
   checked in CI (`.github/workflows/nix.yaml`). Use the git fetcher so the
   submodules come along (the `github:` shorthand omits them):

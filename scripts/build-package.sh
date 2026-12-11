@@ -40,7 +40,7 @@ binary)
   ;;
 rpm)
   # Fedora 44 has Rust 1.95 or newer for the spec's BuildRequires; the rpm
-  # installs on Fedora 44 and newer.
+  # needs glibc 2.42, so it installs on Fedora 43 and newer.
   run registry.fedoraproject.org/fedora:44 bash -c '
     set -euxo pipefail
     dnf -y -q install --setopt=install_weak_deps=False make rpm-build tar gzip "dnf-command(builddep)"
