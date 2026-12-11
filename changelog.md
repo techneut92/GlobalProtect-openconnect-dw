@@ -425,6 +425,8 @@
   created it again on the newest commit of `main`, so the tag could name
   another commit than the one built. The tag now stays, and a release is
   only made for a tag that exists.
+- **The APKBUILD build-depends on `linux-headers`,** which OpenConnect needs.
+  It built only where they were installed already.
 
 ### Security
 

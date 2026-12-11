@@ -34,6 +34,7 @@ makedepends="
 	gnutls-dev
 	libtool
 	libxml2-dev
+	linux-headers
 	lz4-dev
 	make
 	nettle-dev
