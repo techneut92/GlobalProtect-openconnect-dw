@@ -12,23 +12,10 @@ use gpapi::error::{
   TokenError, TokenErrorKind,
 };
 use gpapi::utils::GpError;
+use gpapi::utils::redact::redact_secrets;
 
 /// The longest `detail` sent, in characters.
 const MAX_DETAIL: usize = 512;
-
-/// The parameters whose values never leave the service: the portal and
-/// gateway cookies, the SAML and CAS results, passwords and PINs.
-const SECRET_PARAMETERS: &[&str] = &[
-  "authcookie",
-  "portal-userauthcookie",
-  "portal-prelogonuserauthcookie",
-  "prelogin-cookie",
-  "token",
-  "passwd",
-  "password",
-  "pin-value",
-  "inputStr",
-];
 
 /// `error` as a [`Failure`] about `server`.
 pub(crate) fn failure(error: &anyhow::Error, server: Option<&str>) -> Failure {
@@ -166,54 +153,16 @@ fn answered(source: &(dyn StdError + 'static)) -> Option<FailureKind> {
   }
 }
 
-/// `text` without secrets and control characters, at most [`MAX_DETAIL`]
-/// characters.
+/// `text` without secrets, user names and control characters, at most
+/// [`MAX_DETAIL`] characters. The redaction is the one of the logs.
 pub(crate) fn detail(text: &str) -> String {
-  let mut out = redact(text)
+  let mut out = redact_secrets(text)
     .chars()
     .map(|c| if c.is_control() { ' ' } else { c })
     .collect::<String>();
   if out.chars().count() > MAX_DETAIL {
     out = out.chars().take(MAX_DETAIL - 3).collect::<String>() + "...";
   }
-  out
-}
-
-/// `text` with the value of every [`SECRET_PARAMETERS`] entry masked, in a
-/// query (`name=value`, `name='value'`) as in XML or JSON (`"name":"value"`,
-/// `<name>value<`). A quoted value is masked up to its closing quote.
-fn redact(text: &str) -> String {
-  let mut out = text.to_string();
-  for name in SECRET_PARAMETERS {
-    for (open, ends, quoted) in [
-      (format!("{name}='"), &['\''][..], true),
-      (format!("{name}=\""), &['"'][..], true),
-      (format!("{name}="), &['&', '"', '\'', ';', '<', ','][..], false),
-      (format!("\"{name}\":\""), &['"'][..], true),
-      (format!("<{name}>"), &['<'][..], true),
-    ] {
-      out = mask_after(&out, &open, ends, quoted);
-    }
-  }
-  out
-}
-
-fn mask_after(text: &str, open: &str, ends: &[char], quoted: bool) -> String {
-  let mut out = String::with_capacity(text.len());
-  let mut rest = text;
-  while let Some(at) = rest.find(open) {
-    let value = at + open.len();
-    out.push_str(&rest[..value]);
-    let tail = &rest[value..];
-    let len = tail
-      .find(|c: char| ends.contains(&c) || (!quoted && c.is_whitespace()))
-      .unwrap_or(tail.len());
-    if len > 0 {
-      out.push_str("[redacted]");
-    }
-    rest = &tail[len..];
-  }
-  out.push_str(rest);
   out
 }
 
@@ -359,11 +308,11 @@ mod tests {
       for canary in canaries {
         assert!(!detail.contains(canary), "{detail}");
       }
-      assert!(detail.contains("[redacted]"), "{detail}");
+      assert!(detail.contains("[**********]"), "{detail}");
     }
     assert_eq!(
       detail("portal=vpn.example.com user=alice"),
-      "portal=vpn.example.com user=alice"
+      "portal=vpn.example.com user=[**********]"
     );
   }
 

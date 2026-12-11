@@ -30,6 +30,3 @@ compile-time.workspace = true
 netdev.workspace = true
 xmltree.workspace = true
 
-[features]
-default = ["webview-auth"]
-webview-auth = ["gpapi/webview-auth"]

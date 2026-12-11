@@ -14,8 +14,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use futures::future::BoxFuture;
 use gp_protocol::{
   AuthCredential, AuthPrompt, AuthStep, ConnectAuthRequest, ConnectedInfo, DisconnectReason, Extension, Failure,
-  FailureKind, Gateway, GatewayMode, GatewayTry, PromptAnswer, SavedSignIn, Secret, ServiceState, SessionInfo,
-  SignInUse, SkipReason, SkippedGateway, TunnelConfiguration, TunnelStatistics, TunnelTransport, VpnState,
+  FailureKind, Gateway, GatewayTry, PromptAnswer, SavedSignIn, Secret, ServiceState, SessionInfo, SignInUse,
+  SkipReason, SkippedGateway, TunnelConfiguration, TunnelStatistics, TunnelTransport, VpnState,
 };
 use log::{info, warn};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
@@ -24,6 +24,7 @@ use tokio_util::sync::CancellationToken;
 use crate::failure;
 use crate::guard::Caller;
 use crate::legacy::LegacyInput;
+use crate::session_runtime::DEFAULT_WARNING_SECS;
 
 /// How long the logout of a gateway session that never reached openconnect
 /// may take.
@@ -35,8 +36,6 @@ pub(crate) const STOP_LIMIT: Duration = Duration::from_secs(5);
 pub(crate) const TEARDOWN_LIMIT: Duration = STOP_LIMIT
   .saturating_add(LOGOUT_LIMIT)
   .saturating_add(Duration::from_secs(1));
-/// The lifetime warning when the portal sends none (design 3.4).
-const DEFAULT_WARNING_SECS: u64 = 600;
 /// `Statistics()` samples the tunnel at most this often.
 const STATISTICS_EVERY: Duration = Duration::from_secs(2);
 /// State changes kept for a slow reader of [`Machine::events`].
@@ -76,15 +75,6 @@ impl AttemptInput {
     match &self.request {
       Request::SignIn(request) => &request.target.server,
       Request::GatewayCookie { portal, .. } => portal,
-    }
-  }
-
-  pub(crate) fn gateway_mode(&self) -> GatewayMode {
-    match &self.request {
-      Request::SignIn(request) => request.gateway.clone(),
-      Request::GatewayCookie { gateway, .. } => GatewayMode::Fixed {
-        address: gateway.address.clone(),
-      },
     }
   }
 
@@ -198,6 +188,14 @@ pub(crate) trait AuthFlow: Send + Sync + 'static {
   fn auto_extend_at(&self, input: &AttemptInput, session: &SessionInfo) -> Option<u64> {
     auto_extend_at(input, session)
   }
+
+  /// At each [`TunnelEvent::Up`]: the session as `Connected` shows it, from
+  /// what the tunnel reported. The first call hands `session` to
+  /// openconnect. By default the report as it is.
+  fn up(&self, session: &Self::Session, reported: Option<SessionInfo>) -> Option<SessionInfo> {
+    let _ = session;
+    reported
+  }
 }
 
 /// The warning time of `session` when the request asks for
@@ -210,7 +208,7 @@ pub(crate) fn auto_extend_at(input: &AttemptInput, session: &SessionInfo) -> Opt
   let prior = session
     .lifetime_warning
     .as_ref()
-    .map_or(DEFAULT_WARNING_SECS, |warning| u64::from(warning.prior_secs));
+    .map_or(u64::from(DEFAULT_WARNING_SECS), |warning| u64::from(warning.prior_secs));
   Some(session.expires_at?.saturating_sub(prior))
 }
 
@@ -1120,7 +1118,7 @@ where
       skipped,
       sign_in: if issued { SignInUse::Issued } else { sign_in },
     },
-    session: up.session,
+    session: auth.up(&session, up.session),
     extension: Extension::None,
   };
   attempt.set(shown.connected());
@@ -1146,7 +1144,7 @@ where
           reconnecting = false;
           shown.info.tunnel = up.tunnel;
           shown.info.transport = up.transport;
-          shown.session = up.session.or(shown.session.take());
+          shown.session = auth.up(&session, up.session).or(shown.session.take());
           attempt.set(shown.connected());
         }
         Some(TunnelEvent::Reconnecting { retry, gives_up_at }) => {
@@ -1226,7 +1224,9 @@ pub(crate) mod fake {
 
   use std::collections::HashSet;
 
-  use gp_protocol::{ClientCertificate, ClientOs, ClientProfile, IpPreference, SsoMode, Target, TunnelOptions};
+  use gp_protocol::{
+    ClientCertificate, ClientOs, ClientProfile, GatewayMode, IpPreference, SsoMode, Target, TunnelOptions,
+  };
   use tokio::sync::Mutex as AsyncMutex;
 
   use super::*;
@@ -1276,16 +1276,25 @@ pub(crate) mod fake {
 
   impl Received {
     fn of(input: &AttemptInput) -> Self {
-      let (vetted, csd_uid) = match &input.legacy {
-        Some(LegacyInput::Cookie(request, vetted)) => (Some(vetted), Some(request.args().csd_uid())),
-        Some(LegacyInput::SignIn(request, vetted)) => (Some(vetted), Some(request.args.csd_uid())),
-        None => (None, None),
-      };
-      Self {
-        caller: input.caller.uid,
-        vetted_uid: vetted.map(|vetted| vetted.uid),
-        csd_uid,
-        ignore_tls_errors: vetted.map(|vetted| vetted.ignore_tls_errors),
+      match (&input.legacy, &input.request) {
+        (Some(LegacyInput::Cookie(request, vetted)), _) => Self {
+          caller: input.caller.uid,
+          vetted_uid: Some(vetted.uid),
+          csd_uid: Some(request.args().csd_uid()),
+          ignore_tls_errors: Some(vetted.ignore_tls_errors),
+        },
+        (None, Request::SignIn(request)) => Self {
+          caller: input.caller.uid,
+          vetted_uid: None,
+          csd_uid: None,
+          ignore_tls_errors: Some(request.target.ignore_tls_errors),
+        },
+        (None, Request::GatewayCookie { .. }) => Self {
+          caller: input.caller.uid,
+          vetted_uid: None,
+          csd_uid: None,
+          ignore_tls_errors: None,
+        },
       }
     }
   }
@@ -1507,12 +1516,12 @@ pub(crate) mod fake {
     }
   }
 
-  impl Tunnel<FakeSession> for FakeTunnel {
+  impl<S: Send + Sync + 'static> Tunnel<S> for FakeTunnel {
     fn start<'a>(
       &'a self,
       attempt: &'a Attempt,
       _input: &'a AttemptInput,
-      _signed: &'a Signed<FakeSession>,
+      _signed: &'a Signed<S>,
       events: mpsc::UnboundedSender<TunnelEvent>,
     ) -> BoxFuture<'a, Result<Arc<dyn TunnelRun>, Failure>> {
       self
@@ -2080,7 +2089,7 @@ mod tests {
       rig.machine.begin(auto_extending(true)).unwrap();
       rig.step(Step::Succeed);
       settle().await;
-      let soon = session(DEFAULT_WARNING_SECS + 2);
+      let soon = session(u64::from(DEFAULT_WARNING_SECS) + 2);
       rig.tunnel(up_with(soon.clone()));
       settle().await;
       assert_eq!(rig.log.lock().unwrap().extensions, 0, "extended before the warning time");

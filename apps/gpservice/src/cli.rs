@@ -10,7 +10,8 @@ use log::{info, warn};
 use tokio::sync::mpsc;
 
 use crate::attempt::Machine;
-use crate::legacy::{LegacyAuth, LegacyTunnel};
+use crate::auth_flow::GatewayAuth;
+use crate::legacy::LegacyTunnel;
 
 /// `<package version> (<short commit>)`, which `--version` and the
 /// `Version` property report.
@@ -58,7 +59,7 @@ impl Cli {
     let session = std::env::var_os("GP_DBUS_SESSION").is_some();
 
     let (tunnel, connection) = LegacyTunnel::new();
-    let machine = Machine::new(LegacyAuth, tunnel);
+    let machine = Machine::new(GatewayAuth, tunnel);
     // Resume-from-sleep watcher on logind, which only the system bus has.
     if !session {
       tokio::spawn(crate::sleep_monitor::run(connection));

@@ -633,7 +633,7 @@ fn a_connect_runs_on_the_checked_request_with_the_callers_uid() {
     assert_eq!(inputs[0], checked, "Connect");
     assert_eq!(
       (inputs[1].caller, inputs[1].vetted_uid, inputs[1].ignore_tls_errors),
-      (UID, Some(UID), Some(true)),
+      (UID, None, Some(true)),
       "ConnectAuth"
     );
   });

@@ -186,7 +186,7 @@ impl Service1 {
       request: Request::SignIn(Box::new(converted)),
       flags,
       caller,
-      legacy: Some(LegacyInput::SignIn(Box::new(request), vetted)),
+      legacy: None,
     };
     self.start(&header, caller, input).await
   }

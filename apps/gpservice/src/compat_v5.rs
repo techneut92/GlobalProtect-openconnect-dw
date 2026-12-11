@@ -10,39 +10,13 @@ use gp_protocol::{
   DisconnectReason, FileField, Gateway as WireGateway, GatewayMode, IpPreference, Secret, SecretBytes, ServiceState,
   SsoMode, Target, TunnelOptions, VpnState,
 };
-use gpapi::gateway::{Gateway, PriorityRule};
 use gpapi::gp_params::ClientOs;
 
 use crate::attempt::AttemptFlags;
 use crate::guard::{Credential, Vetted};
 
-pub(crate) fn connect_info(portal: String, gateway: &Gateway, gateways: &[Gateway]) -> v5::ConnectInfo {
-  v5::ConnectInfo::new(
-    portal,
-    wire_gateway(gateway),
-    gateways.iter().map(wire_gateway).collect(),
-  )
-}
-
-fn wire_gateway(gateway: &Gateway) -> v5::Gateway {
-  let Gateway {
-    name,
-    address,
-    priority,
-    priority_rules,
-  } = gateway;
-  v5::Gateway {
-    name: name.clone(),
-    address: address.clone(),
-    priority: *priority,
-    priority_rules: priority_rules
-      .iter()
-      .map(|PriorityRule { name, priority }| v5::PriorityRule {
-        name: name.clone(),
-        priority: *priority,
-      })
-      .collect(),
-  }
+pub(crate) fn connect_info(portal: String, gateway: &WireGateway, gateways: &[WireGateway]) -> v5::ConnectInfo {
+  v5::ConnectInfo::new(portal, v5_gateway(gateway), gateways.iter().map(v5_gateway).collect())
 }
 
 pub(crate) fn client_os(os: &v5::ClientOs) -> ClientOs {
