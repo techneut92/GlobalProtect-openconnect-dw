@@ -50,10 +50,11 @@ const DEFAULT_RECONNECT_TIMEOUT: u32 = 300;
 const PREVIOUS_LIMIT: Duration = Duration::from_secs(10);
 /// How often a new tunnel looks whether the previous one has ended.
 const PREVIOUS_POLL: Duration = Duration::from_millis(50);
-/// How long the reachability probe waits for the gateway, per address, so
-/// that a stop during a probe still ends within the stop limit.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
-/// The addresses of the gateway the reachability probe tries.
+/// How long the reachability probe waits for the gateway, whose answer can take
+/// 2 s, also when the first packet gets lost. A stop during a probe still ends
+/// within the stop limit.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
+/// The addresses of the gateway the reachability probe tries at once.
 const PROBE_ADDRESSES: usize = 2;
 /// On a resume, how often the gateway route is pinned again, a second apart,
 /// while the network comes back.
@@ -285,8 +286,8 @@ pub(crate) trait Host: Send + Sync {
   fn jitter(&self) -> f64;
   /// Waits `duration` unless `stop` comes first; true when stopped.
   fn wait(&self, stop: &Stop, duration: Duration) -> bool;
-  /// Whether `host` answers a TCP connection on `port`, trying the addresses
-  /// of `family` (4, 6 or 0 for any) first.
+  /// Whether `host` answers a TCP connection on `port`. The addresses of
+  /// `family` (4, 6 or 0 for any) come first.
   fn reachable(&self, host: &str, port: u16, family: u8) -> bool;
   #[cfg(unix)]
   fn capture_route(&self, gateway_ip: &str) -> Option<GatewayRoute>;
@@ -339,10 +340,17 @@ impl Host for System {
     };
     let mut addresses: Vec<SocketAddr> = addresses.collect();
     addresses.sort_by_key(|address| !in_family(address, family));
-    addresses
-      .iter()
-      .take(PROBE_ADDRESSES)
-      .any(|address| TcpStream::connect_timeout(address, PROBE_TIMEOUT).is_ok())
+    let (tell, told) = std::sync::mpsc::channel();
+    for address in addresses.into_iter().take(PROBE_ADDRESSES) {
+      let tell = tell.clone();
+      let _ = thread::Builder::new().spawn(move || {
+        if TcpStream::connect_timeout(&address, PROBE_TIMEOUT).is_ok() {
+          let _ = tell.send(());
+        }
+      });
+    }
+    drop(tell);
+    told.recv().is_ok()
   }
 
   #[cfg(unix)]
@@ -2691,6 +2699,26 @@ mod tests {
 
   fn busy(tunnel: &VpnTunnel) -> bool {
     Tunnel::<FakeSession>::busy(tunnel)
+  }
+
+  /// The kernel drops what asks for a connection while the queue of the listener
+  /// is full, and the client asks again: so the answer takes 3 s here.
+  #[cfg(unix)]
+  #[test]
+  fn a_gateway_far_away_is_reachable() {
+    use std::os::fd::AsRawFd as _;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    // SAFETY: the listener is open.
+    assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+    let address = listener.local_addr().unwrap();
+    let _first = TcpStream::connect(address).unwrap();
+    let start = Instant::now();
+    let reachable = thread::spawn(move || System {}.reachable("127.0.0.1", address.port(), 0));
+    thread::sleep(Duration::from_millis(2_200));
+    listener.accept().unwrap();
+    assert!(reachable.join().unwrap());
+    assert!(start.elapsed() > Duration::from_millis(2_200), "the queue had room");
   }
 
   #[test]

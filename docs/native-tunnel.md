@@ -1347,7 +1347,7 @@ The log lines of an attempt:
 2. The tunnel was never up: the attempt fails, with the last error line (§6.6) as the detail.
 3. The gateway no longer accepts the session (`-EPERM`): the session has ended.
 4. The card refused the PIN or can have done so (§3.12), or the engine cannot serve the gateway: "a reconnect cannot help; not reconnecting", and the attempt ends with that failure.
-5. Anything else: new tunnels with the same cookie, with backoff, for at most 600 s. Before each, `Host::reachable` tries the gateway, or the proxy, at two addresses with 2 s each.
+5. Anything else: new tunnels with the same cookie, with backoff, for at most 600 s. Before each, `Host::reachable` tries the gateway, or the proxy, at two addresses at once, for 4 s.
 
 ### 4.2 Shared types and programs
 
