@@ -473,24 +473,23 @@ fn probes_repeat_every_second_up_to_number_6() {
 }
 
 #[test]
-fn tls_takes_over_5_s_after_the_configuration() {
+fn tls_takes_over_5_s_after_the_burst() {
   let mut rig = Rig::with_rng(config(), CountingRng(1));
   rig.start(&[FIRST]);
   let conn = rig.open(FIRST);
   rig.request(conn, "/ssl-vpn/getconfig.esp");
   rig.answer(conn, &getconfig_with_keys(1));
   rig.request(conn, "/ssl-vpn/hipreportcheck.esp");
-  // The HIP check is part of the 5 s.
-  rig.secs(2);
+  // However long the HIP check takes.
+  rig.secs(20);
   rig.answer(conn, NO_HIP);
   let mut esp = Esp::new(rig, CBC);
   esp.opens();
   assert_eq!(esp.probes(), [0, 1, 2]);
-  esp.pass(Duration::from_millis(2_999));
-  assert_eq!(esp.probes(), [3, 4]);
+  esp.pass(Duration::from_millis(4_999));
+  assert_eq!(esp.probes(), [3, 4, 5, 6]);
   esp.quiet();
   esp.pass(Duration::from_millis(1));
-  assert_eq!(esp.probes(), [5], "in the step of the fallback");
   esp.closes_udp();
   // The main connection is still there.
   esp.request(conn, TUNNEL);
@@ -516,7 +515,7 @@ fn tls_takes_over_5_s_after_the_configuration() {
   );
   assert_eq!(
     esp.retired(),
-    "ESP keys 0x00001001/0x00002001 retired after 5 s (no probe answered): in 0, out 6, probes 0/6 answered; \
+    "ESP keys 0x00001001/0x00002001 retired after 25 s (no probe answered): in 0, out 7, probes 0/7 answered; \
      dropped 0 with an unknown SPI (last 0x00000000), 0 not authentic, 0 old or repeated, 0 malformed; 0 send \
      errors, 0 receive errors"
   );
@@ -627,7 +626,7 @@ fn a_dead_peer_goes_back_to_the_probes_with_the_same_keys() {
   esp.actions.clear();
   let heard = esp.now;
   esp.secs(20);
-  assert_eq!(esp.probes().len(), 3, "at 10, 15 and 20 s of silence");
+  assert_eq!(esp.probes().len(), 6, "at 10 to 20 s of silence, 2 s apart");
   assert_eq!(esp.count(DEAD), 0);
   esp.pass(Duration::from_millis(1));
   assert_eq!(esp.count(DEAD), 1);
@@ -1374,7 +1373,7 @@ fn a_flood_over_esp_before_the_device_is_up_stays_in_the_socket() {
     assert!(esp.is_up());
     // The timers go on from here.
     esp.secs(20);
-    assert_eq!(esp.probes().len(), 3);
+    assert_eq!(esp.probes().len(), 6);
     esp.pass(Duration::from_millis(1));
     assert!(esp.logged(DEAD));
   }
@@ -1395,7 +1394,7 @@ fn a_device_that_is_long_in_coming_does_not_make_the_gateway_dead() {
   assert!(esp.is_up());
   // The timers go on from here.
   esp.secs(20);
-  assert_eq!(esp.probes().len(), 3);
+  assert_eq!(esp.probes().len(), 6);
   esp.pass(Duration::from_millis(1));
   assert!(esp.logged(DEAD));
 }

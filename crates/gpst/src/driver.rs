@@ -26,9 +26,11 @@ use tokio::{
 };
 use tunnel_types::{PeerCertRejection, VpnSessionInfo};
 
+#[cfg(unix)]
+use crate::uplink;
 use crate::{
   clock,
-  conn::{self, Connection},
+  conn::{self, Connection, Way},
   hip::Wrapper,
   hooks::{Resolve, TestHooks},
   script::{self, Env, Program},
@@ -336,10 +338,18 @@ impl<'a> Driver<'a> {
         port,
         proxy,
         verify,
+        keeps_way,
       } => {
+        // Windows sends what has the address of an interface over that one.
+        #[cfg(windows)]
+        let _ = keeps_way;
         let target = conn::Target {
           conn,
-          addr,
+          way: Way {
+            addr,
+            #[cfg(unix)]
+            interface: keeps_way.then(|| uplink::to(addr.ip())).flatten(),
+          },
           server_name,
           port,
           proxy,
@@ -395,6 +405,15 @@ impl<'a> Driver<'a> {
             error: error.to_string(),
           },
         });
+      }
+      Action::CloseTun(end) => {
+        // On Windows the setup has given the network back. The adapter goes with
+        // the driver: that can take long, and the logout is on its way.
+        #[cfg(unix)]
+        {
+          self.tun = None;
+        }
+        self.shared.device_gone(end);
       }
       Action::WriteTun(packet) => {
         if let Some(Err(error)) = self.tun.as_mut().map(|tun| tun.write(packet)) {

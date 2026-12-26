@@ -208,7 +208,7 @@ impl Out {
           self.ended = true;
           self.conns.is_empty() && self.tasks.is_empty() && self.socket.is_none()
         }
-        Action::CreateTun | Action::WriteTun(_) | Action::Log(_) | Action::Event(_) => true,
+        Action::CreateTun | Action::CloseTun(_) | Action::WriteTun(_) | Action::Log(_) | Action::Event(_) => true,
       };
     if !sound && self.violation.is_none() {
       self.violation = Some(Violation(format!(
@@ -270,6 +270,7 @@ mod tests {
       port: 443,
       proxy: None,
       verify: VerifyPolicy::default(),
+      keeps_way: false,
     }
   }
 
@@ -371,6 +372,7 @@ mod tests {
         server_name,
         port,
         verify,
+        keeps_way,
         ..
       } => Action::Connect {
         conn,
@@ -379,6 +381,7 @@ mod tests {
         port,
         proxy,
         verify,
+        keeps_way,
       },
       other => other,
     };

@@ -171,7 +171,7 @@ impl Core {
 | one exchange: a request with its lookup, connection, handshakes, answer, and one retry on a new connection | `exchange` | 30 s |
 | logout, with its connection | `logout` | 5 s |
 | run and output of the HIP wrapper | `hip_run`, `hip_output` | 60 s, 1 MiB |
-| wait for ESP after a configuration | `esp_wait` | 5 s |
+| wait for ESP after the burst of probes (§3.6) | `esp_wait` | 5 s |
 | period of the rounds of probes (§3.6) | `esp_attempt` | 60 s |
 | retry of failed work beside the tunnel | `background_retry` | 60 s |
 | wait between reconnect tries | `reconnect_first`, `reconnect_step`, `reconnect_max` | 10 s, growing by 10 s to 100 s |
@@ -210,11 +210,12 @@ In the lists, `conn` is a `ConnId`, `task` a `TaskId` and `socket` a `UdpGen`. T
 | Action | Meaning |
 |---|---|
 | `Resolve { task, host, port }` | a DNS lookup |
-| `Connect { conn, addr, server_name, port, proxy, verify }` | `addr` is the proxy's with one; name and port are the gateway's |
+| `Connect { conn, addr, server_name, port, proxy, verify, keeps_way }` | `addr` is the proxy's with one; name and port are the gateway's. `keeps_way` holds for the logout alone (§3.14) |
 | `SendTls { conn, data }` | one TLS record, or as few as its size allows |
 | `Close { conn }` | one per connection, whatever its state |
 | `OpenUdp { socket, local, remote, send_buffer }`, `SendUdp { socket, datagram }`, `CloseUdp { socket }` | §5.2. One `CloseUdp` per socket that opened |
 | `CreateTun`, `WriteTun(packet)` | §5.1 |
+| `CloseTun(end)` | the disconnect script is done, so the device can go. The logout can still run; `end` is how the attempt ends unless a cancel comes first (§3.14) |
 | `RunScript { task, reason, env }` | `reason` is `PreInit`, `Connect`, `AttemptReconnect`, `Reconnect` or `Disconnect`; a name in `env` without a value is removed |
 | `RunHip { task, args, app_version }` | §3.9 |
 | `Abandon { task }` | kill a HIP wrapper or drop a lookup; never a script |
@@ -315,6 +316,7 @@ impl Tunnel {
     fn connect(&self, on_connected: impl FnOnce(VpnSessionInfo) + Send + Sync + 'static) -> ConnectEnd;
     fn set_on_reconnected(&self, f: impl Fn() + Send + Sync + 'static);
     fn set_on_transport_changed(&self, f: impl Fn(Transport) + Send + Sync + 'static);
+    fn set_on_device_gone(&self, f: impl Fn(ConnectEnd) + Send + Sync + 'static); // before the logout ends (§3.14)
     fn disconnect(&self);
     fn pause(&self);
     fn configuration(&self) -> Option<Configuration>;
@@ -400,7 +402,7 @@ This section describes the protocol as the engine speaks it, and what the engine
 
 ### 3.1 Time
 
-- **One clock.** `Time` is the boot clock (`CLOCK_BOOTTIME`), which also counts during suspend. It serves every timer, and timers are not rounded. Only `dpd/2` is cut to whole seconds (§3.6).
+- **One clock.** `Time` is the boot clock (`CLOCK_BOOTTIME`), which also counts during suspend. It serves every timer, and timers are not rounded. Only `dpd/5` is cut to whole seconds (§3.6).
 - **No clock in the core.** `now` comes with every `handle` and never goes back: an earlier one counts as the last.
 - **Wall time** is needed in two places: the end of the login when the gateway names none (§3.5), and the time in an NLB request (§3.18). `Start` brings it, and the core adds what the boot clock counted since.
 - **Suspend.** tokio's timers stand still meanwhile. `gpst::clock` converts the deadline at every wait, and the core judges by the boot clock at the wake. gpservice pauses the tunnel after a resume (§3.13).
@@ -413,7 +415,7 @@ This section describes the protocol as the engine speaks it, and what the engine
 | `FirstSetup` | the first setup (§3.3) | `Running`; `Ended`, without a logout, at a failure, a cancel or a pause |
 | `Running` | the data plane, in a state below | `Reconnecting` at a lost tunnel, a rekey, or a pause without an SA (§3.13); `Quitting` at a cancel or a failure that no reconnect can mend, such as a failed HIP check |
 | `Reconnecting` | tries of a setup, with waits (§3.12) | `Running`; `Quitting` at a cancel, a refusal or a spent budget |
-| `Quitting` | the main connection closes, the logout gets 5 s, the disconnect script runs if the device is up (§3.14) | `Ended` |
+| `Quitting` | the main connection closes, the disconnect script runs if the device is up, and beside it the logout gets 5 s (§3.14) | `Ended` |
 
 | Data plane | Meaning | `Transport` reported |
 |---|---|---|
@@ -617,12 +619,12 @@ A socket that does not open logs "Connect UDP socket: {error}" (error), once per
 2. **New round:** else, from 60 s after the start of the round, the counter becomes 1, a new round starts now, and a probe goes out.
 3. **Fallback:** from 5 s after the start of the round, or at once after a lossy verdict, the tunnel falls back to TLS. This is checked after 1 and 2, in every `handle`.
 
-- **The round starts** with the configuration, so the HIP check counts in the 5 s, or with rule 2. A pause puts the start long ago.
+- **The round starts** with the burst or with rule 2. The HIP check between the configuration and the burst does not count in the 5 s: far away it alone can take that long (§8.3, `far.rs`). A pause puts the start long ago.
 - **The last transmission** is the burst, a probe of rule 1 or 2 whether or not it left, or a data packet that left. Probes of dead peer detection and of the health raise the counter but do not count here.
 
 **When a probe is answered,** in this order: the main connection closes, the health check starts (§3.8), and the queued packets go out over ESP. Data that comes in `Probing` is delivered too.
 
-**Dead peer detection in `Esp`.** A probe goes out `dpd` after the last authentic packet, and again every `dpd/2` in whole seconds, at least 1. More than `2 * dpd` after that packet the peer is dead, and the state is `Probing`, whose rules run in the same `handle`. There is no keepalive on ESP. The health follows (§3.8); its lossy verdict brings the fallback at once. While the driver creates the device it reads nothing, so `TunUp` counts as a sign of the gateway, over TLS too: on Windows a new adapter can take longer than `2 * dpd`.
+**Dead peer detection in `Esp`.** A probe goes out `dpd` after the last authentic packet, and again every `dpd/5` in whole seconds, at least 1. So with the default of 10 s five can be answered in time, and four at a round trip of 2 s: a path that loses some datagrams does not count as dead. More than `2 * dpd` after that packet the peer is dead, and the state is `Probing`, whose rules run in the same `handle`. There is no keepalive on ESP. The health follows (§3.8); its lossy verdict brings the fallback at once. While the driver creates the device it reads nothing, so `TunUp` counts as a sign of the gateway, over TLS too: on Windows a new adapter can take longer than `2 * dpd`.
 
 **A receive error,** such as ECONNREFUSED after an ICMP port unreachable, in `Esp` or `Probing`:
 
@@ -902,17 +904,24 @@ gpservice calls `Link::pause` after a resume from sleep (`Run::resume` in `apps/
 Then, in this order:
 
 1. Stop the setup and the work beside the tunnel, and close the main connection and the UDP socket. Packets that wait are dropped, and so are scripts that did not start yet. From here on no line becomes the last error line (§6.6).
-2. **Logout** on a new connection to the address of the session, under the main `VerifyPolicy`: `POST /ssl-vpn/logout.esp`, with the whole cookie as its body, verbatim. It has 5 s, the connect included.
-3. Wait for a script that runs. Then, if the device is up, run the disconnect script and wait for it.
-4. `End`.
+2. **The device goes down:** run the disconnect script if the device is up, after a script that still runs. Then `CloseTun`: on Linux the driver drops the device. On Windows the setup has given the network back by then, and the adapter goes at the end, since to remove it can block the thread that serves the logout. On both it calls `on_device_gone`.
+3. **Logout,** in the same step as 2 and beside it, on a new connection to the address of the session, under the main `VerifyPolicy`: `POST /ssl-vpn/logout.esp`, with the whole cookie as its body, verbatim. It has 5 s, the connect included.
+4. `End`, after both.
 
-A cancel during the logout of a failure makes the end `Cancelled` and changes nothing else; a second cancel does nothing. The 5 s of the logout can use up gpservice's `STOP_LIMIT` (5 s); the service then logs a warning and lets the tunnel end by itself.
+- **The machine does not wait for the gateway:** a logout takes three round trips, and 5 s when nobody answers (#126). Nor does the logout wait for a script, which can hang.
+- **The way of the logout.** The disconnect script takes the gateway's host route away under it. What is left can be the better route of another uplink or another VPN, whose network does not know the address of the connection, or the default route into the tunnel, until its device is down. So the driver asks the kernel which interface leads to the gateway, before the script can start, and binds the socket of a `Connect` with `keeps_way` to it (`crates/gpst/src/uplink.rs`): the routes over that interface stay.
+  - Not over IPv4 when another interface is in the same network, as with a cable beside Wi-Fi. Linux answers there for each of its addresses on every interface, so the answers of the gateway can come in over the other one, where a bound socket refuses them. Without the binding the logout goes on over either: both lead to the same router. It gets lost there only when the tunnel takes every route and the script then hangs.
+  - When the kernel gives no interface, the logout goes without a binding too.
+  - Windows needs none: it sends what has the address of an interface over that interface.
+- **The next tunnel** waits for both (§2.7). gpservice shows `Disconnecting` until then, or until its `STOP_LIMIT` (5 s), which an unanswered logout can use up: the session still exists at the gateway, and a new connect could not begin. The service then logs a warning and lets the tunnel end by itself.
+- **After a failure** gpservice leaves `Connected` as the device goes, since everything goes outside the tunnel from then on, though the logout can take its 5 s (`Run::device_gone`). It shows the end of a session that is over. Else it shows `Reconnecting`, whose first wait begins after the logout; a removed card or a refused PIN is known only then, and ends it. A resume from sleep does nothing from there on: the route that it would pin nobody would take back.
+- A cancel during the logout of a failure makes the end `Cancelled` and changes nothing else; a second cancel does nothing.
 
 **On `Action::End`, the driver:**
 
 1. drops the connections, whose tasks end;
 2. kills the process group of the HIP wrapper;
-3. drops the UDP socket, stops the program in the place of the device, and drops the device;
+3. drops the UDP socket, stops the program in the place of the device, and drops the device if it is still there;
 4. waits at most 1 s for the wrapper to end.
 
 `connect` then maps `End` to `ConnectEnd` (§3.15) and shuts the runtime down with a limit of 500 ms, so that a cancel ends within 1 s also while a signature or a lookup blocks its thread, which then ends by itself. After that the next `connect()` can start. What programs still have over the tunnel is closed by whoever knows that no other tunnel follows (§5.5).
@@ -1066,7 +1075,7 @@ A gateway behind a network load balancer (NLB) gives the client its tunnel addre
 | `Restoring` | the first call sends one NLB keepalive; then nothing for 2 s; then `Pending`, and a request in the same call |
 | `Failed` | nothing |
 
-- **Without an answer** three requests go out, 1 s apart, and the exchange fails 1 s after the last. TLS takes over 5 s after the configuration, by rule 3 of §3.6. The line of the fallback comes after one with the reason, by state; after a lossy verdict (§3.8) it comes alone, as the reason would be false.
+- **Without an answer** three requests go out, 1 s apart, and the exchange fails 1 s after the last. TLS takes over 5 s after the first one, by rule 3 of §3.6. At a round trip of 2 s only the first can be answered in time, so there one lost datagram means TLS. The line of the fallback comes after one with the reason, by state; after a lossy verdict (§3.8) it comes alone, as the reason would be false.
 - **One datagram is on its way at a time:** the next request or keepalive is made once the driver has told that the last one left.
 - **What does not leave** changes no count. A request is tried again at the next call. A keepalive of the activation burst stops the burst, and the next call sends all three again. A restoration keepalive gives `Pending`, and a request in the same call. A request that is too long can never leave (N10).
 - **An NLB keepalive** is an ESP packet with an ICMP echo request from the VIP to the private gateway, with the payload of §3.7 and a sequence counter of its own from 0.
@@ -1344,7 +1353,7 @@ The log lines of an attempt:
 2. The tunnel was never up: the attempt fails, with the last error line (§6.6) as the detail.
 3. The gateway no longer accepts the session (`-EPERM`): the session has ended.
 4. The card refused the PIN or can have done so (§3.12), or the engine cannot serve the gateway: "a reconnect cannot help; not reconnecting", and the attempt ends with that failure.
-5. Anything else: new tunnels with the same cookie, with backoff, for at most 600 s. Before each, `Host::reachable` tries the gateway, or the proxy, at two addresses with 2 s each.
+5. Anything else: new tunnels with the same cookie, with backoff, for at most 600 s. Before each, `Host::reachable` tries the gateway, or the proxy, at two addresses at once, for 4 s.
 
 ### 4.2 Shared types and programs
 
@@ -1381,6 +1390,7 @@ Tests: `the_spec_reaches_the_engine` holds the mapping, and `the_gateway_gets_th
 | `on_connected(info)` | at `Event::TunnelUp`, after the connect script |
 | `on_transport_changed` | at each change of the reported transport, the first when the first setup succeeds (§3.2) |
 | `on_reconnected` | after a reconnect that began with the device up or on its way (§3.12); at once at a pause (§3.13) |
+| `on_device_gone(end)` | once the disconnect script is done and the device is gone, or on Windows no longer used, while the logout can go on (§3.14, §5.5) |
 | `statistics()` for D-Bus | at once, from `Shared` (§2.3), without a word to the driver; `None` outside `connect` |
 | `pause()` on resume from sleep | §3.13. gpservice first pins the gateway's route again, with up to 10 tries, 1 s apart |
 | `disconnect()` | cancel, with a logout once the first setup has succeeded (§3.14) |
@@ -1528,7 +1538,7 @@ There is no way back within this version. A gateway that the engine cannot serve
   - Without a proxy, but with `HTTPS_PROXY` or `ALL_PROXY` set, a line says that the variable applies to the sign-in only.
 - **On macOS and Windows** gpclient has no `connect` and no `disconnect`. `hip` is there on every system, `launch-gui` on Linux and macOS.
 
-Tests: `apps/gpclient/src/connect/engine_tests.rs` and its `through_a_proxy.rs` run gpclient as a process against gp-testgw, with a program in the place of the device. `apps/gpclient/tests/container.rs` uses `/dev/net/tun`, in CI only; each of its four tests runs only when `GPCLIENT_CONTAINER_TEST` has its name, in a network namespace that is not the machine's and has no routes and no interface but `lo`.
+Tests: `apps/gpclient/src/connect/engine_tests.rs` and its `through_a_proxy.rs` run gpclient as a process against gp-testgw, with a program in the place of the device. `apps/gpclient/tests/container.rs` uses `/dev/net/tun`, in CI only; each of its tests runs only when `GPCLIENT_CONTAINER_TEST` has its name, in a network namespace that is not the machine's and has no routes and no interface but `lo`.
 
 ## 5. Network setup
 
@@ -1583,7 +1593,7 @@ An error of the socket, the ECONNREFUSED of an ICMP port unreachable included, b
 | `connect` | after the device exists, before `Up` |
 | `attempt-reconnect` | before each reconnect try, while the device exists |
 | `reconnect` | after a successful reconnect |
-| `disconnect` | at the end, if the device exists |
+| `disconnect` | at the end, if the device exists, beside the logout (§3.14) |
 
 ESP coming up, the fallback to TLS and a pause run no script.
 
@@ -1617,7 +1627,7 @@ ESP coming up, the fallback to TLS and a pause run no script.
 
 - **MTU.** The core computes it (§3.5). The script sets it on the device from `INTERNAL_IP4_MTU`; the engine never does.
 - **Routes** are all the script's, the gateway's host route through `VPNGATEWAY` included. gpservice captures that one and restores it on resume (`gateway_pin.rs`).
-- **DNS.** The packaged script sets it through `resolvectl`, scoped by `GP_DNS_DOMAINS`. gpservice reverts the interface's DNS on every stop, before the logout, which can wait for a gateway that is gone.
+- **DNS.** The packaged script sets it through `resolvectl`, scoped by `GP_DNS_DOMAINS`. gpservice reverts the interface's DNS on every stop as well: the disconnect script can wait for another one, or hang. Once the device is gone it does not: another program can have its name.
 
 ### 5.5 Connections that programs still have
 
@@ -1631,8 +1641,9 @@ A TCP connection over the tunnel has the address of the tunnel as its own. When 
 
 | What happens | Connections |
 |---|---|
-| `gpclient connect` ends, by a signal or by itself | closed right after `Tunnel::connect` (`apps/gpclient/src/tunnel.rs`) |
-| a tunnel of gpservice ends for good: a disconnect, a session that ended, a removed card, a spent budget, the end of the service | closed as its thread ends (`Worker`), once the attempt has heard of the end, so no state waits for it. The next tunnel waits, and so does the end of the service |
+| `gpclient connect` ends, by a signal or by itself | closed as soon as the device is gone (`on_device_gone`, `apps/gpclient/src/tunnel.rs`) |
+| a disconnect or the end of the service, or a session that ended | closed as soon as the device is gone (`Run::device_gone`), beside the logout. The next tunnel waits, and so does the end of the service |
+| a tunnel of gpservice ends for good otherwise: a removed card, a refused PIN, a spent budget | closed as its thread ends (`Worker`): only then does it know that no other link follows. No state waits for it |
 | a reconnect in place (§3.12), a pause, a rekey | kept: the device and its address stay. A gateway that names another address ends the session (§3.5), and with NLB the interface keeps its own (§3.18) |
 | gpservice builds a new tunnel after a failure (§4.1) | kept until that is up. Then those from an address that it does not have are closed |
 | the process is killed | they stay |
@@ -1964,6 +1975,7 @@ The harness, `crates/gpst-core/tests/sim/`, runs a `Core` against the `GatewayMo
 | `esp_that_never_comes_up_brings_no_rekey` | 8 hours without ESP from the start, or from a loss on: no rekey, or that one alone |
 | `esp_that_is_refused_soon_after_each_rekey_is_left_to_the_next_reconnect` | 8 hours with a receive error 20 s after each configuration: two rekeys and no third, until the gateway closes the tunnel after 4 hours and it starts again |
 | `esp_is_back_at_the_rekey_after_a_closed_port` | the rekey that `udp_port_unreachable` lacks |
+| `far.rs` | a round trip of 1 and 2 s, also with 2 % loss each way (#126): a disconnect gives the network back at once whatever the logout does; ESP comes up behind a slow HIP check, at a rekey and with NLB; an hour of each traffic (idle, bursts, an upload, a download, and TLS) without a dead peer, a lossy verdict or a reconnect |
 | `a_udp_port_that_opens_late_still_gives_esp` | the port closed for the first 0.5, 2.5 or 6 s of a first setup; the last one gives TLS after four more probes (§3.6) |
 | `packets_from_before_the_device_is_up_reach_it`, `packets_from_before_a_tunnel_closed_reach_the_device` | up to 200 KB behind `START_TUNNEL` or right after ESP came up; in the second one the gateway also closes the tunnel around then |
 | `a_disconnect_at_any_moment_ends_the_session_in_time`, `pauses_at_any_moment_leave_the_session_running` | a disconnect or pauses at any moment of `outage_on_tls`, `outage_18_s`, `pause_during_the_reconnect_loop` and `pause_on_esp` |
@@ -2062,7 +2074,7 @@ The test of the rows `loss_60_percent`, `loss_90_percent`, `loss_95_percent` and
 | `no_listener` | nothing listens | `Exited(-EIO)` at once |
 | `full_backlog` | the listener's queue is full, so a SYN goes unanswered | `Exited(-EIO)` after 10 s per address |
 | `getconfig_redirected_to_another_host` | the first getconfig is redirected to a second listener with its own certificate | `Exited(-EINVAL)`, and not a word to the second host; at a reconnect the next try, 10 s later, goes there |
-| `unanswered_logout` | a disconnect at 10 s; the logout is never answered | `Cancelled` after 5 s and the disconnect script; the failed logout is not the last error line |
+| `unanswered_logout` | a disconnect at 10 s; the logout is never answered | the disconnect script at once, `Cancelled` after 5 s; the failed logout is not the last error line |
 | `pause_and_disconnect_at_each_stage` | a pause or a disconnect at 2 s in a silent handshake, getconfig or HIP check, and at 5 s on a running tunnel | a pause before the tunnel is up `Exited(-EINTR)`, a disconnect `Cancelled`, each at once; a pause on a running tunnel reconnects at once |
 | `pause_on_esp`, with `pause_on_esp_quiet` | a pause at 20 s; in the second one no ping from 18 to 21 s | `on_reconnected` before the gateway answers. The first: one probe from a new socket, ESP on its answer, no tunnel GET. The second: one probe and the tunnel GET in the same step, so TLS (§3.13) |
 | `outage_on_tls` | TLS only, an outage from 10 to 28 s | the dead peer line at the last packet + `2*dpd`, a try that times out after 10 s, "sleep 10s, remaining timeout 300s", then "Tunnel re-established" |
@@ -2276,6 +2288,7 @@ The workflow `.github/workflows/build.yaml` runs:
 - `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings` and `cargo test --workspace --locked`, without a session bus;
 - `connect_over_a_tunnel_interface` (`apps/gpclient/tests/container.rs`), as root in a network namespace of its own: gpclient with `/dev/net/tun`. `connections_over_a_tunnel_end_with_it` beside it does the same for §5.5: connections through the device to a host behind the gateway end with the tunnel, and those from another address, on loopback, or from an address that another interface has too go on, as do sockets that listen. In `a_connection_that_a_program_holds_does_not_hold_up_the_end` a program sends from a mapped file of a file system that does not answer, over FUSE: gpclient closes what comes before that socket and goes on. In `connections_from_before_a_tunnel_end_when_it_is_up` connections over a network card to addresses that the tunnel takes over end once it is up, with one that only listens among them, and those to another address go on, as do those that a rule leads past the tunnel, be it there before or set by the connect script after its routes. Each refuses to run without its name in `GPCLIENT_CONTAINER_TEST`, in the machine's own namespace, and in one that has routes or an interface other than `lo`;
 - the scripts of `packaging/tests`, `tunnel-watch.py` for the patterns of §6.5 among them;
+- `a_logout_stays_on_its_way_while_the_routes_go` (`apps/gpclient/tests/container/uplinks.rs`), under the same rules as the other tests of `container.rs`: the packaged vpnc-script, and a gateway behind a router and 200 ms away. The gateway gets the logout and gpclient its answer (§3.14) with one uplink and a DNS restore that hangs, with a second and better uplink in another network or in the same one, and with another VPN;
 - `packaging/tests/needed.sh` on the installed gpservice and gpclient of the rpm and the deb: the libraries they link to must be those of `packaging/tests/needed/`. The names have no version, as those differ between distributions. `libm` may be missing, as on musl;
 - the builds for Alpine and arm64. Nix has a workflow of its own.
 
@@ -2395,7 +2408,7 @@ Settled choices, each with the reason it was made and what else there is. A rule
 
 | Decision | Instead | Reason |
 |---|---|---|
-| The 5 s that ESP gets to come up count from the configuration (§3.6) | from the first probe | a first setup waits no longer than that for ESP; a slow HIP check in the setup takes its share of it |
+| The 5 s that ESP gets to come up count from the burst of probes (§3.6) | from the configuration | with a gateway far away or a slow HIP check ESP would miss them, and stay off until the next reconnect. Where UDP is blocked, TLS comes later by the time of the HIP check |
 | After a UDP receive error the tunnel stays on TLS until the next configuration (§3.6) | try the same keys again after a while | one rule for every such error; how often a real path gives one, and for how long, is unknown |
 | A pause keeps the old keys and asks for no configuration (§3.13) | a full reconnect on every resume | a configuration costs a HIP round; data of real resumes may say otherwise |
 | At a rekey the old transport closes before the new getconfig goes out (§3.10) | overlap the two | how a gateway treats two tunnels of one cookie is unknown; the gap is a round of requests |

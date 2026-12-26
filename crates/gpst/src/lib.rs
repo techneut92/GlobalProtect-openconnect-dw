@@ -24,6 +24,8 @@ mod tls;
 #[cfg_attr(windows, path = "windows/tun.rs")]
 mod tun;
 mod udp;
+#[cfg(unix)]
+mod uplink;
 mod verify;
 #[cfg(windows)]
 #[path = "windows/winsock.rs"]
@@ -220,6 +222,14 @@ impl Tunnel {
   /// tunnel is up.
   pub fn set_on_transport_changed(&self, on_transport_changed: impl Fn(Transport) + Send + Sync + 'static) {
     self.shared.set_on_transport_changed(Arc::new(on_transport_changed));
+  }
+
+  /// Called once the disconnect script is done and the device is gone, with
+  /// the end that [`connect`](Self::connect) will give, or `Cancelled` if a
+  /// disconnect still comes. The logout can go on after that, and on Windows
+  /// the adapter stays until then, without a use.
+  pub fn set_on_device_gone(&self, on_device_gone: impl Fn(ConnectEnd) + Send + Sync + 'static) {
+    self.shared.set_on_device_gone(Arc::new(on_device_gone));
   }
 
   /// Ends the attempt, with a logout once the tunnel was set up, and every

@@ -229,6 +229,9 @@ pub enum Action {
     port: u16,
     proxy: Option<Proxy>,
     verify: VerifyPolicy,
+    /// Stay on the way that it has now, for the logout: the disconnect script
+    /// takes the route to the gateway away meanwhile.
+    keeps_way: bool,
   },
   /// One TLS record, or as few as its size allows.
   SendTls {
@@ -256,6 +259,9 @@ pub enum Action {
     socket: UdpGen,
   },
   CreateTun,
+  /// Let go of the device: the disconnect script is done. The attempt can still
+  /// wait for its logout, and ends like this unless a cancel comes first.
+  CloseTun(ConnectEnd),
   WriteTun(Packet),
   RunScript {
     task: TaskId,

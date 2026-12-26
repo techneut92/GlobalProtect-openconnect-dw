@@ -33,6 +33,10 @@ impl Link for Tunnel {
     Tunnel::set_on_transport_changed(self, callback);
   }
 
+  fn set_on_device_gone(&self, callback: Box<dyn Fn(ConnectEnd) + Send + Sync>) {
+    Tunnel::set_on_device_gone(self, callback);
+  }
+
   fn disconnect(&self) {
     Tunnel::disconnect(self);
   }

@@ -26,6 +26,9 @@ use std::{
 use gp_testgw::{ConfigTemplate, Gateway, RequestKind, Setup};
 use tempfile::TempDir;
 
+#[path = "container/uplinks.rs"]
+mod uplinks;
+
 const VARIABLE: &str = "GPCLIENT_CONTAINER_TEST";
 const CONNECT: &str = "connect_over_a_tunnel_interface";
 const CONNECTIONS: &str = "connections_over_a_tunnel_end_with_it";

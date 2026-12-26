@@ -107,7 +107,8 @@ jobs:
           jq -r 'select(.reason == "compiler-artifact" and .target.name == "container") | .executable')
         for test in connect_over_a_tunnel_interface connections_over_a_tunnel_end_with_it \
           a_connection_that_a_program_holds_does_not_hold_up_the_end \
-          connections_from_before_a_tunnel_end_when_it_is_up; do
+          connections_from_before_a_tunnel_end_when_it_is_up \
+          uplinks::a_logout_stays_on_its_way_while_the_routes_go; do
           sudo unshare --net env GPCLIENT_CONTAINER_TEST="$test" \
             "$program" --ignored --exact "$test" --nocapture | tee "$RUNNER_TEMP/container-test.log"
           grep -q '1 passed' "$RUNNER_TEMP/container-test.log"

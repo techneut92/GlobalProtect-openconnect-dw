@@ -29,14 +29,15 @@ pub struct Keepalive {
   last_dpd: Time,
 }
 
-/// The wait before a question is asked again: half the interval in whole
-/// seconds, and at least 1 s. An interval below 1 s, which only a test has, is
-/// halved as it is.
-fn half(dpd: Duration) -> Duration {
+/// The wait before a question is asked again: a fifth of the interval in whole
+/// seconds, and at least 1 s. So a gateway that loses a few of them is not dead,
+/// also when each answer takes 2 s. An interval below 1 s, which only a test
+/// has, is halved.
+fn again(dpd: Duration) -> Duration {
   if dpd < Duration::from_secs(1) {
     dpd / 2
   } else {
-    Duration::from_secs((dpd.as_secs() / 2).max(1))
+    Duration::from_secs((dpd.as_secs() / 5).max(1))
   }
 }
 
@@ -81,11 +82,11 @@ impl Keepalive {
   }
 
   /// When the next question goes out: an interval after the last packet, and
-  /// [`half`] an interval after a question without an answer.
+  /// [`again`] after a question without an answer.
   fn question(&self) -> Option<Time> {
     (!self.dpd.is_zero()).then(|| {
       if self.last_dpd > self.last_rx {
-        self.last_dpd.after(half(self.dpd))
+        self.last_dpd.after(again(self.dpd))
       } else {
         self.last_rx.after(self.dpd)
       }
@@ -283,12 +284,15 @@ mod tests {
   }
 
   #[test]
-  fn a_silent_peer_is_asked_after_an_interval_and_then_each_half_in_whole_seconds() {
+  fn a_silent_peer_is_asked_after_an_interval_and_then_each_fifth_in_whole_seconds() {
     assert_eq!(
       silence(secs(10)),
       [
         (10_000, Due::Dpd),
-        (15_000, Due::Dpd),
+        (12_000, Due::Dpd),
+        (14_000, Due::Dpd),
+        (16_000, Due::Dpd),
+        (18_000, Due::Dpd),
         (20_000, Due::Dpd),
         (20_000, Due::DeadPeer),
       ]
@@ -302,7 +306,7 @@ mod tests {
         (6_000, Due::Dpd),
         (6_000, Due::DeadPeer),
       ],
-      "3 / 2 is 1"
+      "3 / 5 is below 1"
     );
     assert_eq!(
       silence(secs(2)),

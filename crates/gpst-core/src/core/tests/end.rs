@@ -2,10 +2,11 @@ use super::*;
 use tunnel_types::ConnectEnd;
 
 #[test]
-fn a_cancel_closes_the_tunnel_logs_out_and_takes_the_device_down() {
+fn a_cancel_closes_the_tunnel_takes_the_device_down_and_logs_out() {
   let (mut rig, conn) = Rig::up(config());
   rig.input(Input::Cancel);
   rig.closes(conn);
+  let script = rig.script(ScriptReason::Disconnect);
   let logout = rig.open(FIRST);
   let request = rig.request(logout, "/ssl-vpn/logout.esp");
   assert!(
@@ -15,12 +16,49 @@ fn a_cancel_closes_the_tunnel_logs_out_and_takes_the_device_down() {
   assert!(!rig.core.accepts_tun());
   rig.input(Input::Tun(Packet::new(&EARLIER)));
   rig.quiet();
+  assert_eq!(rig.gone, None);
+  rig.script_done(script);
+  assert_eq!(rig.gone, Some(ConnectEnd::Cancelled), "without the logout");
+  assert_eq!(rig.end, None);
   rig.answer(logout, DONE);
   rig.closes(logout);
-  rig.runs(ScriptReason::Disconnect);
   rig.quiet();
   assert_eq!(rig.ended().connect_end(), ConnectEnd::Cancelled);
   assert!(rig.logged("Logout successful."));
+}
+
+#[test]
+fn a_disconnect_script_that_hangs_holds_up_the_end_and_not_the_logout() {
+  let (mut rig, conn) = Rig::up(config());
+  rig.input(Input::Cancel);
+  rig.closes(conn);
+  let script = rig.script(ScriptReason::Disconnect);
+  let logout = rig.open(FIRST);
+  rig.request(logout, "/ssl-vpn/logout.esp");
+  rig.answer(logout, DONE);
+  rig.closes(logout);
+  assert!(rig.logged("Logout successful."));
+  rig.secs(3600);
+  rig.quiet();
+  assert_eq!((&rig.gone, &rig.end), (&None, &None));
+  rig.script_done(script);
+  assert_eq!(rig.gone, Some(ConnectEnd::Cancelled));
+  assert_eq!(rig.ended().connect_end(), ConnectEnd::Cancelled);
+}
+
+#[test]
+fn the_device_goes_with_the_end_of_the_session() {
+  let (mut rig, conn) = Rig::up(config());
+  rig.closed_by_gateway(conn);
+  rig.closes(conn);
+  rig.runs(ScriptReason::AttemptReconnect);
+  let conn = rig.open(FIRST);
+  rig.request(conn, "/ssl-vpn/getconfig.esp");
+  rig.data(conn, response("403 Forbidden", "", ""));
+  rig.closes(conn);
+  rig.serve_logout(true);
+  assert_eq!(rig.gone, Some(rig.ended().connect_end()));
+  assert!(rig.gone.unwrap().session_ended());
 }
 
 #[test]
@@ -38,12 +76,12 @@ fn a_logout_gets_5_s_with_its_connect_and_its_failure_is_no_cause() {
     let before = rig.last_error().map(str::to_owned);
     rig.input(Input::Cancel);
     rig.closes(conn);
+    rig.runs(ScriptReason::Disconnect);
     let logout = reach(&mut rig);
     rig.pass(Duration::from_millis(took - 1));
     rig.quiet();
     rig.pass(Duration::from_millis(1));
     rig.closes(logout);
-    rig.runs(ScriptReason::Disconnect);
     assert_eq!(rig.ended().connect_end(), ConnectEnd::Cancelled);
     assert!(rig.logged("Logout failed."));
     assert_eq!(rig.last_error().map(str::to_owned), before);
@@ -60,11 +98,11 @@ fn a_logout_that_the_gateway_refuses_has_failed() {
     let (mut rig, conn) = Rig::up(config());
     rig.input(Input::Cancel);
     rig.closes(conn);
+    rig.runs(ScriptReason::Disconnect);
     let logout = rig.open(FIRST);
     rig.request(logout, "/ssl-vpn/logout.esp");
     rig.data(logout, answer);
     rig.closes(logout);
-    rig.runs(ScriptReason::Disconnect);
     assert!(rig.logged("Logout failed.") && !rig.logged("Logout successful."));
     assert_eq!(rig.ended().connect_end(), ConnectEnd::Cancelled);
   }

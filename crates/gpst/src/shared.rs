@@ -9,7 +9,7 @@ use std::sync::{
 use gpapi::utils::redact::redact_pkcs11_pin;
 use gpst_core::core::Counters;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use tunnel_types::{Configuration, PeerCertRejection, Transport};
+use tunnel_types::{Configuration, ConnectEnd, PeerCertRejection, Transport};
 
 /// The most bytes of the last error line kept.
 const LAST_ERROR_MAX: usize = 1024;
@@ -22,6 +22,7 @@ pub enum Command {
 
 type Reconnected = Arc<dyn Fn() + Send + Sync>;
 type TransportChanged = Arc<dyn Fn(Transport) + Send + Sync>;
+type DeviceGone = Arc<dyn Fn(ConnectEnd) + Send + Sync>;
 
 #[derive(Default)]
 pub struct Shared {
@@ -31,6 +32,7 @@ pub struct Shared {
   counters: Mutex<Counters>,
   on_reconnected: Mutex<Option<Reconnected>>,
   on_transport: Mutex<Option<TransportChanged>>,
+  on_device_gone: Mutex<Option<DeviceGone>>,
 }
 
 #[derive(Default)]
@@ -109,6 +111,17 @@ impl Shared {
 
   pub fn set_on_transport_changed(&self, callback: TransportChanged) {
     *lock(&self.on_transport) = Some(callback);
+  }
+
+  pub fn set_on_device_gone(&self, callback: DeviceGone) {
+    *lock(&self.on_device_gone) = Some(callback);
+  }
+
+  pub fn device_gone(&self, end: ConnectEnd) {
+    let callback = lock(&self.on_device_gone).clone();
+    if let Some(callback) = callback {
+      callback(end);
+    }
   }
 
   pub fn reconnected(&self) {

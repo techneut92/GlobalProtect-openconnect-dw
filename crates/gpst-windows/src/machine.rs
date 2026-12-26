@@ -673,9 +673,9 @@ impl<R: Reach> Machine<R> {
     self.undo(&mut self.state())
   }
 
-  /// Gives the machine its names back, and leaves the rest of the tunnel. For the
-  /// time before the logout, which can wait for a gateway that is gone. It can be
-  /// done twice, and when the adapter is gone. It can take some seconds.
+  /// Gives the machine its names back, and leaves the rest of the tunnel. A stop
+  /// asks for it, whatever the engine still waits for. It can be done twice, and
+  /// when the adapter is gone. It can take some seconds.
   pub fn revert_dns(&self) -> bool {
     let failed = self.undo_dns(&mut self.state());
     log_each(Level::Error, "Failed to take back a part of the network", &failed);

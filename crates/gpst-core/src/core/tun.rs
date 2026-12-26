@@ -298,7 +298,10 @@ impl Core {
         self.out.line(Line::info("Tunnel re-established"));
         self.out.push(Action::Event(Event::Reconnected));
       }
-      ScriptReason::Disconnect => self.scripts.tun = Tun::Down,
+      ScriptReason::Disconnect => {
+        self.scripts.tun = Tun::Down;
+        self.out.push(Action::CloseTun(self.ends_as()));
+      }
     }
     self.next_script();
     self.go_on_quitting();
