@@ -287,7 +287,7 @@ That no packet is accepted under any SPI but the current inbound one is a rule o
 
 ### 2.8 gpst modules and API
 
-The modules: `lib` (`Tunnel`), `spec`, `clock` (§3.1), `driver` (the loop, and what the actions do), `conn` (the task of one connection), `proxy` (§3.19), `tls` and `verify` (§3.16), `identity` (the client certificate from gpapi, the turns at the token, a refused PIN), `udp` (§5.2), `tun` (§5.1), `script` (§5.3), `stale` and `netlink` (§5.5), `hip` (§7.4), `programs` (§4.2), `hooks` (`TestHooks`) and `shared` (what the getters read).
+The modules: `lib` (`Tunnel`), `spec`, `clock` (§3.1), `driver` (the loop, and what the actions do), `conn` (the task of one connection), `proxy` (§3.19), `tls` and `verify` (§3.16), `identity` (the client certificate from gpapi, the turns at the token, a refused PIN), `udp` (§5.2), `tun` (§5.1), `script` (§5.3), `stale` and `netlink` (§5.5), `uplink` (§3.14), `hip` (§7.4), `programs` (§4.2), `hooks` (`TestHooks`) and `shared` (what the getters read).
 
 **`Spec`** has the settings. `Spec::new(server, cookie, network)` gives the defaults, and `Tunnel::new` checks them all: no NUL in a text, no control character but a tab in the user agent, a pin that is a whole SHA-256, an interface name that the kernel takes, and scripts that are executable if they exist. A `SpecError` names the setting, never a value that can be a secret.
 
@@ -1476,9 +1476,9 @@ A refused certificate, a refused PIN, a token that is gone and a failed signatur
 
 Tests: §8.4 gives each cause its reason and each neighbouring failure its class; §8.9 follows the reason to the D-Bus state.
 
-### 4.8 gp-protocol 1.8.0 and the app
+### 4.8 gp-protocol and the app
 
-The workspace pins `gp-protocol = "=1.8.0"`. For the engine it has:
+The workspace pins `gp-protocol = "=1.9.0"`. For the engine it has the same types as 1.8.0:
 
 | Type | Field | Meaning |
 |---|---|---|
@@ -1489,9 +1489,9 @@ The workspace pins `gp-protocol = "=1.8.0"`. For the engine it has:
 | `Failure`, `SkippedGateway` | `unsupported: Option<String>` | the reason of §4.7 |
 
 - **Features.** The D-Bus property `Features` lists what a backend can do within a protocol version: `tunnelEngine` for the fields `engine` and `rekey`, `proxy` for the proxy. A backend without the property has neither.
-- **Compatibility.** `PROTOCOL_MIN` and `PROTOCOL_MAX` are 6. Each of these fields has a default and unknown fields are ignored, so 1.7 and 1.8 work together, either way round. A new `FailureKind` would not decode in 1.7, so the kind of §4.7 is `TunnelFailed`. A v5 state has none of the fields.
+- **Compatibility.** `PROTOCOL_MIN` and `PROTOCOL_MAX` are 6. Each of these fields has a default and unknown fields are ignored, so 1.7 and each later version work together, either way round. A new `FailureKind` would not decode in 1.7, so the kind of §4.7 is `TunnelFailed`. A v5 state has none of the fields.
 - **What gpservice refuses.** An engine or a policy it does not know is `InvalidRequest`, never replaced by the default. `Seconds` outside 60 to 86400 gives a warning and the `gateway` policy, the nearest to a request for timed rekeys, also when the file has another one. `guard.rs` checks the proxy by §3.19 and refuses a bad one with `Rejected` and "Cannot use the proxy of the request: {why}", which repeats nothing of it; the app shows the detail of that error and not the one of `InvalidRequest`. Who may name any server may also name any proxy, so no further trust is checked.
-- **The app** is in another repository. GP Client 2.1.0 offers the engine and the policy only to a backend that lists `tunnelEngine`, and does not connect an identity with a proxy through a backend that does not list `proxy`, which would connect past it.
+- **The app** is in another repository. GP Client 2.1.0 offers the engine and the policy only to a backend that lists `tunnelEngine`, and does not connect an identity with a proxy through a backend that does not list `proxy`, which would connect past it. GP Client 2.2.0 has no choice of an engine any more; the policy is still there.
 
 ### 4.9 The openconnect engine, which is gone
 
@@ -1500,7 +1500,7 @@ The workspace pins `gp-protocol = "=1.8.0"`. For the engine it has:
 What is left of it:
 
 - the warnings and notices for whoever still asks for it (§4.5, §4.6, §4.7);
-- the name `Openconnect` in gp-protocol 1.8.0 (§4.8);
+- the name `Openconnect` in gp-protocol (§4.8);
 - the recorded runs and vectors in the tests (§8.6, §8.7);
 - `exclude` in the workspace's `Cargo.toml`, for a checkout that had the submodules: git leaves their directory there, and cargo would refuse it as a member without a manifest;
 - `LIBXML2_STATIC` in `scripts/build-package.sh`, for a rebuild of 1.8.0 or older by the release workflow.
@@ -2287,6 +2287,7 @@ The workflow `.github/workflows/build.yaml` runs:
 
 - `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings` and `cargo test --workspace --locked`, without a session bus;
 - `connect_over_a_tunnel_interface` (`apps/gpclient/tests/container.rs`), as root in a network namespace of its own: gpclient with `/dev/net/tun`. `connections_over_a_tunnel_end_with_it` beside it does the same for §5.5: connections through the device to a host behind the gateway end with the tunnel, and those from another address, on loopback, or from an address that another interface has too go on, as do sockets that listen. In `a_connection_that_a_program_holds_does_not_hold_up_the_end` a program sends from a mapped file of a file system that does not answer, over FUSE: gpclient closes what comes before that socket and goes on. In `connections_from_before_a_tunnel_end_when_it_is_up` connections over a network card to addresses that the tunnel takes over end once it is up, with one that only listens among them, and those to another address go on, as do those that a rule leads past the tunnel, be it there before or set by the connect script after its routes. Each refuses to run without its name in `GPCLIENT_CONTAINER_TEST`, in the machine's own namespace, and in one that has routes or an interface other than `lo`;
+- the job `test-windows`, on Windows: clippy and the tests of the crates that are built for Windows. The tests that make an adapter, change the network or install a service are ignored ones, also there;
 - the scripts of `packaging/tests`, `tunnel-watch.py` for the patterns of §6.5 among them;
 - `a_logout_stays_on_its_way_while_the_routes_go` (`apps/gpclient/tests/container/uplinks.rs`), under the same rules as the other tests of `container.rs`: the packaged vpnc-script, and a gateway behind a router and 200 ms away. The gateway gets the logout and gpclient its answer (§3.14) with one uplink and a DNS restore that hangs, with a second and better uplink in another network or in the same one, and with another VPN;
 - `packaging/tests/needed.sh` on the installed gpservice and gpclient of the rpm and the deb: the libraries they link to must be those of `packaging/tests/needed/`. The names have no version, as those differ between distributions. `libm` may be missing, as on musl;
@@ -2397,7 +2398,10 @@ Known limits of B to D:
 
 ## 9. What is left
 
-- **The rest of the real-gateway stage of §8.11.** 1.8.0 came before all of it had run. On one gateway there were sign-ins with a smart card, connects after a disconnect, and sessions of up to 12 hours on ESP with the HIP check of each hour. A resume from sleep, another network, a card that is taken out, NLB and a proxy have not been tried there. `changelog.md` says so of NLB and the proxy.
+- **The rest of the real-gateway stage of §8.11.** 1.8.0 and 1.9.0 came before all of it had run. `changelog.md` and the README say so of NLB and a proxy, and `changelog.md` of a sleep and a card that is taken out on Windows.
+  - **On Linux** there were, on one gateway, sign-ins with a smart card, connects after a disconnect, and sessions of up to 12 hours on ESP with the HIP check of each hour. A resume from sleep, another network, a card that is taken out, NLB and a proxy have not been tried there.
+  - **On Windows 11** there were a sign-in at a portal and a gateway with a smart card, and a tunnel over ESP (#121). There is no record of a sleep, of a card that is taken out, of NLB or of a proxy on a real gateway.
+- **A gateway far away** (#126). Round trips of 1 and 2 s have run in the simulator (`far.rs`, §8.3), and the logout beside the routes at 200 ms in CI (§8.10). No real gateway with such a round trip was used.
 - **A second long session without timed rekeys** (#85, §8.11). It has to show what run C showed, before `on-loss` counts as settled.
 
 ## 10. Decisions that can be reopened
