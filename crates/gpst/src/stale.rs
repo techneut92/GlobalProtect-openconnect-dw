@@ -3,8 +3,14 @@
 //! until it gives up, so they are closed here, as `ss -K` does it.
 
 use std::{
-  io,
+  io::{self, ErrorKind},
   net::IpAddr,
+  sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+    mpsc::{self, RecvTimeoutError},
+  },
+  thread,
   time::{Duration, Instant},
 };
 
@@ -12,7 +18,8 @@ use log::Level;
 
 use crate::netlink::{self, Netlink, bytes_at, split, u16_at};
 
-/// For all of it. The kernel needs some milliseconds.
+/// For all of it. The kernel needs some milliseconds, unless a program holds a
+/// socket: see [`within`].
 const LIMIT: Duration = Duration::from_millis(500);
 
 const LIST_SOCKETS: u16 = 20;
@@ -54,21 +61,41 @@ type Id = [u8; 48];
 /// Closes the connections whose own address is one of `addresses`, which a
 /// tunnel had, unless an interface still has that address. To be called once
 /// the device of the tunnel is gone, and when no tunnel with the same address
-/// follows. A program then gets an error at once, and can connect again.
+/// follows. A program then gets an error at once, and can connect again. This
+/// takes no longer than [`LIMIT`].
 pub fn close_connections(addresses: &[IpAddr]) {
   let addresses = addresses.iter().map(IpAddr::to_canonical);
   let addresses: Vec<IpAddr> = addresses.filter(can_be_a_tunnels).collect();
   if addresses.is_empty() {
     return;
   }
-  let mut closed = 0;
-  let done = close(addresses, Instant::now() + LIMIT, &mut closed);
+  let until = Instant::now() + LIMIT;
+  let count = Arc::new(AtomicUsize::new(0));
+  let counted = Arc::clone(&count);
+  let done = within(until, move || close(addresses, until, &counted));
+  let closed = count.load(Ordering::Relaxed);
   let (level, rest) = match done {
     Ok(()) if closed == 0 => (Level::Debug, String::new()),
     Ok(()) => (Level::Info, String::new()),
     Err(error) => (Level::Info, format!("; others can be left: {error}")),
   };
   log::log!(target: "gpst", level, "Connections closed from an address that the tunnel no longer has: {closed}{rest}");
+}
+
+/// What `work` gives, or an error once it is `until`. To close a socket the
+/// kernel waits until no program is busy with it, and one that sends is busy
+/// until it has the bytes, which can come from a mapped file whose file system
+/// does not answer. Nothing ends that wait, so `work` has a thread of its own,
+/// which is then left to itself.
+fn within(until: Instant, work: impl FnOnce() -> io::Result<()> + Send + 'static) -> io::Result<()> {
+  let (sender, done) = mpsc::channel();
+  let thread = thread::Builder::new().name("connections".into());
+  thread.spawn(move || sender.send(work()))?;
+  let left = until.saturating_duration_since(Instant::now());
+  done.recv_timeout(left).unwrap_or_else(|error| match error {
+    RecvTimeoutError::Timeout => Err(ErrorKind::TimedOut.into()),
+    RecvTimeoutError::Disconnected => Err(io::Error::other("the thread that closes them failed")),
+  })
 }
 
 /// Whether nothing but a network can have given `address` to an interface.
@@ -80,7 +107,7 @@ fn can_be_a_tunnels(address: &IpAddr) -> bool {
   !(local || address.is_unspecified() || address.is_loopback() || address.is_multicast())
 }
 
-fn close(mut addresses: Vec<IpAddr>, until: Instant, closed: &mut usize) -> io::Result<()> {
+fn close(mut addresses: Vec<IpAddr>, until: Instant, closed: &AtomicUsize) -> io::Result<()> {
   // The header of the question is all zeros: every family and interface.
   let question = (libc::RTM_GETADDR, &[0; 8][..]);
   let present = netlink::list(
@@ -113,7 +140,7 @@ impl Kind {
     }
   }
 
-  fn close(self, addresses: &[IpAddr], until: Instant, closed: &mut usize) -> io::Result<()> {
+  fn close(self, addresses: &[IpAddr], until: Instant, closed: &AtomicUsize) -> io::Result<()> {
     let found = netlink::list(
       libc::NETLINK_SOCK_DIAG,
       (LIST_SOCKETS, &self.question(&[0; 48])),
@@ -127,7 +154,9 @@ impl Kind {
     let mut kernel = Netlink::open(libc::NETLINK_SOCK_DIAG, until)?;
     for id in found {
       match kernel.order(CLOSE_SOCKET, &self.question(&id)) {
-        Ok(()) => *closed += 1,
+        Ok(()) => {
+          closed.fetch_add(1, Ordering::Relaxed);
+        }
         // It has ended by itself meanwhile.
         Err(error) if error.raw_os_error() == Some(libc::ENOENT) => {}
         Err(error) => return Err(error),
@@ -231,6 +260,26 @@ mod tests {
     let mut found = Vec::new();
     kind.stale(body, &ips(addresses), &mut found)?;
     Some(found)
+  }
+
+  #[test]
+  fn what_the_kernel_holds_up_is_left_to_itself() {
+    let later = || Instant::now() + Duration::from_secs(60);
+    assert!(within(later(), || Ok(())).is_ok());
+    let error = within(later(), || Err(io::Error::from_raw_os_error(libc::EPERM)));
+    assert_eq!(error.unwrap_err().raw_os_error(), Some(libc::EPERM));
+
+    let (let_go, held) = mpsc::channel::<()>();
+    let (sender, ended) = mpsc::channel();
+    let wait = move || {
+      let _ = held.recv();
+      sender.send(()).map_err(io::Error::other)
+    };
+    let error = within(Instant::now() + Duration::from_millis(20), wait).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::TimedOut);
+    assert!(ended.try_recv().is_err(), "it was waited for");
+    drop(let_go);
+    ended.recv_timeout(Duration::from_secs(60)).expect("it goes on");
   }
 
   #[test]

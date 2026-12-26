@@ -29,7 +29,8 @@ const TRIES: u32 = 5;
 
 /// A socket to one part of the kernel. The kernel has written the answer, or
 /// the first part of it, when a question is sent, and the next part when one
-/// is read. So nothing here waits.
+/// is read. So nothing here waits for an answer, but to send or read takes as
+/// long as what the kernel does for it.
 pub struct Netlink {
   socket: Socket,
   number: u32,
@@ -61,20 +62,27 @@ impl Netlink {
   }
 
   /// Sends a question and gives each entry of the answer, with its type, to
-  /// `entry`.
+  /// `entry`. After `until` it sends nothing more, and gives no answer.
   fn ask(&mut self, kind: u16, flags: u16, body: &[u8], entry: &mut Entry) -> io::Result<()> {
+    self.in_time()?;
     self.number = self.number.wrapping_add(1);
     self.socket.send(&message(kind, REQUEST | flags, self.number, body)?)?;
     let mut answer = Answer::to(self.number);
     loop {
-      if Instant::now() >= self.until {
-        return Err(ErrorKind::TimedOut.into());
-      }
       let length = self.socket.read(&mut self.buffer)?;
-      if answer.read(self.buffer.get(..length).unwrap_or_default(), entry)? {
+      let ended = answer.read(self.buffer.get(..length).unwrap_or_default(), entry)?;
+      self.in_time()?;
+      if ended {
         return Ok(());
       }
     }
+  }
+
+  fn in_time(&self) -> io::Result<()> {
+    if Instant::now() < self.until {
+      return Ok(());
+    }
+    Err(ErrorKind::TimedOut.into())
   }
 }
 
@@ -349,11 +357,11 @@ mod tests {
     assert!(!addresses(libc::RTM_GETADDR, libc::RTM_NEWADDR).unwrap().is_empty());
     let other = addresses(libc::RTM_GETADDR, ENTRY + 1).unwrap_err();
     assert_eq!(other.kind(), ErrorKind::InvalidData);
-    let late =
-      Netlink::open(libc::NETLINK_ROUTE, Instant::now())
-        .unwrap()
-        .ask(libc::RTM_GETADDR, LIST, &[0; 8], &mut |_, _| Ok(()));
-    assert_eq!(late.unwrap_err().kind(), ErrorKind::TimedOut);
+    let mut late = Netlink::open(libc::NETLINK_ROUTE, Instant::now()).unwrap();
+    let error = late.ask(libc::RTM_GETADDR, LIST, &[0; 8], &mut |_, _| Ok(()));
+    assert_eq!(error.unwrap_err().kind(), ErrorKind::TimedOut);
+    let unasked = late.socket.read(&mut late.buffer).unwrap_err();
+    assert_eq!(unasked.kind(), ErrorKind::WouldBlock, "the question was sent");
     let mut diagnosis = Netlink::open(libc::NETLINK_SOCK_DIAG, until()).unwrap();
     for _ in 0..2 {
       let error = diagnosis.order(1000, &[0; 56]).unwrap_err();

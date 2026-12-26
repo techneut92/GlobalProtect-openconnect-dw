@@ -11,9 +11,14 @@ use std::{
   fs::{self, File},
   io::{self, ErrorKind, Read, Write},
   net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket},
-  os::unix::{fs::PermissionsExt, process::CommandExt},
+  os::{
+    fd::AsRawFd,
+    unix::{fs::PermissionsExt, process::CommandExt},
+  },
   path::{Path, PathBuf},
   process::{Child, Command, Stdio},
+  ptr, slice,
+  sync::mpsc::{self, Receiver, Sender},
   thread,
   time::{Duration, Instant},
 };
@@ -24,6 +29,7 @@ use tempfile::TempDir;
 const VARIABLE: &str = "GPCLIENT_CONTAINER_TEST";
 const CONNECT: &str = "connect_over_a_tunnel_interface";
 const CONNECTIONS: &str = "connections_over_a_tunnel_end_with_it";
+const HELD: &str = "a_connection_that_a_program_holds_does_not_hold_up_the_end";
 const INTERFACE: &str = "gptest0";
 const LOCK_FILE: &str = "/var/run/gpclient.lock";
 const LONG: Duration = Duration::from_secs(60);
@@ -323,6 +329,26 @@ fn connect_over_a_tunnel_interface() {
 
 /// How long a program waits at most for the end of its connection.
 const SOON: Duration = Duration::from_secs(1);
+/// The addresses that the gateway gives.
+const ADDRESS: &str = "10.0.0.2";
+const ADDRESS6: &str = "fd00::2";
+/// What gpclient says before the number of connections that it closed.
+const CLOSED: &str = "Connections closed from an address that the tunnel no longer has: ";
+
+/// A gateway that gives both addresses.
+fn dual_stack() -> Gateway {
+  let setup = Setup {
+    config: ConfigTemplate::default().dual_stack(),
+    esp: None,
+    ..Setup::default()
+  };
+  Gateway::start(setup.sign_in())
+}
+
+/// The host behind the gateway that takes connections, by one of its addresses.
+fn host(address: &str) -> SocketAddr {
+  SocketAddr::new(address.parse().unwrap(), 80)
+}
 
 /// The other end of what is not in the tunnel: it sends back what it gets.
 fn echoes(address: &str) -> SocketAddr {
@@ -365,27 +391,24 @@ fn end(got: io::Result<usize>) -> Option<ErrorKind> {
   (!matches!(kind, ErrorKind::WouldBlock | ErrorKind::TimedOut)).then_some(kind)
 }
 
+/// What follows [`CLOSED`] in each such line of `output`.
+fn closed(output: &str) -> Vec<&str> {
+  let lines = output.lines();
+  lines.filter_map(|line| Some(line.split_once(CLOSED)?.1)).collect()
+}
+
 /// Windows ends the connections of an address that goes away, and Linux leaves
 /// them to hang.
 #[test]
 #[ignore = "makes a tunnel interface: needs root and a network namespace of its own, as CI gives it"]
 fn connections_over_a_tunnel_end_with_it() {
-  const ADDRESS: &str = "10.0.0.2";
-  const ADDRESS6: &str = "fd00::2";
   const OTHER: &str = "192.0.2.5";
   take_the_network(CONNECTIONS);
   run("ip", &["address", "add", &format!("{OTHER}/32"), "dev", "lo"]);
-  let setup = Setup {
-    config: ConfigTemplate::default().dual_stack(),
-    esp: None,
-    ..Setup::default()
-  };
-  let setup = setup.sign_in();
-  let host = |address: &str| SocketAddr::new(address.parse().unwrap(), 80);
 
   // At the end of the second tunnel another interface has the IPv4 address.
   for stays in [false, true] {
-    let gateway = Gateway::start(setup.clone());
+    let gateway = dual_stack();
     let mut client = Client::start(&gateway);
     client.wait_until_up();
     let mut others = [
@@ -423,12 +446,7 @@ fn connections_over_a_tunnel_end_with_it() {
     assert_eq!(end(in_ipv6_socket.read(&mut [0])), expected, "{output}");
     assert_eq!(end(in_ipv6.read(&mut [0])), aborted, "{output}");
     assert_eq!(end(datagrams.recv(&mut [0])), aborted, "{output}");
-    let line = "Connections closed from an address that the tunnel no longer has: ";
-    let closed: Vec<&str> = output
-      .lines()
-      .filter_map(|text| Some(text.split_once(line)?.1))
-      .collect();
-    assert_eq!(closed, [if stays { "2" } else { "5" }], "{output}");
+    assert_eq!(closed(&output), [if stays { "2" } else { "5" }], "{output}");
 
     for stream in &mut others {
       assert!(works(stream), "{stream:?}: {output}");
@@ -442,4 +460,159 @@ fn connections_over_a_tunnel_end_with_it() {
       assert_eq!(error.kind(), ErrorKind::WouldBlock, "{socket:?}: {output}");
     }
   }
+}
+
+/// The length of [`SilentFile`].
+const PAGE: u16 = 4096;
+
+/// A file whose bytes never come: a read of them fails once this is dropped. It
+/// is the root of a file system of its own, which a thread serves to the kernel
+/// over FUSE.
+struct SilentFile {
+  directory: TempDir,
+  /// That the file system is there, and then each read of the file.
+  news: Receiver<()>,
+  held: Option<Sender<()>>,
+}
+
+impl SilentFile {
+  fn new() -> SilentFile {
+    let directory = tempfile::tempdir().unwrap();
+    let (sender, news) = mpsc::channel();
+    let (held, end) = mpsc::channel();
+    let file = SilentFile {
+      directory,
+      news,
+      held: Some(held),
+    };
+    let path = file.path();
+    File::create(&path).unwrap();
+    thread::spawn(move || {
+      // The kernel lets go of who reads the file when the last descriptor of
+      // the file system is closed. With a table of its own for them, this
+      // thread has the only one, so that also happens when the test is killed.
+      // SAFETY: it only changes this thread.
+      assert_eq!(unsafe { libc::unshare(libc::CLONE_FILES) }, 0);
+      let kernel = File::options().read(true).write(true).open("/dev/fuse").unwrap();
+      let mounted = Command::new("mount")
+        .args(["--internal-only", "--types", "fuse", "--options"])
+        .args(["fd=0,rootmode=100000,user_id=0,group_id=0", "silent"])
+        .arg(path)
+        .stdin(kernel.try_clone().unwrap())
+        .status()
+        .unwrap();
+      assert!(mounted.success());
+      serve(&kernel, &sender, &end);
+    });
+    file.news.recv_timeout(LONG).unwrap();
+    file
+  }
+
+  fn path(&self) -> PathBuf {
+    self.directory.path().join("file")
+  }
+
+  /// The bytes of the file, which the kernel reads once one of them is used.
+  /// Only the kernel may use them: this process would end by it.
+  fn bytes(&self) -> &'static [u8] {
+    let file = File::open(self.path()).unwrap();
+    // Until somebody asks how long it is, it is empty for the kernel.
+    assert_eq!(file.metadata().unwrap().len(), u64::from(PAGE));
+    let (kind, access) = (libc::MAP_SHARED, libc::PROT_READ);
+    // SAFETY: a new mapping, in a place that the kernel chooses.
+    let start = unsafe { libc::mmap(ptr::null_mut(), PAGE.into(), access, kind, file.as_raw_fd(), 0) };
+    assert_ne!(start, libc::MAP_FAILED);
+    // SAFETY: it has this length, stays until the process ends, and nothing
+    // writes to it or to the file.
+    unsafe { slice::from_raw_parts(start.cast(), PAGE.into()) }
+  }
+}
+
+impl Drop for SilentFile {
+  fn drop(&mut self) {
+    self.held = None;
+    let _ = Command::new("umount").arg("--lazy").arg(self.path()).status();
+  }
+}
+
+/// Answers what the kernel asks about the file system, until it asks for the
+/// bytes of the file and `held` has ended.
+fn serve(mut kernel: &File, news: &Sender<()>, held: &Receiver<()>) {
+  const GETATTR: u32 = 3;
+  const OPEN: u32 = 14;
+  const READ: u32 = 15;
+  const INIT: u32 = 26;
+  // Two numbers of 32 bits, as they lie in memory.
+  let pair = |first: u32, second: u32| {
+    let bytes = [first.to_ne_bytes(), second.to_ne_bytes()].concat();
+    u64::from_ne_bytes(bytes.try_into().unwrap())
+  };
+  let _ = news.send(());
+  let mut question = vec![0; 1 << 20];
+  while kernel.read(&mut question).is_ok() {
+    let body = match u32::from_ne_bytes(question[4..8].try_into().unwrap()) {
+      // The version of the protocol, and no wishes.
+      INIT => vec![pair(7, 31), 0, 0, 0, 0, 0, 0, 0],
+      GETATTR => {
+        let (size, block) = (u64::from(PAGE), pair(PAGE.into(), 0));
+        // After how long this holds: the number of the file, its size, its
+        // blocks, its times, its kind, and how many names it has.
+        let kind = pair(0, libc::S_IFREG | 0o444);
+        vec![3600, 0, 1, size, 8, 0, 0, 0, 0, kind, pair(1, 0), 0, block]
+      }
+      OPEN => vec![0, 0],
+      READ => {
+        let _ = news.send(());
+        let _ = held.recv();
+        return;
+      }
+      _ => vec![],
+    };
+    let error = if body.is_empty() { libc::ENOSYS } else { 0 };
+    let length = u32::try_from(16 + 8 * body.len()).unwrap();
+    let head = pair(length, error.wrapping_neg().cast_unsigned());
+    let number = u64::from_ne_bytes(question[8..16].try_into().unwrap());
+    let answer = [head, number].into_iter().chain(body);
+    let answer: Vec<u8> = answer.flat_map(u64::to_ne_bytes).collect();
+    // Nobody waits for some of them.
+    let _ = kernel.write(&answer);
+  }
+}
+
+/// The kernel closes a connection only when no program is busy with it, and one
+/// that sends is until the bytes to send are there.
+#[test]
+#[ignore = "makes a tunnel interface: needs root and a network namespace of its own, as CI gives it"]
+fn a_connection_that_a_program_holds_does_not_hold_up_the_end() {
+  take_the_network(HELD);
+  let gateway = dual_stack();
+  let mut client = Client::start(&gateway);
+  client.wait_until_up();
+  // Those of IPv4 are closed first.
+  let mut waiting = connection(ADDRESS, host("10.99.0.9"));
+  let mut held = connection(ADDRESS6, host("fd00:98::9"));
+  let file = SilentFile::new();
+  let (mut sending, bytes) = (held.try_clone().unwrap(), file.bytes());
+  let sent = thread::spawn(move || sending.write(bytes));
+  file
+    .news
+    .recv_timeout(LONG)
+    .expect("the kernel reads the bytes to send");
+
+  fs::remove_file(client.directory.path().join("hold")).unwrap();
+  client.interrupt();
+  client.wait("what follows the closing", |client| {
+    client.read("output").contains("Removing PID file").then_some(())
+  });
+  let output = client.read("output");
+  assert_eq!(closed(&output), ["1; others can be left: timed out"], "{output}");
+  let aborted = Some(ErrorKind::ConnectionAborted);
+  assert_eq!(end(waiting.read(&mut [0])), aborted, "{output}");
+
+  // The process itself stays until the kernel is done.
+  drop(file);
+  assert_eq!(sent.join().unwrap().unwrap_err().raw_os_error(), Some(libc::EFAULT));
+  let status = client.wait("the end", |client| client.child.try_wait().unwrap());
+  assert!(status.success() && !has_interface(), "{output}");
+  assert_eq!(end(held.read(&mut [0])), aborted, "{output}");
 }

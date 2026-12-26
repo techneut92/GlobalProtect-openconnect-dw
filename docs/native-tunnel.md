@@ -1526,7 +1526,7 @@ There is no way back within this version. A gateway that the engine cannot serve
   - Without a proxy, but with `HTTPS_PROXY` or `ALL_PROXY` set, a line says that the variable applies to the sign-in only.
 - **On macOS and Windows** gpclient has no `connect` and no `disconnect`. `hip` is there on every system, `launch-gui` on Linux and macOS.
 
-Tests: `apps/gpclient/src/connect/engine_tests.rs` and its `through_a_proxy.rs` run gpclient as a process against gp-testgw, with a program in the place of the device. `apps/gpclient/tests/container.rs` uses `/dev/net/tun`, in CI only; each of its two tests runs only when `GPCLIENT_CONTAINER_TEST` has its name, in a network namespace that is not the machine's and has no routes and no interface but `lo`.
+Tests: `apps/gpclient/src/connect/engine_tests.rs` and its `through_a_proxy.rs` run gpclient as a process against gp-testgw, with a program in the place of the device. `apps/gpclient/tests/container.rs` uses `/dev/net/tun`, in CI only; each of its three tests runs only when `GPCLIENT_CONTAINER_TEST` has its name, in a network namespace that is not the machine's and has no routes and no interface but `lo`.
 
 ## 5. Network setup
 
@@ -1640,7 +1640,12 @@ A TCP connection over the tunnel has the address of the tunnel as its own. When 
 
 **UDP.** Once the address is gone, a send on a connected socket fails with ENETUNREACH for IPv4. For IPv6 it succeeds and nothing comes back, so only those are closed.
 
-**When it fails.** A list that is not whole, changed while the kernel wrote it (tried 5 times) or cannot be read closes nothing. So does a kernel without `CONFIG_INET_DIAG_DESTROY`, or a caller without `CAP_NET_ADMIN`. The end of the tunnel stays as it is. The answers are read without waiting, and after 500 ms no further question goes out. That limit does not cover a kernel that first loads the module for these lists.
+**When it fails.** A list that is not whole, changed while the kernel wrote it (tried 5 times) or cannot be read closes nothing. So does a kernel without `CONFIG_INET_DIAG_DESTROY`, or a caller without `CAP_NET_ADMIN`. The end of the tunnel stays as it is.
+
+**When it takes long.** The kernel needs some milliseconds, but to close a socket it waits until no program is busy with it. One that sends is busy until it has the bytes, and those can come from a mapped file on a file system that does not answer, such as one that is reached over the tunnel. So a thread of its own does the closing. After 500 ms `close_connections` returns, with what was closed by then, and the thread sends the kernel nothing more. The state, the next tunnel and the end of the service go on. Two things stay:
+
+- The sockets that would have come after the one that is held are not closed, and hang as before.
+- Nothing ends that wait of the kernel, and SIGKILL does not either. When gpclient or gpservice ends meanwhile, all its work is done, but its process stays until that program goes on.
 
 **The line,** once per call: "Connections closed from an address that the tunnel no longer has: {n}", and after an error "; others can be left: {error}" (info; debug when there was nothing to close).
 
@@ -2234,7 +2239,7 @@ The other tests of gpservice use a fake link and know no engine. Most of those b
 The workflow `.github/workflows/build.yaml` runs:
 
 - `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings` and `cargo test --workspace --locked`, without a session bus;
-- `connect_over_a_tunnel_interface` (`apps/gpclient/tests/container.rs`), as root in a network namespace of its own: gpclient with `/dev/net/tun`. `connections_over_a_tunnel_end_with_it` beside it does the same for §5.5: connections through the device to a host behind the gateway end with the tunnel, and those from another address, on loopback, or from an address that another interface has too go on, as do sockets that listen. Each refuses to run without its name in `GPCLIENT_CONTAINER_TEST`, in the machine's own namespace, and in one that has routes or an interface other than `lo`;
+- `connect_over_a_tunnel_interface` (`apps/gpclient/tests/container.rs`), as root in a network namespace of its own: gpclient with `/dev/net/tun`. `connections_over_a_tunnel_end_with_it` beside it does the same for §5.5: connections through the device to a host behind the gateway end with the tunnel, and those from another address, on loopback, or from an address that another interface has too go on, as do sockets that listen. In `a_connection_that_a_program_holds_does_not_hold_up_the_end` a program sends from a mapped file of a file system that does not answer, over FUSE: gpclient closes what comes before that socket and goes on. Each refuses to run without its name in `GPCLIENT_CONTAINER_TEST`, in the machine's own namespace, and in one that has routes or an interface other than `lo`;
 - the scripts of `packaging/tests`, `tunnel-watch.py` for the patterns of §6.5 among them;
 - `packaging/tests/needed.sh` on the installed gpservice and gpclient of the rpm and the deb: the libraries they link to must be those of `packaging/tests/needed/`. The names have no version, as those differ between distributions. `libm` may be missing, as on musl;
 - the builds for Alpine and arm64. Nix has a workflow of its own.
