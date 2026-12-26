@@ -93,10 +93,13 @@ fn frame(len: usize) -> Vec<u8> {
 struct Rig {
   core: Core,
   now: Time,
-  /// The actions but the logs, the events and the end.
+  /// The actions but the logs, the events, the end and the one that lets go of
+  /// the device.
   actions: VecDeque<Action>,
   lines: Vec<Line>,
   events: Vec<Event>,
+  /// The end that came with the device's own.
+  gone: Option<tunnel_types::ConnectEnd>,
   end: Option<End>,
   /// Every action, by its name or as its text.
   order: Vec<String>,
@@ -120,6 +123,7 @@ impl Rig {
       actions: VecDeque::new(),
       lines: Vec::new(),
       events: Vec::new(),
+      gone: None,
       end: None,
       order: Vec::new(),
       no_socket: None,
@@ -176,6 +180,7 @@ impl Rig {
       match action {
         Action::Log(line) => self.lines.push(line),
         Action::Event(event) => self.events.push(event),
+        Action::CloseTun(end) => assert_eq!(self.gone.replace(end), None, "the device goes once"),
         Action::End(end) => self.end = Some(end),
         other => self.actions.push_back(other),
       }
@@ -376,16 +381,29 @@ impl Rig {
     self.runs(ScriptReason::Connect);
   }
 
-  /// Answers the logout, and the disconnect script if the device is up.
+  /// Runs the disconnect script if the device is up, which goes then, and
+  /// answers the logout.
   fn serve_logout(&mut self, device: bool) {
+    if device {
+      // Behind the logout when it had to wait for another script.
+      let script = self
+        .actions
+        .iter()
+        .position(|action| matches!(action, Action::RunScript { .. }));
+      let script = self.actions.remove(script.expect("no script")).unwrap();
+      self.actions.push_front(script);
+      self.runs(ScriptReason::Disconnect);
+    }
+    assert_eq!(self.gone.is_some(), device);
+    self.logs_out();
+  }
+
+  fn logs_out(&mut self) {
     let conn = self.open(FIRST);
     self.request(conn, "/ssl-vpn/logout.esp");
     self.answer(conn, DONE);
     self.closes(conn);
     assert!(self.logged("Logout successful."));
-    if device {
-      self.runs(ScriptReason::Disconnect);
-    }
     self.quiet();
   }
 

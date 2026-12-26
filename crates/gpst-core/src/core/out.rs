@@ -208,7 +208,7 @@ impl Out {
           self.ended = true;
           self.conns.is_empty() && self.tasks.is_empty() && self.socket.is_none()
         }
-        Action::CreateTun | Action::WriteTun(_) | Action::Log(_) | Action::Event(_) => true,
+        Action::CreateTun | Action::CloseTun(_) | Action::WriteTun(_) | Action::Log(_) | Action::Event(_) => true,
       };
     if !sound && self.violation.is_none() {
       self.violation = Some(Violation(format!(

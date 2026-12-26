@@ -1122,9 +1122,6 @@ fn a_rekey_prepared_in_the_step_of_a_dead_peer_goes_on_over_tls() {
   assert_eq!((tunnel.count(DEAD), tunnel.count(REKEY)), (1, 0));
   tunnel.closes(conn);
   tunnel.closes_udp();
-  tunnel.opens();
-  tunnel.probes();
-  tunnel.closes_udp();
   let main = tunnel.falls_back();
   assert_eq!(tunnel.count(PREPARING), 1);
   tunnel.data(main, "START_TUNNEL");

@@ -291,6 +291,7 @@ impl Run<'_> {
         self.core.handle(self.now, input);
         self.check();
       }
+      Action::CloseTun(_) => assert!(std::mem::take(&mut self.device_up), "a device that is not up goes"),
       Action::WriteTun(packet) => {
         assert!(!packet.is_empty());
         assert!(self.device_up, "a packet for a device that is not up");

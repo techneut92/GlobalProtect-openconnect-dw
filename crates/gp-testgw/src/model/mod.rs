@@ -162,6 +162,9 @@ struct Control {
   enc_hs_key: String,
   tunnel_opaque: String,
   requests: u32,
+  /// The client's addresses until a response reaches it: a request can have
+  /// left before that.
+  before: (Option<String>, Option<String>),
 }
 
 /// An input that came during an outage and waits for its end.
@@ -795,6 +798,7 @@ impl GatewayModel {
       enc_hs_key: format!(" enc & hs-key\n{n}\n"),
       tunnel_opaque: format!("opaque\t<{n}> "),
       requests: 0,
+      before: (self.ip.clone(), self.ipv6.clone()),
     };
     if let Some(config) = self.records.configs.last_mut() {
       config.nlb = Some(NlbSecrets {
@@ -1162,7 +1166,13 @@ impl GatewayModel {
       ip: self.ip.as_deref(),
       ipv6: self.ipv6.as_deref(),
     };
-    let time = match nlb::check_request(data, &expected) {
+    let before = Expected {
+      ip: control.before.0.as_deref(),
+      ipv6: control.before.1.as_deref(),
+      ..expected
+    };
+    let checked = nlb::check_request(data, &expected);
+    let time = match checked.or_else(|fault| nlb::check_request(data, &before).map_err(|_| fault)) {
       Ok(time) => time,
       Err(fault) => {
         self.violation(format!("a control request with a fault: {fault}"));

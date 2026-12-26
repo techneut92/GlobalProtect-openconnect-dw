@@ -177,6 +177,15 @@
   or by an error, in the service and in `gpclient connect`. While the service
   reconnects the connections stay, and they go on if the VPN comes back with the
   same address. Those of other networks and other VPNs are left alone. (#124)
+- **A VPN to a gateway far away, with a ping of a second or more.** A disconnect
+  now gives the network back at once. It used to wait until the gateway had
+  answered the logout: three to four seconds in which nothing worked, and five
+  when the gateway did not answer. The logout now goes on beside it, and until it
+  is done GP Client says that it disconnects. ESP, the fast way over UDP, now
+  comes up as well when the check of the computer (HIP) takes long. It used to
+  give up before the gateway could answer, and then the tunnel stayed on HTTPS
+  until the next reconnect. On a line that loses packets a tunnel no longer
+  counts as dead by mistake, near or far. (#126)
 - **A call to the service while it starts always gets an answer.** gpservice took
   its name on D-Bus just before it listened for calls. A call that came in
   between was lost, and the program that made it waited in vain. This was rare,

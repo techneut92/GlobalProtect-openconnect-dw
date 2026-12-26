@@ -192,11 +192,9 @@ fn a_script_that_cannot_start_later_does_not_end_the_session() {
 
   rig.input(Input::Cancel);
   rig.closes(conn);
-  let logout = rig.open(FIRST);
-  rig.request(logout, "/ssl-vpn/logout.esp");
-  rig.answer(logout, DONE);
-  rig.closes(logout);
   not_started(&mut rig, ScriptReason::Disconnect);
+  assert_eq!(rig.gone, Some(ConnectEnd::Cancelled));
+  rig.logs_out();
   assert_eq!(rig.ended().connect_end(), ConnectEnd::Cancelled);
 }
 
@@ -267,6 +265,7 @@ fn a_cancel_waits_for_the_script_that_runs() {
       rig.runs(ScriptReason::Disconnect);
     }
     rig.quiet();
+    assert_eq!(rig.gone.is_some(), reason == ScriptReason::Connect);
     assert_eq!(rig.ended().connect_end(), ConnectEnd::Cancelled);
     assert!(!rig.events.iter().any(|event| matches!(event, Event::TunnelUp(_))));
     assert_eq!(rig.core.counters(), Counters::default(), "a packet after the cancel");

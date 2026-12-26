@@ -256,6 +256,9 @@ pub enum Action {
     socket: UdpGen,
   },
   CreateTun,
+  /// Let go of the device: the disconnect script is done. The attempt can still
+  /// wait for its logout, and ends like this unless a cancel comes first.
+  CloseTun(ConnectEnd),
   WriteTun(Packet),
   RunScript {
     task: TaskId,

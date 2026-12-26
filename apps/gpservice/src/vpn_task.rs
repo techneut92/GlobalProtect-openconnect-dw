@@ -247,6 +247,10 @@ pub(crate) trait Link: Send + Sync {
   fn connect(&self, on_connected: OnConnected) -> ConnectEnd;
   fn set_on_reconnected(&self, callback: Box<dyn Fn() + Send + Sync>);
   fn set_on_transport_changed(&self, callback: Box<dyn Fn(Transport) + Send + Sync>);
+  /// `callback` gets the end that `connect` will give. The logout can take
+  /// longer than the device.
+  #[cfg(unix)]
+  fn set_on_device_gone(&self, callback: Box<dyn Fn(ConnectEnd) + Send + Sync>);
   /// Ends the connection with a logout, also one that has not started yet.
   fn disconnect(&self);
   fn pause(&self);
@@ -785,14 +789,29 @@ impl Run {
     }
   }
 
-  /// Notes the addresses of `link`, which has ended, up or not.
+  /// The device of `link` is gone, though its logout can go on. If no other
+  /// link follows, what programs still have over it is closed. Else that waits
+  /// for the next one, which can have the same address.
   #[cfg(unix)]
-  fn had_addresses(&self, link: &dyn Link) {
-    let mut addresses = locked(&self.addresses);
-    for address in link.addresses() {
-      if !addresses.contains(&address) {
-        addresses.push(address);
+  fn device_gone(&self, link: &dyn Link, end: ConnectEnd) {
+    {
+      let mut addresses = locked(&self.addresses);
+      for address in link.addresses() {
+        if !addresses.contains(&address) {
+          addresses.push(address);
+        }
       }
+    }
+    if self.stopping() || end.session_ended() {
+      self.close_connections();
+    }
+  }
+
+  #[cfg(unix)]
+  fn close_connections(&self) {
+    let addresses = std::mem::take(&mut *locked(&self.addresses));
+    if !addresses.is_empty() {
+      self.host.close_connections(&addresses);
     }
   }
 
@@ -949,8 +968,8 @@ impl TunnelRun for Run {
     let host = Arc::clone(&self.host);
     let mut ended = self.ended.subscribe();
     Box::pin(async move {
-      // The logout can wait for a gateway that is gone; the DNS settings of
-      // the tunnel should not stay meanwhile.
+      // The script of the tunnel does it too, but it can wait for one that
+      // runs, or hang.
       if let Some(interface) = interface {
         let _ = tokio::task::spawn_blocking(move || host.revert_dns(&interface)).await;
       }
@@ -1005,12 +1024,7 @@ impl Drop for Worker {
     run.ended.send_replace(true);
     // The next tunnel can get the same address, so before its turn.
     #[cfg(unix)]
-    {
-      let addresses = std::mem::take(&mut *locked(&run.addresses));
-      if !addresses.is_empty() {
-        run.host.close_connections(&addresses);
-      }
-    }
+    run.close_connections();
     {
       let mut line = self.hub.line();
       if *line == Some(run.id) {
@@ -1031,8 +1045,6 @@ impl Worker {
     let mut link = first;
     loop {
       let end = self.connect(&link);
-      #[cfg(unix)]
-      run.had_addresses(&*link);
       // Kept from here on, also when the tunnel ended as asked: the logout asks.
       let refused_pin = self.spec.refused_pin.get();
       run.up.store(false, Ordering::SeqCst);
@@ -1125,6 +1137,15 @@ impl Worker {
       link.set_on_transport_changed(Box::new(move |transport| {
         if let (Some(run), Some(link)) = (run.upgrade(), weak.upgrade()) {
           run.transport_changed(&*link, transport);
+        }
+      }));
+    }
+    #[cfg(unix)]
+    {
+      let (run, weak) = (run.clone(), weak.clone());
+      link.set_on_device_gone(Box::new(move |end| {
+        if let (Some(run), Some(link)) = (run.upgrade(), weak.upgrade()) {
+          run.device_gone(&*link, end);
         }
       }));
     }
@@ -1457,7 +1478,8 @@ pub(crate) mod fake_engine {
     pub(crate) acts: Mutex<VecDeque<Act>>,
     pub(crate) woken: Condvar,
     pub(crate) cancelled: AtomicBool,
-    /// A disconnect is not taken until released, as a logout that hangs.
+    /// After a disconnect the device goes at once and the end waits until
+    /// released, as with a logout that hangs.
     pub(crate) hang: AtomicBool,
     pub(crate) connects: AtomicUsize,
     pub(crate) pauses: AtomicUsize,
@@ -1470,6 +1492,8 @@ pub(crate) mod fake_engine {
     pub(crate) refused_pin: Mutex<Option<TokenErrorKind>>,
     pub(crate) on_reconnected: Callback<dyn Fn() + Send + Sync>,
     pub(crate) on_transport: Callback<dyn Fn(Transport) + Send + Sync>,
+    #[cfg(unix)]
+    pub(crate) on_device_gone: Callback<dyn Fn(ConnectEnd) + Send + Sync>,
   }
 
   impl FakeLink {
@@ -1487,6 +1511,13 @@ pub(crate) mod fake_engine {
     pub(crate) fn cancelled(&self) -> bool {
       self.cancelled.load(Ordering::SeqCst)
     }
+
+    #[cfg(unix)]
+    fn device_gone(&self, end: ConnectEnd) {
+      if let Some(callback) = locked(&self.on_device_gone).take() {
+        callback(end);
+      }
+    }
   }
 
   impl Link for FakeLink {
@@ -1495,6 +1526,10 @@ pub(crate) mod fake_engine {
       let mut on_connected = Some(on_connected);
       let mut acts = locked(&self.acts);
       loop {
+        #[cfg(unix)]
+        if self.cancelled() && on_connected.is_none() {
+          self.device_gone(ConnectEnd::Cancelled);
+        }
         if self.cancelled() && !self.hang.load(Ordering::SeqCst) {
           return ConnectEnd::Cancelled;
         }
@@ -1520,7 +1555,13 @@ pub(crate) mod fake_engine {
               callback(transport);
             }
           }
-          Act::End(end) => return end,
+          Act::End(end) => {
+            #[cfg(unix)]
+            if on_connected.is_none() {
+              self.device_gone(end);
+            }
+            return end;
+          }
         }
         acts = locked(&self.acts);
       }
@@ -1532,6 +1573,11 @@ pub(crate) mod fake_engine {
 
     fn set_on_transport_changed(&self, callback: Box<dyn Fn(Transport) + Send + Sync>) {
       *locked(&self.on_transport) = Some(callback);
+    }
+
+    #[cfg(unix)]
+    fn set_on_device_gone(&self, callback: Box<dyn Fn(ConnectEnd) + Send + Sync>) {
+      *locked(&self.on_device_gone) = Some(callback);
     }
 
     fn disconnect(&self) {
@@ -2449,15 +2495,53 @@ mod tests {
     }
   }
 
+  /// What closes them must not wait for a gateway that is slow or gone, and the
+  /// next tunnel waits for both.
   #[cfg(unix)]
   #[test]
-  fn closing_connections_holds_up_no_state_and_ends_before_the_service() {
+  fn a_stop_closes_connections_while_the_logout_goes_on() {
+    runtime().block_on(async {
+      let engine = Arc::new(FakeEngine::default());
+      let host = Arc::new(FakeHost::new());
+      let tunnel = VpnTunnel::with(Arc::clone(&engine) as _, Arc::clone(&host) as _);
+      engine.hang.store(true, Ordering::SeqCst);
+      let (first_events, _first_rx) = events();
+      let first = tunnel.launch(1, spec(), first_events).unwrap();
+      let hanging = engine.link(0).await;
+      hanging.act(Act::Up(session_from_engine("tun0")));
+      until("not up", || first.up.load(Ordering::SeqCst)).await;
+      let stopping = tokio::spawn(first.stop());
+      until("nothing was closed", || host.noted(CLOSED) == 1).await;
+      assert!(!stopping.is_finished(), "the logout ended");
+
+      engine.hang.store(false, Ordering::SeqCst);
+      let (next_events, _next_rx) = events();
+      let next = tunnel.launch(2, spec(), next_events).unwrap();
+      let waiting = engine.link(1).await;
+      tokio::time::sleep(Duration::from_millis(100)).await;
+      assert_eq!(waiting.connects.load(Ordering::SeqCst), 0, "two tunnels ran at once");
+      hanging.release();
+      stopping.await.unwrap();
+      until("the next tunnel did not start", || {
+        waiting.connects.load(Ordering::SeqCst) == 1
+      })
+      .await;
+      assert_eq!(closings(&host), [CLOSED], "the next one has the address now");
+      next.stop().await;
+      until("the next tunnel still runs", || !busy(&tunnel)).await;
+    });
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn closing_connections_holds_up_no_failure_and_ends_before_the_service() {
     runtime().block_on(async {
       let rig = rig();
-      rig.up().await;
+      let link = rig.up().await;
       rig.host.closing.store(true, Ordering::SeqCst);
-      rig.machine.disconnect(DisconnectReason::User).await;
-      assert_eq!(rig.disconnected().await, DisconnectReason::User);
+      rig.host.token.store(false, Ordering::SeqCst);
+      link.act(Act::End(ConnectEnd::Exited(-libc::ENODEV)));
+      assert_eq!(rig.disconnected().await, DisconnectReason::SmartCardRemoved);
       until("nothing was closed", || rig.host.noted(CLOSED) == 1).await;
       let host = Arc::clone(&rig.host);
       let ends = async {

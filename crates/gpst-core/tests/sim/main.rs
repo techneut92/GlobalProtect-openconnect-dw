@@ -3,6 +3,7 @@
 //! expectation. The seed gives the network's latency and jitter, the time of
 //! the scripts, the HIP wrapper and the signer, and how reads are cut.
 
+mod far;
 mod nlb;
 mod world;
 
@@ -305,8 +306,9 @@ fn unanswered_logout() {
     assert_eq!(run.measures.gateway_load.logouts, 1, "{run}");
     assert_eq!(run.once("Logout failed."), secs(15), "{run}");
     let (from, until, reason) = *run.scripts.last().unwrap();
-    assert_eq!((from, reason), (secs(15), ScriptReason::Disconnect), "{run}");
-    assert_eq!(run.ended(), until, "{run}");
+    assert_eq!((from, reason), (secs(10), ScriptReason::Disconnect), "{run}");
+    between(until, from, SCRIPT, run);
+    assert_eq!(run.ended(), secs(15), "{run}");
     let cause = run.last_error().unwrap();
     assert!(
       cause.starts_with("No MTU received"),
@@ -432,8 +434,9 @@ fn reconnect_budget_spent() {
     let failed = run.once("Reconnect failed");
     between(failed, run.connects[4].0, millis(20), run);
     assert_eq!(run.last_error(), Some("Reconnect failed"), "{run}");
-    between(run.once("Logout failed."), failed, millis(20), run);
-    assert_eq!(run.ended(), run.scripts.last().unwrap().1, "{run}");
+    let logout = run.once("Logout failed.");
+    between(logout, failed, millis(20), run);
+    assert_eq!(run.ended(), logout.max(run.scripts.last().unwrap().1), "{run}");
     assert_eq!(run.ran().last(), Some(&ScriptReason::Disconnect), "{run}");
     assert_eq!(run.reconnects, [], "{run}");
   });
@@ -1356,8 +1359,8 @@ fn a_udp_port_that_opens_late_still_gives_esp() {
   at_every_seed(&closed_for(6_000), |run| {
     running_after(run, &[Negotiating, Tls], secs(5));
     assert_eq!(run.sockets.len(), 5, "{run}");
-    let attempt = run.once("ESP magic selected from gw-address");
-    assert_eq!(run.once(FALLBACK), attempt + secs(5), "{run}");
+    let burst = run.logged("Send ESP probes")[0];
+    assert_eq!(run.once(FALLBACK), burst + secs(5), "{run}");
   });
 }
 
@@ -1775,9 +1778,13 @@ fn disconnects_at_any_moment(base: &Scenario) -> Vec<Run> {
     if run.has_nlb() {
       has_the_vip(&run);
     }
-    between(run.ended(), at, secs(5) + SCRIPT * 2, &run);
+    between(run.ended(), at, secs(5), &run);
     let up = run.ran().contains(&ScriptReason::Connect);
     assert_eq!(run.ran().last() == Some(&ScriptReason::Disconnect), up, "{run}");
+    if up {
+      // At once, or after the script that runs.
+      between(run.scripts.last().unwrap().0, at, SCRIPT, &run);
+    }
     run
   };
   (1..=400).map(disconnect).collect()

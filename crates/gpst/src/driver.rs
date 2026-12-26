@@ -379,6 +379,15 @@ impl<'a> Driver<'a> {
           },
         });
       }
+      #[cfg(unix)]
+      Action::CloseTun(end) => {
+        self.tun = None;
+        self.shared.device_gone(end);
+      }
+      // The setup has given the network back. The adapter goes with the driver:
+      // Windows can take long for that, and the logout is on its way.
+      #[cfg(windows)]
+      Action::CloseTun(_) => {}
       Action::WriteTun(packet) => {
         if let Some(Err(error)) = self.tun.as_mut().map(|tun| tun.write(packet)) {
           return Some(self.tun_gone(&error));
