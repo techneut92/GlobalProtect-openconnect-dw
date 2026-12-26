@@ -1,6 +1,6 @@
 pkgbase = globalprotect-openconnect-dw-git
 	pkgdesc = GlobalProtect VPN backend and CLI (gpservice, gpclient, gpauth) with smart-card (PKCS#11), SAML and certificate sign-in (development version)
-	pkgver = 1.9.0.r904.g2e6c7c8
+	pkgver = 1.9.0.r909.g39b6ef7
 	pkgrel = 1
 	url = https://github.com/techneut92/GlobalProtect-Service
 	install = gp.install

@@ -1686,6 +1686,29 @@ asks for openconnect gets it too, with a warning:
 - **Packages:** Alpine 3.25 builds the apk and the container image, `flake.lock` has
   a rust-overlay that knows Rust 1.101, and the arm64 jobs run on Ubuntu 26.04.
 
+## 2026-12-26: Connections end with the tunnel, and gateways far away (#124, #126)
+
+- **`crates/gpst`, on Linux:** `stale.rs` (new) closes the connections that programs
+  still have from an address of a tunnel that is gone, with `SOCK_DESTROY` of
+  `sock_diag`. It leaves an address alone that an interface still has, and takes at
+  most 500 ms. `uplink.rs` (new) finds the interface to the gateway, on which the
+  logout stays while the disconnect script takes the routes away. Both ask the kernel
+  through `netlink.rs` (new).
+- **`crates/gpst-core`:** `reset.rs` (new) answers a TCP packet from before the tunnel
+  with a reset, since its address is not the one that the gateway gave. At the end of
+  a session the device goes first and the logout goes on beside it (`core/end.rs`).
+  The 5 s that ESP gets count from the first probes and no longer from the
+  configuration (`core/esp.rs`). Dead peer detection asks again after a fifth of its
+  interval, where it was half (`timers.rs`).
+- **`apps/gpservice` and `apps/gpclient`, on Linux:** they close the connections of a
+  tunnel once no other one follows (`vpn_task.rs`, `tunnel.rs`). A service that ends
+  gives its name on D-Bus back first (`dbus/mod.rs`, `cli.rs`).
+- **`apps/gpservice`:** after a failure it tries two addresses of the gateway at once,
+  for 4 s, where it was 2 s for each (`vpn_task.rs`).
+- **`crates/gp-testgw`:** a host behind the gateway takes TCP connections (`tcp.rs`,
+  new). `apps/gpclient/tests/container.rs` and its `uplinks.rs` (new) run in CI, each
+  test in a network namespace of its own.
+
 ### Third-party components
 
 This program is GPL-3.0-only. The Flatpak additionally bundles, built from
