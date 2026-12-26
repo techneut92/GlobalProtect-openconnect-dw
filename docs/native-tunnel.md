@@ -2398,7 +2398,7 @@ Known limits of B to D:
 
 ## 9. What is left
 
-- **The rest of the real-gateway stage of §8.11.** 1.8.0 and 1.9.0 came before all of it had run. `changelog.md` and the README say so of NLB and a proxy.
+- **The rest of the real-gateway stage of §8.11.** 1.8.0 and 1.9.0 came before all of it had run. `changelog.md` and the README say so of NLB and a proxy, and `changelog.md` of a sleep and a card that is taken out on Windows.
   - **On Linux** there were, on one gateway, sign-ins with a smart card, connects after a disconnect, and sessions of up to 12 hours on ESP with the HIP check of each hour. A resume from sleep, another network, a card that is taken out, NLB and a proxy have not been tried there.
   - **On Windows 11** there were a sign-in at a portal and a gateway with a smart card, and a tunnel over ESP (#121). There is no record of a sleep, of a card that is taken out, of NLB or of a proxy on a real gateway.
 - **A gateway far away** (#126). Round trips of 1 and 2 s have run in the simulator (`far.rs`, §8.3), and the logout beside the routes at 200 ms in CI (§8.10). No real gateway with such a round trip was used.

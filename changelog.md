@@ -18,8 +18,10 @@
   - A certificate file works with an RSA, P-256, P-384 or Ed25519 key there, not
     with a P-521 key. Of the keys that Windows keeps itself, only those on a smart
     card work.
-  - On a real gateway it has run with a smart card, over ESP. A proxy and network
-    load balancing (NLB) have been tried only against a gateway built for tests.
+  - On a real gateway it has run with a smart card, over ESP. A sleep, and a card
+    that is taken out and comes back, have not been tried with a real card yet. A
+    proxy and network load balancing (NLB) have been tried only against a gateway
+    built for tests.
 - **The network of a tunnel on Windows.** The tunnel has an adapter of its own,
   "GP Client". Its address, its MTU and its routes come from the gateway. They are
   taken back at the end, or at the next start after a crash. The routes of other
@@ -111,9 +113,10 @@
 
 - **The message about a gateway that `native` cannot serve** asks you to report
   it, without the name of the gateway. It named openconnect as the way out.
-- **A connection with a proxy is never refused for its engine any more,** also when
-  the app or `/etc/gpservice/tunnel.conf` still asks for openconnect. It runs on
-  `native`, through the proxy.
+- **The service never refuses a connection with a proxy for its engine any more,**
+  also when the app or `/etc/gpservice/tunnel.conf` still asks for openconnect. It
+  runs on `native`, through the proxy. GP Client 2.1.0 itself still refuses an
+  identity that has both a proxy and openconnect: choose `native` there.
 - **The help of `gpclient connect`** says itself what `--local-hostname` and
   `--force-dpd` do, where it pointed to the options of openconnect, and is
   clearer on `--mtu` and `--no-dtls`. It also says that `--no-xmlpost` has no
@@ -143,12 +146,16 @@
 
 - **The openconnect tunnel engine.** Every connection runs on `native`. If you never
   chose openconnect, there is nothing to do. If you did, the connection runs on
-  `native` as well, and the journal has a warning about it: choose `native` in the
-  connection settings of the identity in GP Client, and see the next two entries
-  for the other places. If `native` cannot serve your gateway, stay on 1.8.0 for
-  now, which still has openconnect, and
-  [report it](https://github.com/techneut92/GlobalProtect-Service/issues), without
-  the name of the gateway.
+  `native` as well.
+  - **For an identity in GP Client 2.1.0** the journal has a warning about it:
+    choose `native` in the connection settings of the identity. GP Client 2.2.0 has
+    no such choice any more, and there is nothing to do. The next two entries are
+    about the other places.
+  - **If `native` cannot serve your gateway,** stay on 1.8.0 for now, which still has
+    openconnect, and
+    [report it](https://github.com/techneut92/GlobalProtect-Service/issues), without
+    the name of the gateway. GP Client 2.2.0 cannot choose openconnect any more, so
+    1.8.0 then needs the line `engine = openconnect` in `/etc/gpservice/tunnel.conf`.
 - **`engine`, `gateways` and `native` in `/etc/gpservice/tunnel.conf`.** They do
   nothing any more, `native = off` included. The journal has a warning with the
   number of each such line: remove these lines. `rekey` and `proxy` work as
@@ -177,7 +184,8 @@
   connection ends at once, and the program can connect again. (#124)
   - When the VPN goes on, this holds for the connections from before it that
     would now go through the VPN. Those that stay outside the VPN go on. Those of
-    a container that uses the address of the computer can still wait.
+    a container that has a network of its own, and goes out under the address of
+    the computer, can still wait.
   - When the VPN goes off, it holds for the connections that went through it, as
     on Windows. It does so for every end of a tunnel, by you, by the gateway or
     by an error, in the service and in `gpclient connect`. While the service

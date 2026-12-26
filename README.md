@@ -345,8 +345,9 @@ more, and whatever still asks for openconnect connects on `native`:
 - In `/etc/gpservice/tunnel.conf` the lines `engine`, `gateways` and `native` do
   nothing any more, `native = off` included. The journal has a warning with the
   number of each such line. Remove them.
-- If openconnect is chosen in the connection settings of an identity, change that
-  to `native`. The journal has a warning until you do.
+- If openconnect is chosen in the connection settings of an identity in GP Client
+  2.1.0, change that to `native`. The journal has a warning until you do. GP Client
+  2.2.0 has no such choice any more, and there is nothing to do.
 - `gpclient connect --engine` is an error. Leave the option out.
 
 If `native` cannot serve your gateway, the connection ends, and the app and the
@@ -354,7 +355,8 @@ journal say why; `gpclient connect` ends with an error that says why. Please
 [report it](https://github.com/techneut92/GlobalProtect-Service/issues), without
 the name of your gateway. Until that is solved, the packages of
 [1.8.0](https://github.com/techneut92/GlobalProtect-Service/releases/tag/v1.8.0)
-still have openconnect.
+still have openconnect. GP Client 2.2.0 cannot choose it any more, so 1.8.0 then
+needs the line `engine = openconnect` in `/etc/gpservice/tunnel.conf`.
 
 On Linux `/etc/gpservice/tunnel.conf` has settings for every connection of this
 machine. No package ships the file.
