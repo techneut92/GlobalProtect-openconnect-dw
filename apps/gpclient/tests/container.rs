@@ -36,8 +36,9 @@ const LOCK_FILE: &str = "/var/run/gpclient.lock";
 const LONG: Duration = Duration::from_secs(60);
 
 /// In the place of the vpnc-script. The packaged one also changes the DNS
-/// servers, which no network namespace keeps to itself. The disconnect takes
-/// as long as there is a file `hold` beside it.
+/// servers, which no network namespace keeps to itself. After its routes the
+/// connect does what `HOOK` says, as the packaged one runs its hooks. The
+/// disconnect takes as long as there is a file `hold` beside it.
 const SCRIPT: &str = r#"#!/bin/sh
 set -e
 if [ "$reason" = connect ]; then
@@ -48,6 +49,7 @@ if [ "$reason" = connect ]; then
     ip addr add "$INTERNAL_IP6_ADDRESS/128" dev "$TUNDEV"
     ip route add fd00:98::/32 dev "$TUNDEV"
   fi
+  eval "$HOOK"
 fi
 if [ "$reason" = disconnect ]; then
   : > "${0%/*}/disconnecting"
@@ -206,6 +208,10 @@ struct Client {
 
 impl Client {
   fn start(gateway: &Gateway) -> Client {
+    Client::with_hook(gateway, "")
+  }
+
+  fn with_hook(gateway: &Gateway, hook: &str) -> Client {
     let directory = tempfile::tempdir().unwrap();
     let script = directory.path().join("script");
     write_program(&script, SCRIPT);
@@ -216,6 +222,7 @@ impl Client {
       .args(["--user", "jdoe", "--passwd-on-stdin"])
       .args(["--interface", INTERFACE, "--script"])
       .arg(script)
+      .env("HOOK", hook)
       .process_group(0)
       .stdin(Stdio::piped())
       .stdout(output.try_clone().unwrap())
@@ -630,6 +637,7 @@ struct Outside {
   taken: SocketAddr,
   taken6: SocketAddr,
   marked: SocketAddr,
+  hooked: SocketAddr,
   /// The same, but it sends by itself, all the time.
   talks: SocketAddr,
   /// A host that the tunnel leaves alone.
@@ -666,12 +674,13 @@ fn plug_in() -> Outside {
       taken: echoes("10.99.0.9"),
       taken6: echoes("fd00:98::9"),
       marked: echoes("10.99.0.9"),
+      hooked: echoes("10.99.0.9"),
       talks,
       left: echoes("198.51.100.1"),
     }
   });
   let thread = receiver.recv().unwrap();
-  // The answers to a marked connection come from where the tunnel leads to.
+  // The answers past the tunnel come from where the tunnel leads to.
   let setup = format!(
     "ip link add {CARD} type veth peer name card1 netns {thread}
     ip address add {CARD_ADDRESS}/24 dev {CARD}; ip address add {CARD_ADDRESS6}/64 dev {CARD} nodad
@@ -719,12 +728,28 @@ fn connections_from_before_a_tunnel_end_when_it_is_up() {
   let mut others = [
     connection(CARD_ADDRESS, outside.left),
     connection(CARD_ADDRESS, outside.marked),
+    connection(CARD_ADDRESS, outside.hooked),
   ];
   mark(&others[1]);
 
   let gateway = dual_stack();
-  let mut client = Client::start(&gateway);
+  let hook = format!(
+    "cd \"${{0%/*}}\"; : > routed; while [ ! -e lead ]; do sleep 0.02; done
+    ip rule add ipproto tcp dport {} table 100",
+    outside.hooked.port()
+  );
+  let mut client = Client::with_hook(&gateway, &hook);
+  let file = |client: &Client, name: &str| client.directory.path().join(name);
+  client.wait("the routes", |client| file(client, "routed").exists().then_some(()));
+  // Until the hook has led it past the tunnel its packets go into that.
+  let hooked = &mut others[2];
+  hooked.write_all(b"a").unwrap();
+  hooked.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+  assert_eq!(end(hooked.read(&mut [0])), None, "{}", client.read("output"));
+  fs::write(file(&client, "lead"), "").unwrap();
   client.wait_until_up();
+  hooked.set_read_timeout(Some(SOON)).unwrap();
+  hooked.read_exact(&mut [0]).unwrap();
   let reset = Some(ErrorKind::ConnectionReset);
   let got = io::copy(&mut listening, &mut io::sink()).map(|_| 0);
   assert_eq!(end(got), reset, "{}", client.read("output"));

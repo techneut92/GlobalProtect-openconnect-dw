@@ -304,12 +304,12 @@ impl Run<'_> {
       }
       Action::WriteTun(packet) => {
         assert!(!packet.is_empty());
+        assert!(self.device_up, "a packet for a device that is not up");
         if self.from_device {
           assert_eq!(reset::answer(packet.data()), None, "an answer to an answer");
           self.reached.ended_earlier = true;
           return;
         }
-        assert!(self.device_up, "a packet for a device that is not up");
         self.reached.early_packet |= packet.data() == EARLY;
         self.reached.esp_data |= packet.data() == OVER_ESP;
       }

@@ -44,6 +44,8 @@ use crate::{
 const RESULTS: usize = 8;
 /// How many packets of one socket are handled before the others get a turn.
 const BATCH: usize = 64;
+/// How many packets wait in a tun device of Linux at most.
+const IN_THE_DEVICE: usize = 500;
 /// How long the end waits for a child that was killed.
 const KILLED: Duration = Duration::from_secs(1);
 /// The name of an injected device.
@@ -205,7 +207,12 @@ impl<'a> Driver<'a> {
     match wake {
       Wake::Command(Some(Command::Cancel) | None) => self.tell(Input::Cancel),
       Wake::Command(Some(Command::Pause)) => self.tell(Input::Pause),
-      Wake::Result(input) => self.tell(input),
+      Wake::Result(input) => {
+        if matches!(input, Input::ScriptDone { .. }) {
+          self.empty_tun();
+        }
+        self.tell(input);
+      }
       Wake::Deadline => self.tell(Input::Tick),
       Wake::Datagrams => return self.receive(),
       Wake::Packets => return self.read_tun(),
@@ -267,6 +274,16 @@ impl<'a> Driver<'a> {
       }
     }
     true
+  }
+
+  /// Reads what came before a script was done, so that the core does not take
+  /// it for something later (design §2.7, rule 6).
+  fn empty_tun(&mut self) {
+    for _ in 0..IN_THE_DEVICE.div_ceil(BATCH) {
+      if !self.read_tun() {
+        return;
+      }
+    }
   }
 
   /// Lets go of a tun that `error` says is gone, and gives what the core is

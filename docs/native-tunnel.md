@@ -244,7 +244,7 @@ In the lists, `conn` is a `ConnId`, `task` a `TaskId` and `socket` a `UdpGen`. T
    So the core knows at once whether a probe left the machine. One that did not never counts. A socket that did not open gets no further action, `CloseUdp` included: the core takes back the datagrams it had queued for it.
 4. **Per-connection order.** The inputs of one connection come in the order it made them, over one channel.
 5. **Ticks.** A `Tick` comes at or after `poll_deadline()`. An extra one does no harm.
-6. **Reading the tun.** The driver reads the tun only while `accepts_tun()` holds, the tunnel connection has less than 64 KiB unwritten and the UDP socket holds no datagram back (§5.2).
+6. **Reading the tun.** The driver reads the tun only while `accepts_tun()` holds, the tunnel connection has less than 64 KiB unwritten and the UDP socket holds no datagram back (§5.2). When a script is done, it first reads what the device has by then, at most 512 packets, and only then tells `ScriptDone`.
 7. **Reading the tunnel.** The driver reads the connection of `tunnel_conn()` and the UDP socket only while `accepts_data()` holds (§3.6). What the gateway sends meanwhile waits in the socket. Every other connection is always read.
 8. **The end.** Nothing comes after `End`, and the core ignores every input after it.
 
@@ -259,6 +259,7 @@ The driver waits for its sources in random order, and takes at most 64 packets o
 | a rekey falls due during a run for the HIP check alone | the same run takes the rekey, on one connection |
 | a datagram under the old SPI after a rekey | dropped and counted as `unknown_spi` |
 | an NLB control response after its exchange ended | only the state `Waiting` reads one (§3.18); later it is a datagram with an unknown SPI |
+| the connect script leads a connection past the tunnel (§5.5) and ends while a packet of it waits in the device | the driver reads the device before it tells `ScriptDone` (rule 6), so the core drops the packet |
 | the HIP wrapper finishes after its limit | its task was abandoned and its process group killed |
 | a pause during a handshake that is signing | the connection's task is aborted; the signature ends on its blocking thread and is dropped; the next handshake waits for its turn at the token |
 | a pause or a second cancel after a cancel | the cancel is latched and the later command dropped, so nothing interrupts the logout |
@@ -657,7 +658,7 @@ A socket that does not open logs "Connect UDP socket: {error}" (error), once per
 
 **The queue** holds at most 32 packets from the device while nothing carries the tunnel. When it is full, `accepts_tun()` is false. A packet that the core answers itself (§5.5) takes no room in it.
 
-**Before the device is up** (§5.3) what the gateway sends waits, and goes to the device in order right after `Event::TunnelUp`, also if the connection is gone by then. From 64 KiB on, with the room around each packet, `accepts_data()` is false and the driver leaves the rest in the socket (§2.7). As nobody hears the gateway then, the timers of the tunnel stand still, ESP probes and fallback included, and start again when the device is up. Only the resets of §5.5 do not wait: a device that gave a packet is up and takes one, also while the connect script runs.
+**Before the device is up** (§5.3) what the gateway sends waits, and goes to the device in order right after `Event::TunnelUp`, also if the connection is gone by then. From 64 KiB on, with the room around each packet, `accepts_data()` is false and the driver leaves the rest in the socket (§2.7). As nobody hears the gateway then, the timers of the tunnel stand still, ESP probes and fallback included, and start again when the device is up.
 
 ### 3.7 ESP data path
 
@@ -1540,7 +1541,7 @@ Tests: `apps/gpclient/src/connect/engine_tests.rs` and its `through_a_proxy.rs` 
 - **Writes:**
   - would block, or ENOBUFS: wait for room, 2 ms after ENOBUFS, with at most 32 packets queued; further ones are dropped;
   - ENOTCONN, ECONNREFUSED, EPIPE or EBADFD, at a read as well: the device is gone, `TunFailed`, or `TunProgramExited` with a program;
-  - any other error drops the packet, and the first of a run logs "The tun device refuses packets: {error}" (warning). A device that is not up refuses every packet, so before the connect script is done the core sends only the answer to a packet that came from it (§3.6).
+  - any other error drops the packet, and the first of a run logs "The tun device refuses packets: {error}" (warning). A device that is not up refuses every packet, so the core sends none before the connect script is done (§3.6).
 
 **When.** The first time ESP or TLS carries the tunnel, `Core::bring_up` does this in order:
 
@@ -1656,7 +1657,7 @@ A TCP connection over the tunnel has the address of the tunnel as its own. When 
 
 #### When the tunnel comes up
 
-A connection from before the tunnel keeps the address of the network card as its own. Once the tunnel has the route, its packets come out of the device with that address, which the gateway gave to nobody, so no answer would ever come. The core does not send them. It answers them, into the device, with the reset of an end that knows no such connection (RFC 9293, 3.10.7.1; `crates/gpst-core/src/reset.rs`). The program gets ECONNRESET at the first packet of its connection, be it data, a keepalive or the acknowledgment of what still came by the card.
+A connection from before the tunnel keeps the address of the network card as its own. Once the tunnel has the route, its packets come out of the device with that address, which the gateway gave to nobody, so no answer would ever come. The core does not send them. It answers them, into the device, with the reset of an end that knows no such connection (RFC 9293, 3.10.7.1; `crates/gpst-core/src/reset.rs`). The program gets ECONNRESET at the next packet of its connection, be it data, a keepalive or the acknowledgment of what still came by the card.
 
 **Which packets.** TCP from another address than the one that the device came up with, also when a later configuration names another one (§3.18). Everything else goes on to the gateway:
 
@@ -1667,7 +1668,9 @@ A connection from before the tunnel keeps the address of the network card as its
 
 **A connection that is led past the tunnel,** by a route or a mark, never gets into the device, so it goes on. That is why the engine goes by the packets: a list of sockets does not say which way a connection takes.
 
-**When.** From the first packet that the driver reads, so also while the connect script runs, and during a reconnect or a pause. The reset waits for nothing and takes no place in the queue (§3.6). Neither packet counts in `Counters`, since the tunnel carried neither.
+**When.** Once the connect script is done, and also during a reconnect or a pause. While that script runs, one of its hooks can still lead the connection past the tunnel. So the core then drops such a packet without an answer, and TCP sends it again. A route or a rule that comes after the script is too late.
+
+The reset takes no place in the queue (§3.6). Neither packet counts in `Counters`, since the tunnel carried neither.
 
 **Also ended:**
 
@@ -1677,7 +1680,7 @@ A connection from before the tunnel keeps the address of the network card as its
 
 **What stays.** A connection on which neither end sends anything is not ended until one does.
 
-**The line** (info), at the first such packet of a tunnel: "Ending connections from before the tunnel, which cannot go on in it".
+**The line** (info), at the first reset of a tunnel: "Ending connections from before the tunnel, which cannot go on in it".
 
 ## 6. Logging
 
@@ -2215,7 +2218,7 @@ All but `resets.txt` are of the reference engine, as the end of §8.6 has it, an
 | `probe_answer` | inner packets | the reply to a probe is an answer, and the probe itself is not |
 | `nlb_response` | datagrams, and authentic responses with any text | a refusal has its error line and changes nothing; an accepted one has a usable address for each family of the client; either header form gives the same |
 | `proxy_answer` | what an HTTP or a SOCKS5 proxy sends on two connections, for any name of the gateway | nothing depends on the split; the login goes out at most once on a connection, and only when asked for; no line of a request comes from the name; no refusal repeats the proxy |
-| `core_inputs` | inputs and time steps, packets from before the tunnel among them (§5.5), with a gateway behind a load balancer or not, through a proxy or not | `check_invariants()` after each step; `End` is the last action; no line has the cookie or the proxy's password; a cancel ends every attempt; the device gets nothing before the connect script is done but an answer to its own packet, and that has no answer |
+| `core_inputs` | inputs and time steps, packets from before the tunnel among them (§5.5), with a gateway behind a load balancer or not, through a proxy or not | `check_invariants()` after each step; `End` is the last action; no line has the cookie or the proxy's password; a cancel ends every attempt; the device gets nothing before the connect script is done; an answer to a packet from before the tunnel has no answer |
 
 - **Fuzz-lite.** In default `cargo test` each target has a test `<target>_lite`: its committed corpus, and 20,000 seeded inputs, half of them random and half mutations of the corpus. `parsing_does_not_depend_on_where_unknown_tags_sit` covers what a mutation seldom hits.
 - **The corpus** in `fuzz/corpus/` holds synthetic inputs only. A crash that cargo-fuzz finds goes in as a regression input. `the_core_corpus_reaches_every_phase`, `through_a_proxy_the_core_corpus_reaches_every_phase_without_esp` and `the_nlb_corpus_has_responses_of_both_kinds` keep it useful.
@@ -2271,7 +2274,7 @@ The other tests of gpservice use a fake link and know no engine. Most of those b
 The workflow `.github/workflows/build.yaml` runs:
 
 - `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings` and `cargo test --workspace --locked`, without a session bus;
-- `connect_over_a_tunnel_interface` (`apps/gpclient/tests/container.rs`), as root in a network namespace of its own: gpclient with `/dev/net/tun`. `connections_over_a_tunnel_end_with_it` beside it does the same for §5.5: connections through the device to a host behind the gateway end with the tunnel, and those from another address, on loopback, or from an address that another interface has too go on, as do sockets that listen. In `a_connection_that_a_program_holds_does_not_hold_up_the_end` a program sends from a mapped file of a file system that does not answer, over FUSE: gpclient closes what comes before that socket and goes on. In `connections_from_before_a_tunnel_end_when_it_is_up` connections over a network card to addresses that the tunnel takes over end once it is up, with one that only listens among them, and those to another address or with a mark that leads past the tunnel go on. Each refuses to run without its name in `GPCLIENT_CONTAINER_TEST`, in the machine's own namespace, and in one that has routes or an interface other than `lo`;
+- `connect_over_a_tunnel_interface` (`apps/gpclient/tests/container.rs`), as root in a network namespace of its own: gpclient with `/dev/net/tun`. `connections_over_a_tunnel_end_with_it` beside it does the same for §5.5: connections through the device to a host behind the gateway end with the tunnel, and those from another address, on loopback, or from an address that another interface has too go on, as do sockets that listen. In `a_connection_that_a_program_holds_does_not_hold_up_the_end` a program sends from a mapped file of a file system that does not answer, over FUSE: gpclient closes what comes before that socket and goes on. In `connections_from_before_a_tunnel_end_when_it_is_up` connections over a network card to addresses that the tunnel takes over end once it is up, with one that only listens among them, and those to another address go on, as do those that a rule leads past the tunnel, be it there before or set by the connect script after its routes. Each refuses to run without its name in `GPCLIENT_CONTAINER_TEST`, in the machine's own namespace, and in one that has routes or an interface other than `lo`;
 - the scripts of `packaging/tests`, `tunnel-watch.py` for the patterns of §6.5 among them;
 - `packaging/tests/needed.sh` on the installed gpservice and gpclient of the rpm and the deb: the libraries they link to must be those of `packaging/tests/needed/`. The names have no version, as those differ between distributions. `libm` may be missing, as on musl;
 - the builds for Alpine and arm64. Nix has a workflow of its own.

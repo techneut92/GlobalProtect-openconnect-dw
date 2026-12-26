@@ -111,18 +111,23 @@ fn a_connection_from_before_the_tunnel_ends_and_the_gateway_gets_nothing() {
   assert_eq!(rig.core.counters().tx_packets, 4);
 }
 
+/// The script can still lead it past the tunnel.
 #[test]
-fn a_connection_from_before_the_tunnel_ends_while_the_connect_script_runs() {
+fn a_connection_from_before_the_tunnel_ends_only_when_the_connect_script_is_done() {
   let (mut rig, conn) = at_the_tunnel_get();
   rig.data(conn, "START_TUNNEL");
   let script = at_the_connect_script(&mut rig);
   assert!(rig.core.accepts_tun());
-  rig.ends_an_earlier_one();
-  // What the gateway sends still waits.
-  rig.data(conn, frame(100));
+  rig.input(Input::Tun(Packet::new(&EARLIER)));
   rig.quiet();
+  // What is not of such a connection goes to the gateway.
+  let own = tcp_from([10, 0, 0, 2]);
+  rig.input(Input::Tun(own.clone()));
+  assert_eq!(sent(&mut rig, conn), [frame_of(&own)]);
+
   rig.script_done(script);
-  assert_eq!(rig.written(), [100]);
+  rig.quiet();
+  assert_eq!((rig.core.counters().tx_packets, rig.count(ENDING)), (1, 0));
   rig.ends_an_earlier_one();
 }
 
