@@ -24,6 +24,8 @@ mod tls;
 #[cfg_attr(windows, path = "windows/tun.rs")]
 mod tun;
 mod udp;
+#[cfg(unix)]
+mod uplink;
 mod verify;
 #[cfg(windows)]
 #[path = "windows/winsock.rs"]

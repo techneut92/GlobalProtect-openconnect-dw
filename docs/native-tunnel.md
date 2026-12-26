@@ -209,7 +209,7 @@ In the lists, `conn` is a `ConnId`, `task` a `TaskId` and `socket` a `UdpGen`. T
 | Action | Meaning |
 |---|---|
 | `Resolve { task, host, port }` | a DNS lookup |
-| `Connect { conn, addr, server_name, port, proxy, verify }` | `addr` is the proxy's with one; name and port are the gateway's |
+| `Connect { conn, addr, server_name, port, proxy, verify, keeps_way }` | `addr` is the proxy's with one; name and port are the gateway's. `keeps_way` holds for the logout alone (§3.14) |
 | `SendTls { conn, data }` | one TLS record, or as few as its size allows |
 | `Close { conn }` | one per connection, whatever its state |
 | `OpenUdp { socket, local, remote, send_buffer }`, `SendUdp { socket, datagram }`, `CloseUdp { socket }` | §5.2. One `CloseUdp` per socket that opened |
@@ -907,7 +907,10 @@ Then, in this order:
 4. `End`, after both.
 
 - **The machine does not wait for the gateway:** a logout takes three round trips, and 5 s when nobody answers (#126). Nor does the logout wait for a script, which can hang.
-- **The way of the logout.** Its connection has the route and the address outside the tunnel from the start. The packaged script takes back the default route or the split routes first and the host route of the gateway after them, so there is a way at every moment. What gets lost meanwhile TCP sends again.
+- **The way of the logout.** The disconnect script takes the gateway's host route away under it. What is left can be the better route of another uplink or another VPN, whose network does not know the address of the connection, or the default route into the tunnel, until its device is down. So the driver asks the kernel which interface leads to the gateway, before the script can start, and binds the socket of a `Connect` with `keeps_way` to it (`crates/gpst/src/uplink.rs`): the routes over that interface stay.
+  - Not over IPv4 when another interface is in the same network, as with a cable beside Wi-Fi. Linux answers there for each of its addresses on every interface, so the answers of the gateway can come in over the other one, where a bound socket refuses them. Without the binding the logout goes on over either: both lead to the same router. It gets lost there only when the tunnel takes every route and the script then hangs.
+  - When the kernel gives no interface, the logout goes without a binding too.
+  - Windows needs none: it sends what has the address of an interface over that interface.
 - **The next tunnel** waits for both (§2.7). gpservice shows `Disconnecting` until then, or until its `STOP_LIMIT` (5 s), which an unanswered logout can use up: the session still exists at the gateway, and a new connect could not begin. The service then logs a warning and lets the tunnel end by itself.
 - A cancel during the logout of a failure makes the end `Cancelled` and changes nothing else; a second cancel does nothing.
 
@@ -1532,7 +1535,7 @@ There is no way back within this version. A gateway that the engine cannot serve
   - Without a proxy, but with `HTTPS_PROXY` or `ALL_PROXY` set, a line says that the variable applies to the sign-in only.
 - **On macOS and Windows** gpclient has no `connect` and no `disconnect`. `hip` is there on every system, `launch-gui` on Linux and macOS.
 
-Tests: `apps/gpclient/src/connect/engine_tests.rs` and its `through_a_proxy.rs` run gpclient as a process against gp-testgw, with a program in the place of the device. `apps/gpclient/tests/container.rs` uses `/dev/net/tun`, in CI only; each of its three tests runs only when `GPCLIENT_CONTAINER_TEST` has its name, in a network namespace that is not the machine's and has no routes and no interface but `lo`.
+Tests: `apps/gpclient/src/connect/engine_tests.rs` and its `through_a_proxy.rs` run gpclient as a process against gp-testgw, with a program in the place of the device. `apps/gpclient/tests/container.rs` uses `/dev/net/tun`, in CI only; each of its tests runs only when `GPCLIENT_CONTAINER_TEST` has its name, in a network namespace that is not the machine's and has no routes and no interface but `lo`.
 
 ## 5. Network setup
 
@@ -2249,6 +2252,7 @@ The workflow `.github/workflows/build.yaml` runs:
 - `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings` and `cargo test --workspace --locked`, without a session bus;
 - `connect_over_a_tunnel_interface` (`apps/gpclient/tests/container.rs`), as root in a network namespace of its own: gpclient with `/dev/net/tun`. `connections_over_a_tunnel_end_with_it` beside it does the same for §5.5: connections through the device to a host behind the gateway end with the tunnel, and those from another address, on loopback, or from an address that another interface has too go on, as do sockets that listen. In `a_connection_that_a_program_holds_does_not_hold_up_the_end` a program sends from a mapped file of a file system that does not answer, over FUSE: gpclient closes what comes before that socket and goes on. Each refuses to run without its name in `GPCLIENT_CONTAINER_TEST`, in the machine's own namespace, and in one that has routes or an interface other than `lo`;
 - the scripts of `packaging/tests`, `tunnel-watch.py` for the patterns of §6.5 among them;
+- `a_logout_stays_on_its_way_while_the_routes_go` (`apps/gpclient/tests/container/uplinks.rs`), under the same rules as the other tests of `container.rs`: the packaged vpnc-script, and a gateway behind a router and 200 ms away. The gateway gets the logout and gpclient its answer (§3.14) with one uplink and a DNS restore that hangs, with a second and better uplink in another network or in the same one, and with another VPN;
 - `packaging/tests/needed.sh` on the installed gpservice and gpclient of the rpm and the deb: the libraries they link to must be those of `packaging/tests/needed/`. The names have no version, as those differ between distributions. `libm` may be missing, as on musl;
 - the builds for Alpine and arm64. Nix has a workflow of its own.
 

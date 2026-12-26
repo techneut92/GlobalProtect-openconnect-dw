@@ -270,6 +270,7 @@ mod tests {
       port: 443,
       proxy: None,
       verify: VerifyPolicy::default(),
+      keeps_way: false,
     }
   }
 
@@ -371,6 +372,7 @@ mod tests {
         server_name,
         port,
         verify,
+        keeps_way,
         ..
       } => Action::Connect {
         conn,
@@ -379,6 +381,7 @@ mod tests {
         port,
         proxy,
         verify,
+        keeps_way,
       },
       other => other,
     };

@@ -252,7 +252,13 @@ impl Rig {
         port,
         proxy,
         verify,
+        keeps_way,
       } => {
+        assert_eq!(
+          keeps_way,
+          matches!(self.core.phase, Phase::Quitting(_)),
+          "the logout alone"
+        );
         assert_eq!(proxy, self.core.config.proxy);
         assert_eq!(addr, to.parse().unwrap());
         assert_eq!((server_name.as_str(), port), ("gw.example.com", 443));

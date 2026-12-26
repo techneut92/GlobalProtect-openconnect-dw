@@ -26,9 +26,11 @@ use tokio::{
 };
 use tunnel_types::{PeerCertRejection, VpnSessionInfo};
 
+#[cfg(unix)]
+use crate::uplink;
 use crate::{
   clock,
-  conn::{self, Connection},
+  conn::{self, Connection, Way},
   hip::Wrapper,
   hooks::{Resolve, TestHooks},
   script::{self, Env, Program},
@@ -319,10 +321,18 @@ impl<'a> Driver<'a> {
         port,
         proxy,
         verify,
+        keeps_way,
       } => {
+        // Windows sends what has the address of an interface over that one.
+        #[cfg(windows)]
+        let _ = keeps_way;
         let target = conn::Target {
           conn,
-          addr,
+          way: Way {
+            addr,
+            #[cfg(unix)]
+            interface: keeps_way.then(|| uplink::to(addr.ip())).flatten(),
+          },
           server_name,
           port,
           proxy,

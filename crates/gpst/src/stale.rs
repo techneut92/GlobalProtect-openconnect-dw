@@ -16,7 +16,7 @@ use std::{
 
 use log::Level;
 
-use crate::netlink::{self, Netlink, bytes_at, split, u16_at};
+use crate::netlink::{self, Netlink, attributes, bytes_at};
 
 /// For all of it. The kernel needs some milliseconds, unless a program holds a
 /// socket: see [`within`].
@@ -205,13 +205,8 @@ impl Kind {
 /// for the other end, that one is `IFA_ADDRESS`.
 fn interface_address(body: &[u8], found: &mut Vec<IpAddr>) -> Option<()> {
   let family = *body.first()?;
-  let mut attributes = body.get(8..)?;
   let (mut own, mut either) = (None, None);
-  while !attributes.is_empty() {
-    let length = u16_at(attributes, 0)?;
-    let attribute = split(&mut attributes, length.into())?;
-    let kind = u16_at(attribute, 2)?;
-    let value = attribute.get(4..)?;
+  attributes(body.get(8..)?, |kind, value| {
     let address = || match family {
       IPV4 => Some(IpAddr::from(<[u8; 4]>::try_from(value).ok()?)),
       IPV6 => Some(IpAddr::from(<[u8; 16]>::try_from(value).ok()?)),
@@ -222,7 +217,8 @@ fn interface_address(body: &[u8], found: &mut Vec<IpAddr>) -> Option<()> {
       (libc::IFA_ADDRESS, IPV4 | IPV6) => either = Some(address()?),
       _ => {}
     }
-  }
+    Some(())
+  })?;
   found.extend(own.or(either).map(|address| address.to_canonical()));
   Some(())
 }

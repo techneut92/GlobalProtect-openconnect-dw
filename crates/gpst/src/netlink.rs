@@ -117,6 +117,34 @@ pub fn list<T>(
   }
 }
 
+/// The one thing that the question `kind` asks for, which has the type `entry`.
+/// `read` gives None when it cannot be read.
+pub fn one<T>(
+  protocol: libc::c_int,
+  (kind, body): (u16, &[u8]),
+  entry: u16,
+  until: Instant,
+  read: impl Fn(&[u8]) -> Option<T>,
+) -> io::Result<T> {
+  let mut found = None;
+  Netlink::open(protocol, until)?.ask(kind, WITH_STATUS, body, &mut |kind, body| {
+    found = (kind == entry).then(|| read(body)).flatten();
+    found.as_ref().map(|_| ()).ok_or_else(unreadable)
+  })?;
+  found.ok_or_else(unreadable)
+}
+
+/// Gives the kind and the value of each attribute in `rest` to `each`. None
+/// when one of them cannot be read.
+pub fn attributes(mut rest: &[u8], mut each: impl FnMut(u16, &[u8]) -> Option<()>) -> Option<()> {
+  while !rest.is_empty() {
+    let length = u16_at(rest, 0)?;
+    let attribute = split(&mut rest, length.into())?;
+    each(u16_at(attribute, 2)?, attribute.get(4..)?)?;
+  }
+  Some(())
+}
+
 fn unreadable() -> io::Error {
   io::Error::new(ErrorKind::InvalidData, "the kernel gave an answer that cannot be read")
 }
