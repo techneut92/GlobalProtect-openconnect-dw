@@ -1676,7 +1676,7 @@ The reset takes no place in the queue (§3.6). Neither packet counts in `Counter
 
 - with a program in the place of the device, a connection from an address that is not in its environment;
 - a connection that this machine forwards, such as a container's, with an address that is not the device's. Behind a masquerade the kernel gives its packets the device's address once the route changes, so they go to the gateway and get no reset here;
-- the engine's own connection to the gateway, when its route is lost and it would run into the tunnel. The reconnect then comes at once, without a wait for dead peer detection, and its script sets the route again.
+- the engine's own connection to the gateway, when its route is lost and it would run into the tunnel. The reconnect then begins at once, without a wait for dead peer detection, and its script sets the route again. When nothing else leads to the gateway at that moment, the first try fails and the next one comes 10 s later (§3.12), also when the route was only gone for a second.
 
 **What stays.** A connection on which neither end sends anything is not ended until one does.
 
