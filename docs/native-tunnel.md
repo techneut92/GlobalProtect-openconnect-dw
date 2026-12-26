@@ -1670,7 +1670,7 @@ A connection from before the tunnel keeps the address of the network card as its
 
 **When.** Once the connect script is done, and also during a reconnect or a pause. While that script runs, one of its hooks can still lead the connection past the tunnel. So the core then drops such a packet without an answer, and TCP sends it again. A route or a rule that comes after the script is too late.
 
-The reset takes no place in the queue (§3.6). Neither packet counts in `Counters`, since the tunnel carried neither.
+The reset takes no place in the queue. But when the queue is full the driver reads nothing from the device (§3.6), so the reset comes only when something carries the tunnel again. Neither packet counts in `Counters`, since the tunnel carried neither.
 
 **Also ended:**
 
