@@ -157,6 +157,13 @@ impl Service {
     std::fs::read_to_string(&self.log).unwrap_or_default()
   }
 
+  /// Ends the service with a signal, as systemd does.
+  pub fn terminate(&self) {
+    let pid = libc::pid_t::try_from(self.child.id()).unwrap();
+    // SAFETY: the service that this test has started and not waited for.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+  }
+
   /// Wait up to `limit` for the service to exit.
   pub async fn exited_within(&mut self, limit: Duration) -> Option<ExitStatus> {
     let deadline = Instant::now() + limit;

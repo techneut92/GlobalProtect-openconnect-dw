@@ -1645,7 +1645,7 @@ A TCP connection over the tunnel has the address of the tunnel as its own. When 
 **When it takes long.** The kernel needs some milliseconds, but to close a socket it waits until no program is busy with it. One that sends is busy until it has the bytes, and those can come from a mapped file on a file system that does not answer, such as one that is reached over the tunnel. So a thread of its own does the closing. After 500 ms `close_connections` returns, with what was closed by then, and the thread sends the kernel nothing more. The state, the next tunnel and the end of the service go on. Two things stay:
 
 - The sockets that would have come after the one that is held are not closed, and hang as before.
-- Nothing ends that wait of the kernel, and SIGKILL does not either. When gpclient or gpservice ends meanwhile, all its work is done, but its process stays until that program goes on.
+- Nothing ends that wait of the kernel, and SIGKILL does not either. When gpclient or gpservice ends meanwhile, all its work is done, but its process stays until that program goes on. By then gpservice has given its name on the bus back, so D-Bus can start the next one.
 
 **The line,** once per call: "Connections closed from an address that the tunnel no longer has: {n}", and after an error "; others can be left: {error}" (info; debug when there was nothing to close).
 
