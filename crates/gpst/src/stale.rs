@@ -14,6 +14,7 @@ use std::{
   time::{Duration, Instant},
 };
 
+use gpst_core::settings::can_be_a_tunnels;
 use log::Level;
 
 use crate::netlink::{self, Netlink, bytes_at, split, u16_at};
@@ -96,15 +97,6 @@ fn within(until: Instant, work: impl FnOnce() -> io::Result<()> + Send + 'static
     RecvTimeoutError::Timeout => Err(ErrorKind::TimedOut.into()),
     RecvTimeoutError::Disconnected => Err(io::Error::other("the thread that closes them failed")),
   })
-}
-
-/// Whether nothing but a network can have given `address` to an interface.
-fn can_be_a_tunnels(address: &IpAddr) -> bool {
-  let local = match address {
-    IpAddr::V4(address) => address.is_link_local() || address.is_broadcast(),
-    IpAddr::V6(address) => address.is_unicast_link_local(),
-  };
-  !(local || address.is_unspecified() || address.is_loopback() || address.is_multicast())
 }
 
 fn close(mut addresses: Vec<IpAddr>, until: Instant, closed: &AtomicUsize) -> io::Result<()> {
@@ -364,33 +356,6 @@ mod tests {
       let mut body = body.clone();
       body[0] = family;
       assert_eq!(found(TCP4, &body, &["10.0.0.2"]), None, "{family}");
-    }
-  }
-
-  #[test]
-  fn only_an_address_that_a_network_gave_counts() {
-    for (address, expected) in [
-      ("10.0.0.2", true),
-      ("198.51.100.7", true),
-      ("fd00::2", true),
-      ("2001:db8::2", true),
-      ("0.0.0.0", false),
-      ("127.0.0.1", false),
-      ("127.8.0.1", false),
-      ("169.254.0.2", false),
-      ("224.0.0.1", false),
-      ("255.255.255.255", false),
-      ("::", false),
-      ("::1", false),
-      ("fe80::2", false),
-      ("ff02::1", false),
-    ] {
-      let address = address.parse().unwrap();
-      assert_eq!(can_be_a_tunnels(&address), expected, "{address}");
-      if let IpAddr::V4(address) = address {
-        let mapped = IpAddr::V6(address.to_ipv6_mapped()).to_canonical();
-        assert_eq!(can_be_a_tunnels(&mapped), expected, "{mapped}");
-      }
     }
   }
 

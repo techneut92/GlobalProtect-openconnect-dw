@@ -877,6 +877,24 @@ fn paused(config: CoreConfig, at: u64, before: impl FnOnce(&mut Esp)) -> Esp {
 }
 
 #[test]
+fn a_connection_from_before_the_tunnel_ends_with_esp_and_after_a_pause() {
+  let mut esp = Esp::up(config());
+  esp.ends_an_earlier_one();
+  esp.tun(packet(1));
+  assert_eq!(esp.sent(), [packet(1)]);
+
+  let mut esp = paused(config(), 3_000, |_| {});
+  esp.closes_udp();
+  esp.opens();
+  assert_eq!(esp.probes(), [3]);
+  esp.closes_udp();
+  let conn = esp.falls_back();
+  esp.ends_an_earlier_one();
+  esp.data(conn, "START_TUNNEL");
+  esp.ends_an_earlier_one();
+}
+
+#[test]
 fn a_pause_keeps_the_probe_count_and_last_tx() {
   // Quiet: a repeat, for which nobody waits.
   let mut esp = paused(config(), 3_000, |_| {});

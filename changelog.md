@@ -169,14 +169,17 @@
 
 ### Fixed
 
-- **On Linux a program no longer hangs after a disconnect.** One that still had a
-  connection open over the VPN waited for about ten seconds before the internet
-  worked again in it, though every new connection worked at once. Now such a
-  connection ends as soon as the tunnel is gone, as on Windows, and the program
-  can connect again. This holds for every end of a tunnel, by you, by the gateway
-  or by an error, in the service and in `gpclient connect`. While the service
-  reconnects the connections stay, and they go on if the VPN comes back with the
-  same address. Those of other networks and other VPNs are left alone. (#124)
+- **On Linux a program no longer hangs when the VPN goes on or off.** One that
+  still had a connection open waited for about ten seconds before its network
+  worked again, though every new connection worked at once. Now such a
+  connection ends at once, and the program can connect again. (#124)
+  - When the VPN goes on, this holds for the connections from before it that
+    would now go through the VPN. Those that stay outside the VPN go on.
+  - When the VPN goes off, it holds for the connections that went through it, as
+    on Windows. It does so for every end of a tunnel, by you, by the gateway or
+    by an error, in the service and in `gpclient connect`. While the service
+    reconnects the connections stay, and they go on if the VPN comes back with
+    the same address. Those of other networks and other VPNs are left alone.
 - **A call to the service while it starts always gets an answer.** gpservice took
   its name on D-Bus just before it listened for calls. A call that came in
   between was lost, and the program that made it waited in vain. This was rare,

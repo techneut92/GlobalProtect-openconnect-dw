@@ -30,6 +30,7 @@ const VARIABLE: &str = "GPCLIENT_CONTAINER_TEST";
 const CONNECT: &str = "connect_over_a_tunnel_interface";
 const CONNECTIONS: &str = "connections_over_a_tunnel_end_with_it";
 const HELD: &str = "a_connection_that_a_program_holds_does_not_hold_up_the_end";
+const EARLIER: &str = "connections_from_before_a_tunnel_end_when_it_is_up";
 const INTERFACE: &str = "gptest0";
 const LOCK_FILE: &str = "/var/run/gpclient.lock";
 const LONG: Duration = Duration::from_secs(60);
@@ -615,4 +616,138 @@ fn a_connection_that_a_program_holds_does_not_hold_up_the_end() {
   let status = client.wait("the end", |client| client.child.try_wait().unwrap());
   assert!(status.success() && !has_interface(), "{output}");
   assert_eq!(end(held.read(&mut [0])), aborted, "{output}");
+}
+
+/// The network card of this network and its addresses.
+const CARD: &str = "card0";
+const CARD_ADDRESS: &str = "192.0.2.2";
+const CARD_ADDRESS6: &str = "fd00:97::2";
+
+/// What programs reach through the network card.
+struct Outside {
+  /// Hosts at addresses that the tunnel takes over, which send back what they
+  /// get. Each has one connection.
+  taken: SocketAddr,
+  taken6: SocketAddr,
+  marked: SocketAddr,
+  /// The same, but it sends by itself, all the time.
+  talks: SocketAddr,
+  /// A host that the tunnel leaves alone.
+  left: SocketAddr,
+}
+
+/// Gives this network a card. What it leads to is a network of a thread, whose
+/// listeners stay until the test ends.
+fn plug_in() -> Outside {
+  let (sender, receiver) = mpsc::channel();
+  let (plugged, card) = mpsc::channel();
+  let outside = thread::spawn(move || {
+    // SAFETY: it only changes this thread and those that it starts.
+    let thread = unsafe {
+      assert_eq!(libc::unshare(libc::CLONE_NEWNET), 0);
+      libc::gettid()
+    };
+    sender.send(thread).unwrap();
+    card.recv().unwrap();
+    let setup = "ip link set lo up; ip link set card1 up
+      ip address add 192.0.2.1/24 dev card1; ip address add fd00:97::1/64 dev card1 nodad
+      ip address add 10.99.0.9/32 dev lo; ip address add 198.51.100.1/32 dev lo
+      ip address add fd00:98::9/128 dev lo nodad";
+    run("sh", &["-ec", setup]);
+    let listener = TcpListener::bind("10.99.0.9:0").unwrap();
+    let talks = listener.local_addr().unwrap();
+    thread::spawn(move || {
+      let (mut stream, _) = listener.accept().unwrap();
+      while stream.write_all(b"a").is_ok() {
+        thread::sleep(Duration::from_millis(20));
+      }
+    });
+    Outside {
+      taken: echoes("10.99.0.9"),
+      taken6: echoes("fd00:98::9"),
+      marked: echoes("10.99.0.9"),
+      talks,
+      left: echoes("198.51.100.1"),
+    }
+  });
+  let thread = receiver.recv().unwrap();
+  // The answers to a marked connection come from where the tunnel leads to.
+  let setup = format!(
+    "ip link add {CARD} type veth peer name card1 netns {thread}
+    ip address add {CARD_ADDRESS}/24 dev {CARD}; ip address add {CARD_ADDRESS6}/64 dev {CARD} nodad
+    ip link set {CARD} up
+    ip route add default via 192.0.2.1; ip route add default via fd00:97::1
+    ip route add default via 192.0.2.1 table 100; ip rule add fwmark {MARK} table 100
+    echo 2 > /proc/sys/net/ipv4/conf/{CARD}/rp_filter"
+  );
+  run("sh", &["-ec", &setup]);
+  plugged.send(()).unwrap();
+  outside.join().unwrap()
+}
+
+/// What leads a connection past the tunnel.
+const MARK: libc::c_int = 7;
+
+fn mark(stream: &TcpStream) {
+  let mark = MARK;
+  let length = libc::socklen_t::try_from(size_of_val(&mark)).unwrap();
+  // SAFETY: it reads `length` bytes of the mark.
+  let set = unsafe {
+    libc::setsockopt(
+      stream.as_raw_fd(),
+      libc::SOL_SOCKET,
+      libc::SO_MARK,
+      (&raw const mark).cast(),
+      length,
+    )
+  };
+  assert_eq!(set, 0);
+}
+
+/// A connection keeps the address of the network card, which the gateway does
+/// not know. Its packets go into the tunnel all the same, once that has the
+/// route.
+#[test]
+#[ignore = "makes a tunnel interface: needs root and a network namespace of its own, as CI gives it"]
+fn connections_from_before_a_tunnel_end_when_it_is_up() {
+  take_the_network(EARLIER);
+  let outside = plug_in();
+  let mut sending = connection(CARD_ADDRESS, outside.taken);
+  let mut sending6 = connection(CARD_ADDRESS6, outside.taken6);
+  let mut listening = TcpStream::connect(outside.talks).unwrap();
+  listening.set_read_timeout(Some(SOON)).unwrap();
+  let mut others = [
+    connection(CARD_ADDRESS, outside.left),
+    connection(CARD_ADDRESS, outside.marked),
+  ];
+  mark(&others[1]);
+
+  let gateway = dual_stack();
+  let mut client = Client::start(&gateway);
+  client.wait_until_up();
+  let reset = Some(ErrorKind::ConnectionReset);
+  let got = io::copy(&mut listening, &mut io::sink()).map(|_| 0);
+  assert_eq!(end(got), reset, "{}", client.read("output"));
+  for stream in [&mut sending, &mut sending6] {
+    let got = stream.write_all(b"b").and_then(|()| stream.read(&mut [0]));
+    assert_eq!(end(got), reset, "{stream:?}: {}", client.read("output"));
+  }
+  for stream in &mut others {
+    assert!(works(stream), "{stream:?}: {}", client.read("output"));
+  }
+  // What a program does next.
+  connection(ADDRESS, host("10.99.0.9"));
+  connection(ADDRESS6, host("fd00:98::9"));
+
+  fs::remove_file(client.directory.path().join("hold")).unwrap();
+  client.interrupt();
+  let status = client.wait("the end", |client| client.child.try_wait().unwrap());
+  let output = client.read("output");
+  assert!(status.success() && !has_interface(), "{output}");
+  let line = "Ending connections from before the tunnel, which cannot go on in it";
+  let told: Vec<&str> = output.lines().filter(|text| text.contains(line)).collect();
+  assert!(matches!(told[..], [text] if text.ends_with(line)), "{output}");
+  for stream in &mut others {
+    assert!(works(stream), "{stream:?}: {output}");
+  }
 }

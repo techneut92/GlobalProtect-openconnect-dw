@@ -26,7 +26,7 @@ use std::{collections::VecDeque, net::SocketAddr, time::Duration};
 
 use super::*;
 use crate::{
-  Bytes, Cookie, Failure, Line, VerifyPolicy, codec::gpst, esp::PathInfo, line::Level, rng::RngError,
+  Bytes, Cookie, Failure, Line, VerifyPolicy, codec::gpst, esp::PathInfo, line::Level, reset, rng::RngError,
   verify::Acceptance,
 };
 
@@ -41,6 +41,21 @@ const KEY: [u8; 32] = [7; 32];
 const NO_HIP: &str = "<response><hip-report-needed>no</hip-report-needed></response>";
 const HIP_NEEDED: &str = "<response><hip-report-needed>yes</hip-report-needed></response>";
 const DONE: &str = "<response status=\"success\"></response>";
+
+/// A TCP packet of a connection from before the tunnel, from 192.0.2.2 to
+/// 10.99.0.9, with an ACK and nothing else.
+const EARLIER: [u8; 40] = [
+  0x45, 0, 0, 40, 0, 0, 0x40, 0, 64, 6, 0x6e, 0x62, 192, 0, 2, 2, 10, 99, 0, 9, 0x9c, 0x40, 1, 0xbb, 0, 0, 3, 232, 0,
+  0, 7, 208, 0x50, 0x10, 1, 0, 0x38, 0xb3, 0, 0,
+];
+const ENDING: &str = "Ending connections from before the tunnel, which cannot go on in it";
+
+/// [`EARLIER`] from another address.
+fn tcp_from(source: [u8; 4]) -> Packet {
+  let mut packet = EARLIER;
+  packet[12..16].copy_from_slice(&source);
+  Packet::new(&packet)
+}
 
 struct NoRng;
 
@@ -326,6 +341,19 @@ impl Rig {
 
   fn closed_by_gateway(&mut self, conn: ConnId) {
     self.input(Input::TlsClosed { conn, error: None });
+  }
+
+  /// A packet from before the tunnel comes from the device, which gets the
+  /// reset, and nothing else happens.
+  fn ends_an_earlier_one(&mut self) {
+    let before = self.core.counters();
+    self.quiet();
+    self.input(Input::Tun(Packet::new(&EARLIER)));
+    let reset = reset::answer(&EARLIER).unwrap();
+    assert_eq!(self.next(), Action::WriteTun(reset));
+    self.quiet();
+    assert_eq!(self.core.counters(), before);
+    assert_eq!(self.count(ENDING), 1);
   }
 
   /// Answers the requests of a setup but a tunnel GET.

@@ -15,6 +15,7 @@ use crate::{
     gpst::{self, Frame, FrameDecoder},
     tunnel_get::Text,
   },
+  reset,
   settings::{Applied, Settings},
   timers::{Due, Keepalive},
 };
@@ -42,6 +43,8 @@ pub(super) struct Tunnel {
 /// The memory that packets waiting for the device may take before the driver
 /// stops reading the tunnel.
 const MAX_HELD: usize = 64 * 1024;
+
+const EARLIER: &str = "Ending connections from before the tunnel, which cannot go on in it";
 
 /// What the gateway sent while the device comes up.
 #[derive(Default)]
@@ -198,9 +201,22 @@ impl Core {
   }
 
   /// A packet from the tun. The driver reads none while
-  /// [`Core::accepts_tun`] is false, so nothing is lost beyond the queue.
+  /// [`Core::accepts_tun`] is false, so nothing is lost beyond the queue. One
+  /// of a TCP connection from before the tunnel is not sent but answered
+  /// (design §5.5).
   pub(super) fn tun_packet(&mut self, packet: Packet) {
     if self.scripts.device().is_none() || packet.is_empty() {
+      return;
+    }
+    if self.scripts.own.is_not_the_source_of(packet.data())
+      && self.goes_on()
+      && let Some(reset) = reset::answer(packet.data())
+    {
+      if !std::mem::replace(&mut self.scripts.told_of_earlier, true) {
+        self.out.line(Line::info(EARLIER));
+      }
+      // The device gave a packet, so it takes one, also while its script runs.
+      self.out.push(Action::WriteTun(reset));
       return;
     }
     count(&mut self.counters.tx_packets, &mut self.counters.tx_bytes, &packet);
@@ -209,10 +225,13 @@ impl Core {
     }
   }
 
+  fn goes_on(&self) -> bool {
+    matches!(self.phase, Phase::Running | Phase::Reconnecting(_))
+  }
+
   /// Whether the driver may read the tun: the queue has room.
   pub fn accepts_tun(&self) -> bool {
-    let goes_on = matches!(self.phase, Phase::Running | Phase::Reconnecting(_));
-    goes_on && self.scripts.device().is_some() && self.queue.len() < self.config.limits.queue
+    self.goes_on() && self.scripts.device().is_some() && self.queue.len() < self.config.limits.queue
   }
 
   /// Sends what waits, if anything carries it now.

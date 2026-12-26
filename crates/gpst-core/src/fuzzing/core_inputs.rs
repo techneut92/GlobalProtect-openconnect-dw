@@ -10,6 +10,7 @@ use crate::{
   codec::{gpst, nlb},
   core::{ConnError, HipError, NetError, ScriptReason, ScriptStatus},
   esp::{Inbound, Outbound, PathInfo, Suite},
+  reset,
   verify::{Acceptance, Rejection},
 };
 
@@ -47,6 +48,11 @@ const DONE: &str = "<response status=\"success\"/>";
 /// The packet of a gateway that sends one with its `START_TUNNEL`.
 const EARLY: [u8; 40] = [0x46; 40];
 const OVER_ESP: [u8; 40] = [0x47; 40];
+/// A TCP packet with an ACK, from an address that the device does not have.
+const EARLIER: [u8; 40] = [
+  0x45, 0, 0, 40, 0, 0, 0x40, 0, 64, 6, 0, 0, 192, 0, 2, 7, 10, 99, 0, 9, 0x9c, 0x40, 1, 0xbb, 0, 0, 3, 232, 0, 0, 7,
+  208, 0x50, 0x10, 1, 0, 0, 0, 0, 0,
+];
 
 /// Answers that are not the one a request asks for.
 const OTHERS: [(&str, &str, &str); 9] = [
@@ -89,6 +95,8 @@ pub(super) struct Reached {
   pub nlb_restored: bool,
   pub nlb_failed: bool,
   pub nlb_line: bool,
+  /// The end of a connection from before the tunnel.
+  pub ended_earlier: bool,
 }
 
 /// The gateway's associations of the last configuration.
@@ -148,6 +156,8 @@ struct Run<'a> {
   /// The connect script, and whether it is done.
   connect: Option<TaskId>,
   device_up: bool,
+  /// Whether the device gave the packet that the core handles.
+  from_device: bool,
   /// Whether a packet comes with each `START_TUNNEL`.
   greets: bool,
   end: Option<End>,
@@ -206,6 +216,7 @@ impl Run<'_> {
     if let Input::ScriptDone { task, .. } = &input {
       self.device_up |= self.connect == Some(*task);
     }
+    self.from_device = matches!(input, Input::Tun(_));
     self.core.handle(self.now, input);
     self.check();
     while let Some(action) = self.core.poll_action() {
@@ -293,6 +304,11 @@ impl Run<'_> {
       }
       Action::WriteTun(packet) => {
         assert!(!packet.is_empty());
+        if self.from_device {
+          assert_eq!(reset::answer(packet.data()), None, "an answer to an answer");
+          self.reached.ended_earlier = true;
+          return;
+        }
         assert!(self.device_up, "a packet for a device that is not up");
         self.reached.early_packet |= packet.data() == EARLY;
         self.reached.esp_data |= packet.data() == OVER_ESP;
@@ -498,8 +514,18 @@ impl Run<'_> {
       }
       13 => self.tell(Input::Pause),
       14 => {
-        for _ in 0..=self.byte() % 40 {
-          self.tell(Input::Tun(Packet::new(&[0x45; 60])));
+        let count = self.byte();
+        let mut packet = vec![0x45; 60];
+        if count & 128 != 0 {
+          // From before the tunnel, with arbitrary bytes somewhere in it.
+          packet = EARLIER.to_vec();
+          let at = usize::from(self.byte()) % packet.len();
+          let bytes = self.some();
+          let end = packet.len().min(at + bytes.len());
+          packet.splice(at..end, bytes);
+        }
+        for _ in 0..=count % 40 {
+          self.tell(Input::Tun(Packet::new(&packet)));
         }
       }
       15 => {
@@ -628,6 +654,7 @@ pub(super) fn run(data: &[u8], proxied: bool) -> Reached {
     no_device: false,
     connect: None,
     device_up: false,
+    from_device: false,
     greets: flags & 8 != 0,
     end: None,
     reached: Reached::default(),

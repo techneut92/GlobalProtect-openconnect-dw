@@ -13,7 +13,7 @@ fn a_cancel_closes_the_tunnel_logs_out_and_takes_the_device_down() {
     "the whole cookie: {request}"
   );
   assert!(!rig.core.accepts_tun());
-  rig.input(Input::Tun(Packet::new(&[0x45; 20])));
+  rig.input(Input::Tun(Packet::new(&EARLIER)));
   rig.quiet();
   rig.answer(logout, DONE);
   rig.closes(logout);
@@ -107,7 +107,7 @@ fn nothing_comes_after_the_end() {
     Input::Cancel,
     Input::Pause,
     Input::Start { unix: 0 },
-    Input::Tun(Packet::new(&[0x45; 20])),
+    Input::Tun(Packet::new(&EARLIER)),
     Input::TunFailed { error: "x".into() },
     Input::TunProgramExited,
   ] {
