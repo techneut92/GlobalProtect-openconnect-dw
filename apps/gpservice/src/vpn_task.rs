@@ -250,7 +250,6 @@ pub(crate) trait Link: Send + Sync {
   fn set_on_transport_changed(&self, callback: Box<dyn Fn(Transport) + Send + Sync>);
   /// `callback` gets the end that `connect` will give. The logout can take
   /// longer than the device.
-  #[cfg(unix)]
   fn set_on_device_gone(&self, callback: Box<dyn Fn(ConnectEnd) + Send + Sync>);
   /// Ends the connection with a logout, also one that has not started yet.
   fn disconnect(&self);
@@ -567,7 +566,7 @@ impl VpnTunnel {
       proxied: spec.proxy.is_some(),
       portal: spec.portal.clone(),
       host: Arc::clone(&self.host),
-      events,
+      events: Mutex::new(Some(events)),
       slot: Mutex::new(Slot {
         link: Some(Arc::clone(&link)),
         stopping: false,
@@ -709,7 +708,8 @@ struct Run {
   proxied: bool,
   portal: PortalSession,
   host: Arc<dyn Host>,
-  events: mpsc::UnboundedSender<TunnelEvent>,
+  /// None once the attempt has heard of the end.
+  events: Mutex<Option<mpsc::UnboundedSender<TunnelEvent>>>,
   slot: Mutex<Slot>,
   stop: Stop,
   retrying: Mutex<Option<Retrying>>,
@@ -771,8 +771,13 @@ impl Run {
     true
   }
 
+  /// After an end nothing is sent.
   fn emit(&self, event: TunnelEvent) {
-    if self.events.send(event).is_err() {
+    let events = match event {
+      TunnelEvent::Ended(_) => locked(&self.events).take(),
+      _ => locked(&self.events).clone(),
+    };
+    if events.is_some_and(|events| events.send(event).is_err()) {
       warn!(
         "Attempt {}: nothing follows its tunnel any more; stopping it",
         self.attempt
@@ -797,11 +802,22 @@ impl Run {
     }
   }
 
-  /// The device of `link` is gone, though its logout can go on. If no other
-  /// link follows, what programs still have over it is closed. Else that waits
-  /// for the next one, which can have the same address.
-  #[cfg(unix)]
+  /// The device of `link` is gone, though its logout can go on. Everything goes
+  /// outside the tunnel from here on, so the state says so now. If no other link
+  /// follows, what programs still have over it is closed. Else that waits for the
+  /// next one, which can have the same address.
+  #[cfg_attr(windows, expect(unused_variables, reason = "Windows closes them itself"))]
   fn device_gone(&self, link: &dyn Link, end: ConnectEnd) {
+    self.up.store(false, Ordering::SeqCst);
+    let stopping = self.stopping();
+    if !stopping && self.up_once.load(Ordering::SeqCst) {
+      if end.session_ended() {
+        self.session_ended();
+      } else {
+        self.start_reconnecting(0);
+      }
+    }
+    #[cfg(unix)]
     {
       let mut addresses = locked(&self.addresses);
       for address in link.addresses() {
@@ -809,10 +825,36 @@ impl Run {
           addresses.push(address);
         }
       }
+      drop(addresses);
+      if stopping || end.session_ended() {
+        self.close_connections();
+      }
     }
-    if self.stopping() || end.session_ended() {
-      self.close_connections();
-    }
+  }
+
+  fn session_ended(&self) {
+    self.emit(TunnelEvent::Ended(TunnelEnd::SessionEnded {
+      message: self.portal.admin_logout_message.clone(),
+    }));
+  }
+
+  /// Starts a reconnect run that has counted `retries` so far, and shows its
+  /// first one. False when one is in progress.
+  fn start_reconnecting(&self, retries: u32) -> bool {
+    let budget = {
+      let mut retrying = locked(&self.retrying);
+      if retrying.is_some() {
+        return false;
+      }
+      let budget = Budget::starting(self.host.now());
+      *retrying = Some(Retrying { budget, retries });
+      budget
+    };
+    self.emit(TunnelEvent::Reconnecting {
+      retry: 1,
+      gives_up_at: budget.gives_up_at(),
+    });
+    true
   }
 
   #[cfg(unix)]
@@ -912,20 +954,7 @@ impl Run {
       info!("The tunnel is not up; no reconnect after the resume");
       return;
     }
-    let budget = {
-      let mut retrying = locked(&self.retrying);
-      if retrying.is_some() {
-        return;
-      }
-      let budget = Budget::starting(self.host.now());
-      *retrying = Some(Retrying { budget, retries: 1 });
-      budget
-    };
-    self.emit(TunnelEvent::Reconnecting {
-      retry: 1,
-      gives_up_at: budget.gives_up_at(),
-    });
-    if self.pin_again() {
+    if !self.start_reconnecting(1) || self.pin_again() {
       return;
     }
     if let Some(link) = self.link() {
@@ -934,7 +963,7 @@ impl Run {
     }
   }
 
-  /// True when the tunnel was stopped meanwhile.
+  /// True when the tunnel was stopped or lost its device meanwhile.
   #[cfg(unix)]
   fn pin_again(&self) -> bool {
     let route = locked(&self.route).clone();
@@ -954,9 +983,12 @@ impl Run {
   }
 
   /// Tries `pin` until the network is back for it. True when the tunnel was
-  /// stopped meanwhile.
+  /// stopped or lost its device meanwhile, and nothing would take the route back.
   fn wait_for_network(&self, pin: impl Fn() -> bool) -> bool {
     for attempt in 1..=RESUME_PIN_TRIES {
+      if !self.up.load(Ordering::SeqCst) {
+        return true;
+      }
       if pin() {
         return false;
       }
@@ -1077,9 +1109,7 @@ impl Worker {
       }
       if end.session_ended() {
         info!("Attempt {}: the gateway no longer accepts the session", run.attempt);
-        run.emit(TunnelEvent::Ended(TunnelEnd::SessionEnded {
-          message: run.portal.admin_logout_message.clone(),
-        }));
+        run.session_ended();
         return;
       }
       let failure = self.failure(end, &*link);
@@ -1148,7 +1178,6 @@ impl Worker {
         }
       }));
     }
-    #[cfg(unix)]
     {
       let (run, weak) = (run.clone(), weak.clone());
       link.set_on_device_gone(Box::new(move |end| {
@@ -1486,8 +1515,8 @@ pub(crate) mod fake_engine {
     pub(crate) acts: Mutex<VecDeque<Act>>,
     pub(crate) woken: Condvar,
     pub(crate) cancelled: AtomicBool,
-    /// After a disconnect the device goes at once and the end waits until
-    /// released, as with a logout that hangs.
+    /// The device goes at once and the end waits until released, as with a
+    /// logout that hangs.
     pub(crate) hang: AtomicBool,
     pub(crate) connects: AtomicUsize,
     pub(crate) pauses: AtomicUsize,
@@ -1500,7 +1529,6 @@ pub(crate) mod fake_engine {
     pub(crate) refused_pin: Mutex<Option<TokenErrorKind>>,
     pub(crate) on_reconnected: Callback<dyn Fn() + Send + Sync>,
     pub(crate) on_transport: Callback<dyn Fn(Transport) + Send + Sync>,
-    #[cfg(unix)]
     pub(crate) on_device_gone: Callback<dyn Fn(ConnectEnd) + Send + Sync>,
   }
 
@@ -1520,7 +1548,6 @@ pub(crate) mod fake_engine {
       self.cancelled.load(Ordering::SeqCst)
     }
 
-    #[cfg(unix)]
     fn device_gone(&self, end: ConnectEnd) {
       if let Some(callback) = locked(&self.on_device_gone).take() {
         callback(end);
@@ -1534,7 +1561,6 @@ pub(crate) mod fake_engine {
       let mut on_connected = Some(on_connected);
       let mut acts = locked(&self.acts);
       loop {
-        #[cfg(unix)]
         if self.cancelled() && on_connected.is_none() {
           self.device_gone(ConnectEnd::Cancelled);
         }
@@ -1564,11 +1590,14 @@ pub(crate) mod fake_engine {
             }
           }
           Act::End(end) => {
-            #[cfg(unix)]
             if on_connected.is_none() {
               self.device_gone(end);
+              let mut acts = locked(&self.acts);
+              while self.hang.load(Ordering::SeqCst) {
+                acts = self.woken.wait(acts).unwrap();
+              }
             }
-            return end;
+            return if self.cancelled() { ConnectEnd::Cancelled } else { end };
           }
         }
         acts = locked(&self.acts);
@@ -1583,7 +1612,6 @@ pub(crate) mod fake_engine {
       *locked(&self.on_transport) = Some(callback);
     }
 
-    #[cfg(unix)]
     fn set_on_device_gone(&self, callback: Box<dyn Fn(ConnectEnd) + Send + Sync>) {
       *locked(&self.on_device_gone) = Some(callback);
     }
@@ -2255,6 +2283,84 @@ mod tests {
       assert!(rig.reconnects().is_empty());
       until("the tunnel thread still runs", || !rig.machine.busy()).await;
       assert!(rig.host.noted("revert tun0") >= 1);
+    });
+  }
+
+  /// Nothing goes into the tunnel any more, whatever the gateway does with the
+  /// logout.
+  #[test]
+  fn a_lost_tunnel_is_not_shown_as_connected_while_its_logout_goes_on() {
+    runtime().block_on(async {
+      for stopped in [false, true] {
+        let rig = rig();
+        let link = rig.up().await;
+        link.hang.store(true, Ordering::SeqCst);
+        link.act(Act::End(ConnectEnd::Exited(-libc::EIO)));
+        rig.reaches("reconnecting").await;
+        rig.resumer.resume().await;
+        assert_eq!(rig.host.noted(PINNED), 0, "nothing would take the route back");
+        assert_eq!(link.pauses.load(Ordering::SeqCst), 0);
+        assert!(rig.machine.busy());
+        assert_eq!(rig.engine.built(), 1, "two tunnels at once");
+        let release = async {
+          tokio::time::sleep(Duration::from_millis(50)).await;
+          link.release();
+        };
+        if stopped {
+          tokio::join!(rig.end(), release);
+          assert_eq!(rig.disconnected().await, DisconnectReason::User);
+          assert_eq!(rig.engine.built(), 1);
+        } else {
+          release.await;
+          rig.engine.link(1).await.act(Act::Up(session_from_engine("tun0")));
+          rig.reaches("connected").await;
+          rig.end().await;
+        }
+        assert_eq!(rig.reconnects(), [(1, START + 600)], "shown once");
+      }
+    });
+  }
+
+  #[test]
+  fn an_ended_session_is_shown_while_its_logout_goes_on() {
+    runtime().block_on(async {
+      let rig = rig();
+      let link = rig.up().await;
+      link.hang.store(true, Ordering::SeqCst);
+      link.act(Act::End(ConnectEnd::Exited(-libc::EPERM)));
+      let ended = DisconnectReason::SessionEnded { message: None };
+      assert_eq!(rig.disconnected().await, ended);
+      assert!(rig.machine.busy(), "the next tunnel does not wait");
+      // What the thread finds after that comes too late.
+      rig.host.token.store(false, Ordering::SeqCst);
+      link.release();
+      until("the tunnel thread still runs", || !rig.machine.busy()).await;
+      assert_eq!(rig.disconnected().await, ended);
+      assert!(rig.reconnects().is_empty());
+    });
+  }
+
+  /// The script has taken the route away, and nothing would do that again.
+  #[test]
+  fn a_resume_pins_no_route_once_the_device_is_gone() {
+    runtime().block_on(async {
+      let rig = rig();
+      let link = rig.up().await;
+      link.hang.store(true, Ordering::SeqCst);
+      rig.host.pinned.store(false, Ordering::SeqCst);
+      rig.host.hold.store(true, Ordering::SeqCst);
+      let resumer = rig.resumer.clone();
+      let resume = tokio::spawn(async move { resumer.resume().await });
+      until("no route was pinned", || rig.host.noted(PINNED) == 1).await;
+      link.act(Act::End(ConnectEnd::Exited(-libc::EIO)));
+      until("the device is still there", || locked(&link.on_device_gone).is_none()).await;
+      rig.host.pinned.store(true, Ordering::SeqCst);
+      rig.host.hold.store(false, Ordering::SeqCst);
+      resume.await.unwrap();
+      assert_eq!(rig.host.noted(PINNED), 1);
+      assert_eq!(link.pauses.load(Ordering::SeqCst), 0);
+      link.release();
+      rig.end().await;
     });
   }
 

@@ -181,12 +181,13 @@
   now gives the network back at once. It used to wait until the gateway had
   answered the logout: three to four seconds in which nothing worked, and five
   when the gateway did not answer. The logout now goes on beside it, and until it
-  is done GP Client says that it disconnects. ESP, the fast way over UDP, now
-  comes up as well when the check of the computer (HIP) takes long. It used to
-  give up before the gateway could answer, and then the tunnel stayed on HTTPS
-  until the next reconnect. On a line that loses packets a tunnel no longer
-  counts as dead by mistake, near or far. And after a failure the service finds a
-  gateway again that needs two seconds to answer. (#126)
+  is done GP Client says that it disconnects, or after a failure that it connects
+  again. ESP, the fast way over UDP, now comes up as well when the check of the
+  computer (HIP) takes long. It used to give up before the gateway could answer,
+  and then the tunnel stayed on HTTPS until the next reconnect. On a line that
+  loses packets a tunnel no longer counts as dead by mistake, near or far. And
+  after a failure the service finds a gateway again that needs two seconds to
+  answer. (#126)
 - **A call to the service while it starts always gets an answer.** gpservice took
   its name on D-Bus just before it listened for calls. A call that came in
   between was lost, and the program that made it waited in vain. This was rare,

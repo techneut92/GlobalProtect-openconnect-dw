@@ -332,7 +332,7 @@ impl Tunnel {
 fn close_connections(addresses: &[IpAddr]);                  // §5.5
 ```
 
-`connect` runs one attempt until it ends. `disconnect` is latched: it ends the attempt that runs, and every later one of this `Tunnel` at its start. `addresses`, `set_on_device_gone` and `close_connections` are there on Linux only.
+`connect` runs one attempt until it ends. `disconnect` is latched: it ends the attempt that runs, and every later one of this `Tunnel` at its start. `addresses` and `close_connections` are there on Linux only.
 
 **Test hooks.** With the feature `testing`, `Tunnel::with_test_hooks(spec, hooks)` replaces production paths. A hook that is None keeps its path:
 
@@ -902,7 +902,7 @@ gpservice calls `Link::pause` after a resume from sleep (`Run::resume` in `apps/
 Then, in this order:
 
 1. Stop the setup and the work beside the tunnel, and close the main connection and the UDP socket. Packets that wait are dropped, and so are scripts that did not start yet. From here on no line becomes the last error line (§6.6).
-2. **The device goes down:** run the disconnect script if the device is up, after a script that still runs. Then `CloseTun`: on Linux the driver drops the device and calls `on_device_gone` (§5.5). On Windows the setup has given the network back by then, and the adapter goes at the end, since to remove it can block the thread that serves the logout.
+2. **The device goes down:** run the disconnect script if the device is up, after a script that still runs. Then `CloseTun`: on Linux the driver drops the device. On Windows the setup has given the network back by then, and the adapter goes at the end, since to remove it can block the thread that serves the logout. On both it calls `on_device_gone`.
 3. **Logout,** in the same step as 2 and beside it, on a new connection to the address of the session, under the main `VerifyPolicy`: `POST /ssl-vpn/logout.esp`, with the whole cookie as its body, verbatim. It has 5 s, the connect included.
 4. `End`, after both.
 
@@ -912,6 +912,7 @@ Then, in this order:
   - When the kernel gives no interface, the logout goes without a binding too.
   - Windows needs none: it sends what has the address of an interface over that interface.
 - **The next tunnel** waits for both (§2.7). gpservice shows `Disconnecting` until then, or until its `STOP_LIMIT` (5 s), which an unanswered logout can use up: the session still exists at the gateway, and a new connect could not begin. The service then logs a warning and lets the tunnel end by itself.
+- **After a failure** gpservice leaves `Connected` as the device goes, since everything goes outside the tunnel from then on, though the logout can take its 5 s (`Run::device_gone`). It shows the end of a session that is over. Else it shows `Reconnecting`, whose first wait begins after the logout; a removed card or a refused PIN is known only then, and ends it. A resume from sleep does nothing from there on: the route that it would pin nobody would take back.
 - A cancel during the logout of a failure makes the end `Cancelled` and changes nothing else; a second cancel does nothing.
 
 **On `Action::End`, the driver:**
@@ -1387,7 +1388,7 @@ Tests: `the_spec_reaches_the_engine` holds the mapping, and `the_gateway_gets_th
 | `on_connected(info)` | at `Event::TunnelUp`, after the connect script |
 | `on_transport_changed` | at each change of the reported transport, the first when the first setup succeeds (§3.2) |
 | `on_reconnected` | after a reconnect that began with the device up or on its way (§3.12); at once at a pause (§3.13) |
-| `on_device_gone(end)`, on Linux | once the disconnect script is done and the device is gone, while the logout can go on (§3.14, §5.5) |
+| `on_device_gone(end)` | once the disconnect script is done and the device is gone, or on Windows no longer used, while the logout can go on (§3.14, §5.5) |
 | `statistics()` for D-Bus | at once, from `Shared` (§2.3), without a word to the driver; `None` outside `connect` |
 | `pause()` on resume from sleep | §3.13. gpservice first pins the gateway's route again, with up to 10 tries, 1 s apart |
 | `disconnect()` | cancel, with a logout once the first setup has succeeded (§3.14) |
