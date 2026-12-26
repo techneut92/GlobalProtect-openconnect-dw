@@ -687,7 +687,8 @@ struct Retrying {
 struct Slot {
   link: Option<Arc<dyn Link>>,
   stopping: bool,
-  /// The tunnel's interface once it was up.
+  /// The tunnel's interface once it was up. On Linux until its device is gone:
+  /// another program can have the name after that.
   interface: Option<String>,
   /// Gone with the tunnel: the last copy ends the process that has its PIN.
   #[cfg(windows)]
@@ -809,6 +810,10 @@ impl Run {
   #[cfg_attr(windows, expect(unused_variables, reason = "Windows closes them itself"))]
   fn device_gone(&self, link: &dyn Link, end: ConnectEnd) {
     self.up.store(false, Ordering::SeqCst);
+    #[cfg(unix)]
+    {
+      self.slot().interface = None;
+    }
     let stopping = self.stopping();
     if !stopping && self.up_once.load(Ordering::SeqCst) {
       if end.session_ended() {
@@ -2282,7 +2287,7 @@ mod tests {
       assert_eq!(rig.engine.built(), 1);
       assert!(rig.reconnects().is_empty());
       until("the tunnel thread still runs", || !rig.machine.busy()).await;
-      assert!(rig.host.noted("revert tun0") >= 1);
+      assert_eq!(rig.host.noted("revert tun0"), usize::from(cfg!(windows)));
     });
   }
 
@@ -2310,6 +2315,7 @@ mod tests {
           tokio::join!(rig.end(), release);
           assert_eq!(rig.disconnected().await, DisconnectReason::User);
           assert_eq!(rig.engine.built(), 1);
+          assert_eq!(rig.host.noted("revert tun0"), 2 * usize::from(cfg!(windows)));
         } else {
           release.await;
           rig.engine.link(1).await.act(Act::Up(session_from_engine("tun0")));
@@ -2858,7 +2864,10 @@ mod tests {
         waiting.connects.load(Ordering::SeqCst) == 1
       })
       .await;
-      assert_eq!(host.noted("revert tun0"), 2, "{:?}", host.log());
+      // Another program can have the name of a device that is gone. On Windows
+      // it is the adapter of the service.
+      let reverts = 1 + usize::from(cfg!(windows));
+      assert_eq!(host.noted("revert tun0"), reverts, "{:?}", host.log());
       next.stop().await;
       until("the next tunnel still runs", || !busy(&tunnel)).await;
     });

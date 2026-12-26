@@ -1625,7 +1625,7 @@ ESP coming up, the fallback to TLS and a pause run no script.
 
 - **MTU.** The core computes it (§3.5). The script sets it on the device from `INTERNAL_IP4_MTU`; the engine never does.
 - **Routes** are all the script's, the gateway's host route through `VPNGATEWAY` included. gpservice captures that one and restores it on resume (`gateway_pin.rs`).
-- **DNS.** The packaged script sets it through `resolvectl`, scoped by `GP_DNS_DOMAINS`. gpservice reverts the interface's DNS on every stop as well: the disconnect script can wait for another one, or hang.
+- **DNS.** The packaged script sets it through `resolvectl`, scoped by `GP_DNS_DOMAINS`. gpservice reverts the interface's DNS on every stop as well: the disconnect script can wait for another one, or hang. Once the device is gone it does not: another program can have its name.
 
 ### 5.5 Connections that programs still have
 
