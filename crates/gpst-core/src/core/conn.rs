@@ -364,6 +364,10 @@ impl Link {
       port: cx.site.port,
       proxy: cx.config.proxy.clone(),
       verify: cx.verify.clone(),
+      keeps_way: self
+        .exchange
+        .as_ref()
+        .is_some_and(|exchange| exchange.request == Request::Logout),
     });
   }
 

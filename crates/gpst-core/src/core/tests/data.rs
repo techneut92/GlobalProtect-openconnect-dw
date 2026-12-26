@@ -89,6 +89,48 @@ fn packets_wait_until_the_connect_script_is_done() {
   assert!(rig.is_running());
 }
 
+/// Such a packet has an address that the gateway does not know (design §5.5).
+#[test]
+fn a_connection_from_before_the_tunnel_ends_and_the_gateway_gets_nothing() {
+  let (mut rig, conn) = Rig::up(config());
+  for _ in 0..3 {
+    rig.ends_an_earlier_one();
+  }
+  // From the address of the device, what has no answer, and a family of which
+  // the device has no address.
+  let with = |at: usize, value: u8| {
+    let mut packet = EARLIER;
+    packet[at] = value;
+    Packet::new(&packet)
+  };
+  let ipv6 = [&[0x60, 0, 0, 0, 0, 20, 6, 64][..], &[0xfd; 32], &EARLIER[20..]].concat();
+  for packet in [tcp_from([10, 0, 0, 2]), with(9, 17), with(33, 4), Packet::new(&ipv6)] {
+    rig.input(Input::Tun(packet.clone()));
+    assert_eq!(sent(&mut rig, conn), [frame_of(&packet)]);
+  }
+  assert_eq!(rig.core.counters().tx_packets, 4);
+}
+
+/// The script can still lead it past the tunnel.
+#[test]
+fn a_connection_from_before_the_tunnel_ends_only_when_the_connect_script_is_done() {
+  let (mut rig, conn) = at_the_tunnel_get();
+  rig.data(conn, "START_TUNNEL");
+  let script = at_the_connect_script(&mut rig);
+  assert!(rig.core.accepts_tun());
+  rig.input(Input::Tun(Packet::new(&EARLIER)));
+  rig.quiet();
+  // What is not of such a connection goes to the gateway.
+  let own = tcp_from([10, 0, 0, 2]);
+  rig.input(Input::Tun(own.clone()));
+  assert_eq!(sent(&mut rig, conn), [frame_of(&own)]);
+
+  rig.script_done(script);
+  rig.quiet();
+  assert_eq!((rig.core.counters().tx_packets, rig.count(ENDING)), (1, 0));
+  rig.ends_an_earlier_one();
+}
+
 #[test]
 fn a_device_that_is_long_in_coming_does_not_make_the_gateway_dead() {
   let (mut rig, conn) = at_the_tunnel_get();
@@ -250,13 +292,15 @@ fn a_reconnect_keeps_32_packets_and_reads_no_more() {
   let mut kept = Vec::new();
   for n in 0..32_u8 {
     assert!(rig.core.accepts_tun(), "packet {n}");
+    // It takes none of the room.
+    rig.ends_an_earlier_one();
     let packet = Packet::new(&[0x45, n, 0, 0]);
     kept.push(frame_of(&packet));
     rig.input(Input::Tun(packet));
   }
   assert!(!rig.core.accepts_tun());
   rig.input(Input::Tun(Packet::new(&[0x45, 32])));
-  rig.quiet();
+  rig.ends_an_earlier_one();
 
   rig.answer(conn, &getconfig("10.0.0.2"));
   rig.request(conn, "/ssl-vpn/hipreportcheck.esp");

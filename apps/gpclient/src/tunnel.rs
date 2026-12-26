@@ -1,13 +1,23 @@
 //! The tunnel of a connect.
 
+use std::sync::Arc;
+
 use gpapi::error::{TokenError, TokenErrorKind};
 use tunnel_types::{ConnectEnd, VpnSessionInfo};
 
-pub(crate) struct Tunnel(gpst::Tunnel);
+pub(crate) struct Tunnel(Arc<gpst::Tunnel>);
 
 impl Tunnel {
   pub(crate) fn new(spec: gpst::Spec) -> anyhow::Result<Self> {
-    Ok(Self(gpst::Tunnel::new(spec)?))
+    let tunnel = Arc::new(gpst::Tunnel::new(spec)?);
+    let gone = Arc::downgrade(&tunnel);
+    // No tunnel follows this one.
+    tunnel.set_on_device_gone(move |_| {
+      if let Some(tunnel) = gone.upgrade() {
+        gpst::close_connections(&tunnel.addresses());
+      }
+    });
+    Ok(Self(tunnel))
   }
 
   /// Runs the tunnel until it ends, and calls `on_connected` once it is up.

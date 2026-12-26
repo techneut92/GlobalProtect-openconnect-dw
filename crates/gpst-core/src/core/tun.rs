@@ -10,6 +10,7 @@ use super::{
 };
 use crate::{
   Failure, Line, TaskId,
+  reset::Own,
   script_env::{self, Environment},
 };
 use tunnel_types::{Proxy, VpnSessionInfo, VpnSessionWarning, configuration::split_route};
@@ -43,6 +44,10 @@ pub(super) struct Scripts {
   env: Environment,
   running: Option<(TaskId, ScriptReason)>,
   waiting: VecDeque<(TaskId, ScriptReason)>,
+  /// The addresses that the device got, whatever a later configuration says.
+  pub own: Own,
+  /// The log has the line about connections from before the tunnel.
+  pub told_of_earlier: bool,
 }
 
 impl Scripts {
@@ -179,6 +184,7 @@ impl Core {
       },
       &mut lines,
     );
+    self.scripts.own = Own::new(configured.settings.addresses());
     lines.extend(
       self
         .config
@@ -292,7 +298,10 @@ impl Core {
         self.out.line(Line::info("Tunnel re-established"));
         self.out.push(Action::Event(Event::Reconnected));
       }
-      ScriptReason::Disconnect => self.scripts.tun = Tun::Down,
+      ScriptReason::Disconnect => {
+        self.scripts.tun = Tun::Down;
+        self.out.push(Action::CloseTun(self.ends_as()));
+      }
     }
     self.next_script();
     self.go_on_quitting();

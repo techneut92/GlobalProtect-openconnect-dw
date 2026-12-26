@@ -997,6 +997,13 @@ fn another_address_later_leaves_the_interface_as_it_is() {
   let (env, _) = Env::of(&mut esp, ScriptReason::Reconnect);
   assert_eq!(env.get("INTERNAL_IP4_ADDRESS"), Some(VIP));
   assert!(!esp.lines.iter().any(|line| line.text.contains("keeps") && line.cause));
+
+  // So its connections go on, and one with the other address is not its own.
+  esp.actions.clear();
+  esp.input(Input::Tun(tcp_from([10, 107, 0, 108])));
+  assert!(matches!(esp.next(), Action::SendTls { .. }));
+  esp.input(Input::Tun(tcp_from([10, 107, 0, 109])));
+  assert!(matches!(esp.next(), Action::WriteTun(_)));
 }
 
 /// A call of the health that sends the burst says nothing of the loss (design

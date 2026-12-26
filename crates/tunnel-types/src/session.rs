@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 /// How long the engine waits for the gateway to answer the logout that ends a
-/// session. The attempt ends after that wait and the tunnel's teardown, so a
+/// session. The tunnel goes down beside it, and the attempt ends after both, so a
 /// caller that waits for the end needs a longer limit.
 pub const LOGOUT_TIMEOUT: Duration = Duration::from_secs(5);
 

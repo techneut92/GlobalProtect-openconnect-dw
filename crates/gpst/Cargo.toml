@@ -18,7 +18,7 @@ log.workspace = true
 openssl.workspace = true
 rustls.workspace = true
 rustls-native-certs.workspace = true
-socket2 = "0.6"
+socket2 = { version = "0.6", features = ["all"] }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
 zeroize = "1"
 

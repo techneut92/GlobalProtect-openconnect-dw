@@ -30,7 +30,11 @@ use tokio::{
 };
 use tunnel_types::Proxy;
 #[cfg(unix)]
-use {gpst_core::esp::PathInfo, std::os::fd::AsRawFd as _};
+use {
+  gpst_core::esp::PathInfo,
+  socket2::SockRef,
+  std::{num::NonZeroU32, os::fd::AsRawFd as _},
+};
 
 #[cfg(windows)]
 use crate::winsock::path_info;
@@ -45,10 +49,19 @@ const READ: usize = 32 * 1024;
 /// before no further packet is sealed (design §2.7, rule 6).
 pub const UNWRITTEN_MAX: usize = 64 * 1024;
 
-pub struct Target {
-  pub conn: ConnId,
+/// Where a connection leads, and over what.
+#[derive(Debug, Clone, Copy)]
+pub struct Way {
   /// The proxy's, with one.
   pub addr: SocketAddr,
+  /// The one that it stays on, whatever becomes of the routes.
+  #[cfg(unix)]
+  pub interface: Option<NonZeroU32>,
+}
+
+pub struct Target {
+  pub conn: ConnId,
+  pub way: Way,
   pub server_name: String,
   /// The gateway's, for the proxy.
   pub port: u16,
@@ -159,15 +172,15 @@ impl Pump {
   async fn connected(&mut self, tls: &Tls, target: Target) -> Result<Option<NetError>, ConnError> {
     let Target {
       conn,
-      addr,
+      way,
       server_name,
       port,
       proxy,
       user_agent,
       verify,
     } = target;
-    let mut stream = connect(addr).await.map_err(|error| {
-      debug!(target: "gpst", "Connecting to {addr} failed: {error}");
+    let mut stream = connect(way).await.map_err(|error| {
+      debug!(target: "gpst", "Connecting to {} failed: {error}", way.addr);
       tcp_error(&error)
     })?;
     self.tell(Input::TcpConnected { conn }).await;
@@ -179,7 +192,7 @@ impl Pump {
         port,
         user_agent: &user_agent,
       };
-      let opened = proxy::open(stream, addr, request).await;
+      let opened = proxy::open(stream, way, request).await;
       (stream, early) = opened.map_err(|Refusal(reason)| ConnError::Proxy(reason))?;
       self.tell(Input::ProxyConnected { conn }).await;
     }
@@ -189,7 +202,7 @@ impl Pump {
       .tell(Input::Connected {
         conn,
         local,
-        peer: addr,
+        peer: way.addr,
         spki: done.spki,
         path: path_info(&stream),
         accepted: done.accepted,
@@ -376,14 +389,20 @@ async fn ready(stream: &TcpStream, interest: Option<Interest>) -> tokio::io::Rea
   }
 }
 
-pub async fn connect(addr: SocketAddr) -> io::Result<TcpStream> {
-  let socket = match addr {
+pub async fn connect(way: Way) -> io::Result<TcpStream> {
+  let socket = match way.addr {
     SocketAddr::V4(_) => TcpSocket::new_v4()?,
     SocketAddr::V6(_) => TcpSocket::new_v6()?,
   };
   // Every packet goes at once.
   socket.set_nodelay(true)?;
-  socket.connect(addr).await
+  #[cfg(unix)]
+  if let Some(interface) = way.interface
+    && let Err(error) = SockRef::from(&socket).bind_device_by_index_v4(Some(interface))
+  {
+    debug!(target: "gpst", "A connection does not stay on its interface: {error}");
+  }
+  socket.connect(way.addr).await
 }
 
 pub fn tcp_error(error: &io::Error) -> ConnError {

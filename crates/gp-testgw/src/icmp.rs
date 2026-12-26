@@ -1,7 +1,9 @@
 //! ICMP echoes in IPv4 and IPv6 packets: what the device sends, the probes
 //! of the engine, and the gateway's answers.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::IpAddr;
+
+use crate::ip::{Packet, checksum};
 
 const ICMP: u8 = 1;
 const ICMPV6: u8 = 58;
@@ -20,102 +22,58 @@ pub struct Echo {
 impl Echo {
   /// The echo `packet` carries, if it is one.
   pub fn parse(packet: &[u8]) -> Option<Echo> {
-    match packet.first()? >> 4 {
-      4 => {
-        let header = usize::from(packet[0] & 0x0f) * 4;
-        let total = usize::from(u16::from_be_bytes([*packet.get(2)?, *packet.get(3)?]));
-        if header < 20 || packet.len() < header + 8 || packet[9] != ICMP || total > packet.len() || total < header + 8 {
-          return None;
-        }
-        let icmp = &packet[header..total];
-        let request = match icmp[0] {
-          8 => true,
-          0 => false,
-          _ => return None,
-        };
-        Some(Echo {
-          source: IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(&packet[12..16]).ok()?)),
-          destination: IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(&packet[16..20]).ok()?)),
-          request,
-          id: u16::from_be_bytes([icmp[4], icmp[5]]),
-          seq: u16::from_be_bytes([icmp[6], icmp[7]]),
-          payload: icmp[8..].to_vec(),
-        })
-      }
-      6 => {
-        let length = usize::from(u16::from_be_bytes([*packet.get(4)?, *packet.get(5)?]));
-        if packet.len() < 48 || packet[6] != ICMPV6 || 40 + length > packet.len() || length < 8 {
-          return None;
-        }
-        let icmp = &packet[40..40 + length];
-        let request = match icmp[0] {
-          128 => true,
-          129 => false,
-          _ => return None,
-        };
-        Some(Echo {
-          source: IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(&packet[8..24]).ok()?)),
-          destination: IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(&packet[24..40]).ok()?)),
-          request,
-          id: u16::from_be_bytes([icmp[4], icmp[5]]),
-          seq: u16::from_be_bytes([icmp[6], icmp[7]]),
-          payload: icmp[8..].to_vec(),
-        })
-      }
-      _ => None,
-    }
+    let packet = Packet::parse(packet)?;
+    let icmp = packet.payload;
+    let request = match (packet.protocol, packet.source, icmp.first()?) {
+      (ICMP, IpAddr::V4(_), 8) | (ICMPV6, IpAddr::V6(_), 128) => true,
+      (ICMP, IpAddr::V4(_), 0) | (ICMPV6, IpAddr::V6(_), 129) => false,
+      _ => return None,
+    };
+    Some(Echo {
+      source: packet.source,
+      destination: packet.destination,
+      request,
+      id: u16::from_be_bytes([*icmp.get(4)?, *icmp.get(5)?]),
+      seq: u16::from_be_bytes([*icmp.get(6)?, *icmp.get(7)?]),
+      payload: icmp[8..].to_vec(),
+    })
   }
 
   /// The packet: an IPv4 one with TTL 64 and DF, or an IPv6 one with hop
   /// limit 64, both with valid checksums.
   pub fn packet(&self) -> Vec<u8> {
     let mut icmp = Vec::with_capacity(8 + self.payload.len());
-    let kind = match (self.source, self.request) {
-      (IpAddr::V4(_), true) => 8,
-      (IpAddr::V4(_), false) => 0,
-      (IpAddr::V6(_), true) => 128,
-      (IpAddr::V6(_), false) => 129,
+    let (protocol, kind) = match (self.source, self.request) {
+      (IpAddr::V4(_), true) => (ICMP, 8),
+      (IpAddr::V4(_), false) => (ICMP, 0),
+      (IpAddr::V6(_), true) => (ICMPV6, 128),
+      (IpAddr::V6(_), false) => (ICMPV6, 129),
     };
     icmp.extend([kind, 0, 0, 0]);
     icmp.extend(self.id.to_be_bytes());
     icmp.extend(self.seq.to_be_bytes());
     icmp.extend(&self.payload);
-    match (self.source, self.destination) {
-      (IpAddr::V4(source), IpAddr::V4(destination)) => {
-        let sum = checksum(&[&icmp]);
-        icmp[2..4].copy_from_slice(&sum.to_be_bytes());
-        let total = (20 + icmp.len()) as u16;
-        let mut packet = vec![0x45, 0];
-        packet.extend(total.to_be_bytes());
-        packet.extend(self.seq.to_be_bytes());
-        packet.extend([0x40, 0, 64, ICMP, 0, 0]);
-        packet.extend(source.octets());
-        packet.extend(destination.octets());
-        let sum = checksum(&[&packet]);
-        packet[10..12].copy_from_slice(&sum.to_be_bytes());
-        packet.extend(icmp);
-        packet
+    let empty = Packet {
+      source: self.source,
+      destination: self.destination,
+      protocol,
+      payload: &[],
+    };
+    // Only ICMPv6 has the pseudo header in its checksum.
+    let sum = match self.source {
+      IpAddr::V4(_) => checksum(&[&icmp]),
+      IpAddr::V6(_) => Packet {
+        payload: &icmp,
+        ..empty
       }
-      (IpAddr::V6(source), IpAddr::V6(destination)) => {
-        let length = (icmp.len() as u32).to_be_bytes();
-        let sum = checksum(&[
-          &source.octets(),
-          &destination.octets(),
-          &length,
-          &[0, 0, 0, ICMPV6],
-          &icmp,
-        ]);
-        icmp[2..4].copy_from_slice(&sum.to_be_bytes());
-        let mut packet = vec![0x60, 0, 0, 0];
-        packet.extend((icmp.len() as u16).to_be_bytes());
-        packet.extend([ICMPV6, 64]);
-        packet.extend(source.octets());
-        packet.extend(destination.octets());
-        packet.extend(icmp);
-        packet
-      }
-      _ => panic!("an echo between two address families"),
+      .checksum(),
+    };
+    icmp[2..4].copy_from_slice(&sum.to_be_bytes());
+    Packet {
+      payload: &icmp,
+      ..empty
     }
+    .bytes(self.seq)
   }
 
   /// The reply to this request: the addresses swapped, the rest kept.
@@ -127,25 +85,6 @@ impl Echo {
       ..self.clone()
     }
   }
-}
-
-/// The internet checksum over the concatenation of `parts`, each of which
-/// but the last has an even length.
-pub fn checksum(parts: &[&[u8]]) -> u16 {
-  let mut sum = 0u32;
-  for part in parts {
-    let (words, rest) = part.as_chunks::<2>();
-    for word in words {
-      sum += u32::from(u16::from_be_bytes(*word));
-    }
-    if let [last] = rest {
-      sum += u32::from(*last) << 8;
-    }
-  }
-  while sum > 0xffff {
-    sum = (sum & 0xffff) + (sum >> 16);
-  }
-  !(sum as u16)
 }
 
 #[cfg(test)]

@@ -26,7 +26,7 @@ use std::{collections::VecDeque, net::SocketAddr, time::Duration};
 
 use super::*;
 use crate::{
-  Bytes, Cookie, Failure, Line, VerifyPolicy, codec::gpst, esp::PathInfo, line::Level, rng::RngError,
+  Bytes, Cookie, Failure, Line, VerifyPolicy, codec::gpst, esp::PathInfo, line::Level, reset, rng::RngError,
   verify::Acceptance,
 };
 
@@ -41,6 +41,21 @@ const KEY: [u8; 32] = [7; 32];
 const NO_HIP: &str = "<response><hip-report-needed>no</hip-report-needed></response>";
 const HIP_NEEDED: &str = "<response><hip-report-needed>yes</hip-report-needed></response>";
 const DONE: &str = "<response status=\"success\"></response>";
+
+/// A TCP packet of a connection from before the tunnel, from 192.0.2.2 to
+/// 10.99.0.9, with an ACK and nothing else.
+const EARLIER: [u8; 40] = [
+  0x45, 0, 0, 40, 0, 0, 0x40, 0, 64, 6, 0x6e, 0x62, 192, 0, 2, 2, 10, 99, 0, 9, 0x9c, 0x40, 1, 0xbb, 0, 0, 3, 232, 0,
+  0, 7, 208, 0x50, 0x10, 1, 0, 0x38, 0xb3, 0, 0,
+];
+const ENDING: &str = "Ending connections from before the tunnel, which cannot go on in it";
+
+/// [`EARLIER`] from another address.
+fn tcp_from(source: [u8; 4]) -> Packet {
+  let mut packet = EARLIER;
+  packet[12..16].copy_from_slice(&source);
+  Packet::new(&packet)
+}
 
 struct NoRng;
 
@@ -93,10 +108,13 @@ fn frame(len: usize) -> Vec<u8> {
 struct Rig {
   core: Core,
   now: Time,
-  /// The actions but the logs, the events and the end.
+  /// The actions but the logs, the events, the end and the one that lets go of
+  /// the device.
   actions: VecDeque<Action>,
   lines: Vec<Line>,
   events: Vec<Event>,
+  /// The end that came with the device's own.
+  gone: Option<tunnel_types::ConnectEnd>,
   end: Option<End>,
   /// Every action, by its name or as its text.
   order: Vec<String>,
@@ -120,6 +138,7 @@ impl Rig {
       actions: VecDeque::new(),
       lines: Vec::new(),
       events: Vec::new(),
+      gone: None,
       end: None,
       order: Vec::new(),
       no_socket: None,
@@ -176,6 +195,7 @@ impl Rig {
       match action {
         Action::Log(line) => self.lines.push(line),
         Action::Event(event) => self.events.push(event),
+        Action::CloseTun(end) => assert_eq!(self.gone.replace(end), None, "the device goes once"),
         Action::End(end) => self.end = Some(end),
         other => self.actions.push_back(other),
       }
@@ -247,7 +267,13 @@ impl Rig {
         port,
         proxy,
         verify,
+        keeps_way,
       } => {
+        assert_eq!(
+          keeps_way,
+          matches!(self.core.phase, Phase::Quitting(_)),
+          "the logout alone"
+        );
         assert_eq!(proxy, self.core.config.proxy);
         assert_eq!(addr, to.parse().unwrap());
         assert_eq!((server_name.as_str(), port), ("gw.example.com", 443));
@@ -328,6 +354,19 @@ impl Rig {
     self.input(Input::TlsClosed { conn, error: None });
   }
 
+  /// A packet from before the tunnel comes from the device, which gets the
+  /// reset, and nothing else happens.
+  fn ends_an_earlier_one(&mut self) {
+    let before = self.core.counters();
+    self.quiet();
+    self.input(Input::Tun(Packet::new(&EARLIER)));
+    let reset = reset::answer(&EARLIER).unwrap();
+    assert_eq!(self.next(), Action::WriteTun(reset));
+    self.quiet();
+    assert_eq!(self.core.counters(), before);
+    assert_eq!(self.count(ENDING), 1);
+  }
+
   /// Answers the requests of a setup but a tunnel GET.
   fn configure(&mut self, conn: ConnId, configuration: &str) {
     self.request(conn, "/ssl-vpn/getconfig.esp");
@@ -376,16 +415,29 @@ impl Rig {
     self.runs(ScriptReason::Connect);
   }
 
-  /// Answers the logout, and the disconnect script if the device is up.
+  /// Runs the disconnect script if the device is up, which goes then, and
+  /// answers the logout.
   fn serve_logout(&mut self, device: bool) {
+    if device {
+      // Behind the logout when it had to wait for another script.
+      let script = self
+        .actions
+        .iter()
+        .position(|action| matches!(action, Action::RunScript { .. }));
+      let script = self.actions.remove(script.expect("no script")).unwrap();
+      self.actions.push_front(script);
+      self.runs(ScriptReason::Disconnect);
+    }
+    assert_eq!(self.gone.is_some(), device);
+    self.logs_out();
+  }
+
+  fn logs_out(&mut self) {
     let conn = self.open(FIRST);
     self.request(conn, "/ssl-vpn/logout.esp");
     self.answer(conn, DONE);
     self.closes(conn);
     assert!(self.logged("Logout successful."));
-    if device {
-      self.runs(ScriptReason::Disconnect);
-    }
     self.quiet();
   }
 

@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::{net::IpAddr, time::Instant};
 
 /// Which path the tunnel's packets take.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +44,14 @@ pub struct Configuration {
   /// The routes kept out of the tunnel, in the same form.
   pub excluded_routes: Vec<String>,
   pub truncated: bool,
+}
+
+impl Configuration {
+  /// The addresses of the interface, without what is none.
+  pub fn addresses(&self) -> Vec<IpAddr> {
+    let addresses = [&self.ipv4, &self.ipv6].into_iter().flatten();
+    addresses.filter_map(|address| address.address.parse().ok()).collect()
+  }
 }
 
 /// The tunnel's traffic counters since it came up.
@@ -101,6 +109,30 @@ mod tests {
       reason: reason.to_string(),
     }
     .problem()
+  }
+
+  #[test]
+  fn the_addresses_are_those_that_can_be_read() {
+    let addresses = |ipv4: Option<&str>, ipv6: Option<&str>| {
+      let address = |text: Option<&str>| {
+        text.map(|text| InterfaceAddress {
+          address: text.to_string(),
+          prefix_length: 32,
+        })
+      };
+      let configuration = Configuration {
+        ipv4: address(ipv4),
+        ipv6: address(ipv6),
+        ..Configuration::default()
+      };
+      let addresses = configuration.addresses().into_iter();
+      addresses.map(|address| address.to_string()).collect::<Vec<_>>()
+    };
+    assert_eq!(addresses(Some("10.0.0.2"), Some("fd00::2")), ["10.0.0.2", "fd00::2"]);
+    for nothing in [None, Some(""), Some("10.0.0"), Some("10.0.0.2/32"), Some("(null)")] {
+      assert_eq!(addresses(nothing, Some("fd00::2")), ["fd00::2"], "{nothing:?}");
+      assert!(addresses(nothing, nothing).is_empty(), "{nothing:?}");
+    }
   }
 
   #[test]

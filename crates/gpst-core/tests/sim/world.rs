@@ -67,7 +67,11 @@ const VERIFY: VerifyPolicy = VerifyPolicy::Main {
 };
 /// Packets the kernel keeps for a reader of the device.
 const TUN_QUEUE: usize = 500;
-/// The ICMP id of the packets of [`Plan::greeting`].
+/// The jitter of a way to a gateway far away.
+const FAR_JITTER: Duration = Duration::from_millis(20);
+/// How long TCP waits over the round trip before it sends a segment again.
+const SEGMENT_AGAIN: Duration = Duration::from_millis(200);
+/// The ICMP id of the packets of [`Plan::greeting`] and [`Plan::download`].
 const GREETING_ID: u16 = 0x4752;
 
 pub fn millis(millis: u64) -> Duration {
@@ -113,6 +117,15 @@ pub struct Plan {
   pub greeting: Greeting,
   /// How much longer the connect script takes than the others.
   pub connect_script: Duration,
+  /// How much longer the HIP wrapper takes.
+  pub wrapper: Duration,
+  /// The round trip to a gateway far away; without one the seed gives a short
+  /// one.
+  pub round_trip: Option<Duration>,
+  /// How many of 1000 datagrams, and of 1000 segments, get lost on their way.
+  pub loss: u64,
+  /// Packets of 1000 bytes that come behind each answer over ESP.
+  pub download: u16,
   pub sabotage: Sabotage,
 }
 
@@ -125,6 +138,10 @@ impl Plan {
       udp_closed_again: None,
       greeting: Greeting::default(),
       connect_script: Duration::ZERO,
+      wrapper: Duration::ZERO,
+      round_trip: None,
+      loss: 0,
+      download: 0,
       sabotage: Sabotage::None,
     }
   }
@@ -365,7 +382,9 @@ struct World {
   core: Core,
   gateway: GatewayModel,
   rng: Rng,
+  /// The shortest way through the network, and the most that comes on top.
   latency: Duration,
+  jitter: Duration,
   events: BTreeMap<(Duration, u64), What>,
   serial: u64,
   wires: BTreeMap<ConnId, Wire>,
@@ -410,7 +429,11 @@ pub fn run(plan: &Plan, seed: u64) -> Run {
     Box::new(Shifted(greeting.clone())),
   );
   let mut rng = Rng::new(seed ^ 0x5eed);
-  let latency = Duration::from_micros(50 + rng.next_u64() % 1950);
+  let near = Duration::from_micros(50 + rng.next_u64() % 1950);
+  let (latency, jitter) = match plan.round_trip {
+    Some(round_trip) => (round_trip / 2, FAR_JITTER),
+    None => (near, near / 2),
+  };
   let random: Box<dyn gpst_core::Rng + Send> = if scenario.client.no_esp {
     Box::new(NoRng)
   } else {
@@ -423,6 +446,7 @@ pub fn run(plan: &Plan, seed: u64) -> Run {
     gateway,
     rng,
     latency,
+    jitter,
     events: BTreeMap::new(),
     serial: 0,
     wires: BTreeMap::new(),
@@ -559,11 +583,14 @@ impl World {
         self.tell(input);
       }
     }
-    // What was still under way reaches a core that has ended.
+    // What was still under way reaches a core that has ended, and the gateway:
+    // the kernel sends on what was written before the close.
     while let Some(((at, _), what)) = self.events.pop_first() {
       self.now = self.now.max(at);
-      if let What::ToCore(input) = what {
-        self.tell(input);
+      match what {
+        What::ToCore(input) => self.tell(input),
+        What::Handshake(_) | What::Records(..) => self.happens(what),
+        _ => {}
       }
     }
   }
@@ -610,6 +637,9 @@ impl World {
   /// A datagram on its way on a lane, behind the one before it, or now and
   /// then ahead of that one.
   fn fly(&mut self, lane: usize, what: What) {
+    if self.loses() {
+      return;
+    }
     let at = self.now + self.trip();
     let last = self.lanes[lane];
     if last.at > self.now && !last.passed && self.rng.next_u64().is_multiple_of(8) {
@@ -634,9 +664,22 @@ impl World {
     Duration::from_micros(self.rng.next_u64() % most)
   }
 
-  /// One way through the network, with up to half as much again of jitter.
+  /// One way through the network.
   fn trip(&mut self) -> Duration {
-    self.latency + self.under(self.latency / 2)
+    self.latency + self.under(self.jitter)
+  }
+
+  /// The same for TCP, which sends again what got lost.
+  fn segment(&mut self) -> Duration {
+    let mut trip = self.trip();
+    while self.loses() {
+      trip += self.latency * 2 + SEGMENT_AGAIN;
+    }
+    trip
+  }
+
+  fn loses(&mut self) -> bool {
+    self.plan.loss > 0 && self.rng.next_u64() % 1000 < self.plan.loss
   }
 
   fn happens(&mut self, what: What) {
@@ -771,7 +814,7 @@ impl World {
           to_gateway: self.now,
         };
         assert!(self.wires.insert(conn, wire).is_none(), "{conn:?} again");
-        let trip = self.trip();
+        let trip = self.segment();
         self.at(self.now + trip, What::Syn(conn, 0));
       }
       Action::SendTls { conn, data } => self.send(conn, data.data()),
@@ -806,6 +849,7 @@ impl World {
           .handle(Time(EPOCH + self.now), Input::TunUp { name: "tun0".into() });
         self.checked();
       }
+      Action::CloseTun(_) => assert!(std::mem::take(&mut self.tun_made), "no device to let go of"),
       Action::WriteTun(packet) => self.receive(packet.data()),
       Action::RunScript { task, reason, env } => {
         let device = env
@@ -822,7 +866,7 @@ impl World {
         self.at(self.now + after, What::ScriptEnds(self.run.scripts.len() - 1, task));
       }
       Action::RunHip { task, .. } => {
-        let after = self.under(millis(300));
+        let after = self.plan.wrapper + self.under(millis(300));
         let input = Input::HipDone {
           task,
           result: Ok(HIP_REPORT.as_bytes().to_vec().into()),
@@ -845,6 +889,7 @@ impl World {
         Event::Settings(settings) => assert_eq!(settings.interface, "tun0"),
       },
       Action::End(end) => {
+        assert!(!self.tun_made, "the device outlives the attempt");
         if self.stopped {
           self.run.end_after_run = Some(end);
         } else {
@@ -873,18 +918,25 @@ impl World {
   }
 
   /// To the client's socket behind `to`; the first one over ESP with the
-  /// greeting right behind it.
+  /// greeting right behind it, or each with a part of the download.
   fn answer(&mut self, to: SocketAddr, data: Vec<u8>) {
     let socket = UdpGen((to.port() - CLIENT_UDP).into());
     let over_esp = data[..4] != [0; 4];
     let seq = u32::from_be_bytes(data[4..8].try_into().unwrap());
     let datagram = Packet::new(&data);
     self.fly(TO_CORE, What::ToCore(Input::Udp { socket, datagram }));
-    let Greeting { packets, over } = self.plan.greeting;
-    if packets == 0 || !over_esp || self.greeting.load(Ordering::Relaxed) > 0 {
+    let Greeting { packets, over } = match self.plan.download {
+      0 if self.greeting.load(Ordering::Relaxed) > 0 => return,
+      0 => self.plan.greeting,
+      packets => Greeting {
+        packets,
+        over: Duration::ZERO,
+      },
+    };
+    if packets == 0 || !over_esp {
       return;
     }
-    self.greeting.store(packets.into(), Ordering::Relaxed);
+    self.greeting.fetch_add(packets.into(), Ordering::Relaxed);
     let sa = self.gateway.keys().unwrap().1.clone();
     let mut at = self.lanes[TO_CORE].at;
     for number in 0..packets {
@@ -893,6 +945,9 @@ impl World {
       let datagram = Packet::new(&sealed);
       if !over.is_zero() {
         at += self.under(over / u32::from(packets));
+      }
+      if self.loses() {
+        continue;
       }
       self.fly_at(TO_CORE, at, What::ToCore(Input::Udp { socket, datagram }));
     }
@@ -934,7 +989,7 @@ impl World {
 
   /// To the core on `conn`, behind what is under way there.
   fn deliver(&mut self, conn: ConnId, input: Input) -> Duration {
-    let trip = self.trip();
+    let trip = self.segment();
     let wire = self.wires.get_mut(&conn).unwrap();
     wire.to_core = wire.to_core.max(self.now + trip);
     let at = wire.to_core;
@@ -943,7 +998,7 @@ impl World {
   }
 
   fn carry(&mut self, conn: ConnId, what: impl FnOnce(usize) -> What) {
-    let trip = self.trip();
+    let trip = self.segment();
     let wire = self.wires.get_mut(&conn).unwrap();
     wire.to_gateway = wire.to_gateway.max(self.now + trip);
     let (at, number) = (wire.to_gateway, wire.gateway.unwrap());
@@ -1065,7 +1120,7 @@ impl World {
     } else {
       Duration::ZERO
     };
-    let (trip, back) = (self.trip(), self.trip());
+    let (trip, back) = (self.segment(), self.segment());
     let wire = self.wires.get_mut(&conn).unwrap();
     let done = wire.to_core.max(self.now) + trip + back + signing;
     wire.to_core = done;

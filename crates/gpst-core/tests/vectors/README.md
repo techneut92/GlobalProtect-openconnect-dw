@@ -15,4 +15,8 @@ What the reference engine, the one that 1.8.0 had beside the native engine, put 
 - `nlb/answers.txt`: the same for answers to the tunnel GET, escaped, each as one read, with the same `gw-address` and `dns` at the top. The client's getconfig had all NLB elements and no `in-tunnel-gw-cert-chksum`. A case with a `difference` line, in any of the three, falls under the points of design §3.18 it names, where the engine does otherwise.
 - `nlb/client.txt`: a client of such a gateway in the format of `requests/`: tunnel GETs with `install=yes` and the client's addresses, those of the getconfig and those of the `110 ` line.
 
+One file is not from that engine, and can be recorded again:
+
+- `resets.txt`: packets of TCP connections from before a tunnel, as a Linux kernel sent them into a tun device, and the reset with which a kernel without the connection answered each, or `none`. That kernel put no flow label in what it sent over IPv6 (`net.ipv6.auto_flowlabels=0`).
+
 The format: `#` comments, blocks separated by blank lines, and lines of a name, a space and a value.

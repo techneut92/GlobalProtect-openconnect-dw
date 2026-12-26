@@ -16,6 +16,7 @@ pub mod fuzzing;
 pub mod ids;
 pub mod line;
 pub mod packet;
+pub mod reset;
 pub mod rng;
 pub mod script_env;
 pub mod settings;

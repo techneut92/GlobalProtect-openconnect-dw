@@ -100,7 +100,7 @@ pub(super) struct Association {
   remote: SocketAddr,
   /// When the configuration came.
   configured: Time,
-  /// The configuration's time, or that of the last new attempt; None after a
+  /// When the burst went out, or the last new attempt began; None after a
   /// pause, for a time long ago.
   attempt: Option<Time>,
   pub(super) socket: Option<UdpGen>,
@@ -292,6 +292,7 @@ impl Core {
       self.probe(seq, Cargo::Probe);
     }
     if let Plane::Esp(esp) = &mut self.plane {
+      esp.attempt = Some(self.now);
       esp.last_tx = self.now;
     }
   }

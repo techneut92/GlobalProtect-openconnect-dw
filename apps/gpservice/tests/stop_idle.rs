@@ -9,7 +9,9 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use common::{BUS_NAME, OBJ_PATH, PrivateBus, Service, V5, call, exists, runtime};
+use futures::StreamExt as _;
 use gp_protocol::v5;
+use zbus::fdo::MonitoringProxy;
 
 /// Run `--stop-idle` against `bus` and return its exit code. What it
 /// prints shows with a failing test.
@@ -39,6 +41,38 @@ fn a_disconnected_service_is_stopped() {
       "{status:?}: {}",
       service.log()
     );
+  });
+}
+
+/// The bus would free the name when the process has gone, and the kernel can
+/// hold that for longer (design 5.5).
+#[test]
+fn a_service_that_a_signal_ends_gives_its_name_back_itself() {
+  runtime().block_on(async {
+    let bus = PrivateBus::start();
+    let mut service = Service::start(&bus, true).await;
+    let conn = bus.connect().await;
+    let released = zbus::MatchRule::builder().member("ReleaseName").build().unwrap();
+    let monitor = MonitoringProxy::new(&conn).await.unwrap();
+    monitor.become_monitor(&[released], 0).await.unwrap();
+    // The bus also tells the monitor that it lost its own name.
+    let calls = zbus::MessageStream::from(&conn).filter_map(async |message| {
+      let message = message.ok()?;
+      let releases = message.header().member().is_some_and(|member| member == "ReleaseName");
+      releases.then_some(message)
+    });
+    let mut calls = std::pin::pin!(calls);
+
+    service.terminate();
+    let status = service.exited_within(Duration::from_secs(10)).await;
+    assert!(
+      status.is_some_and(|status| status.success()),
+      "{status:?}: {}",
+      service.log()
+    );
+    let call = tokio::time::timeout(Duration::from_secs(10), calls.next()).await;
+    let call = call.expect("the service did not release its name").unwrap();
+    assert_eq!(call.body().deserialize::<String>().unwrap(), BUS_NAME);
   });
 }
 

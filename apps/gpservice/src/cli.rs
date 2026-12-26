@@ -1,5 +1,7 @@
 use std::io::Write;
 use std::sync::LazyLock;
+#[cfg(unix)]
+use std::time::Duration;
 #[cfg(windows)]
 use std::{env, io, panic, path::PathBuf, thread};
 
@@ -21,7 +23,9 @@ use log::{Level, info, warn};
 #[cfg(windows)]
 use tokio::runtime::Handle;
 #[cfg(unix)]
-use tokio::sync::mpsc;
+use tokio::{sync::mpsc, time};
+#[cfg(unix)]
+use tokio_util::sync::CancellationToken;
 
 #[cfg(unix)]
 use crate::{attempt::Machine, auth_flow::GatewayAuth, vpn_task::VpnTunnel};
@@ -40,6 +44,10 @@ use tunnel_types::settings_file::Anchor;
 /// report.
 pub(crate) static VERSION: LazyLock<String> =
   LazyLock::new(|| format!("{} ({})", common::constants::VERSION, env!("GPSERVICE_COMMIT")));
+
+/// How long the bus may take to free the name of a service that ends.
+#[cfg(unix)]
+const NAME_LIMIT: Duration = Duration::from_secs(1);
 
 #[derive(Parser)]
 #[command(version = VERSION.as_str())]
@@ -227,8 +235,10 @@ impl Cli {
 
     let (shutdown_tx, mut shutdown_rx) = mpsc::channel::<()>(4);
     let dbus_machine = machine.clone();
+    let ended = CancellationToken::new();
+    let dbus_ended = ended.clone();
     let dbus_handle = tokio::spawn(async move {
-      if let Err(err) = crate::dbus::run(dbus_machine, session, shutdown_tx.clone()).await {
+      if let Err(err) = crate::dbus::run(dbus_machine, session, dbus_ended, shutdown_tx.clone()).await {
         warn!("D-Bus service error: {err:#}");
       }
       let _ = shutdown_tx.send(()).await;
@@ -241,6 +251,10 @@ impl Cli {
 
     machine.shutdown().await;
     dbus_handle.abort();
+    // Until the bus name is free. The kernel can hold the process for longer,
+    // and with it the connection to the bus (design 5.5).
+    ended.cancel();
+    let _ = time::timeout(NAME_LIMIT, async { while shutdown_rx.recv().await.is_some() {} }).await;
     Ok(())
   }
 }

@@ -1,4 +1,4 @@
-//! The end of the attempt: a cancel, the logout and the disconnect script
+//! The end of the attempt: a cancel, the disconnect script and the logout
 //! (design §3.14).
 
 use super::{
@@ -8,6 +8,7 @@ use super::{
   io::{Action, End},
 };
 use crate::{Failure, Line, codec::xml, form};
+use tunnel_types::ConnectEnd;
 
 pub(super) struct Quit {
   /// None for a cancel.
@@ -41,9 +42,9 @@ impl Core {
     }
   }
 
-  /// Ends a session whose setup succeeded: the tunnel closes, then the
-  /// logout goes out on a connection of its own, to end the session on the
-  /// gateway too.
+  /// Ends a session whose setup succeeded: the tunnel closes and the device
+  /// goes down. Beside that the logout goes out on a connection of its own, to
+  /// end the session on the gateway too: the machine does not wait for it.
   pub(super) fn quit(&mut self, reason: &str, failure: Option<Failure>) {
     if matches!(self.phase, Phase::Quitting(_) | Phase::Ended) {
       return;
@@ -60,6 +61,7 @@ impl Core {
       failure,
       logging_out: true,
     });
+    self.go_on_quitting();
     let body = form::logout(&self.config.cookie);
     let limit = self.config.limits.logout;
     let (logout, mut cx) = self.logout();
@@ -85,19 +87,35 @@ impl Core {
     self.go_on_quitting();
   }
 
-  /// After the logout and the script that ran: the disconnect script, then
-  /// the end.
+  /// After the script that ran the disconnect script, and after that and the
+  /// logout the end.
   pub(super) fn go_on_quitting(&mut self) {
-    if !matches!(&self.phase, Phase::Quitting(quit) if !quit.logging_out) || self.take_down() {
+    if !matches!(self.phase, Phase::Quitting(_)) || self.take_down() {
       return;
     }
-    if let Phase::Quitting(quit) = &mut self.phase {
+    if let Phase::Quitting(quit) = &mut self.phase
+      && !quit.logging_out
+    {
       let failure = quit.failure.take();
       self.end(End {
         failure,
         ..End::default()
       });
     }
+  }
+
+  /// How the attempt ends, if no cancel comes before that.
+  pub(super) fn ends_as(&self) -> ConnectEnd {
+    let failure = match &self.phase {
+      Phase::Quitting(quit) => quit.failure.clone(),
+      _ => None,
+    };
+    let end = End {
+      failure,
+      cancelled: self.cancelled,
+      ..End::default()
+    };
+    end.connect_end()
   }
 
   /// The last action.

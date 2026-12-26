@@ -369,9 +369,9 @@ fn a_vanished_token_ends_the_reconnects_at_once() {
   let conn = rig.connect(FIRST);
   rig.input(Input::TcpConnected { conn });
   rig.fail(conn, ConnError::TokenGone);
+  rig.runs(ScriptReason::Disconnect);
   let logout = rig.connect(FIRST);
   rig.fail(logout, ConnError::TokenGone);
-  rig.runs(ScriptReason::Disconnect);
   assert_eq!(rig.elapsed(), 0.0);
   assert_eq!(rig.ended().connect_end(), ConnectEnd::Exited(-19));
 }
@@ -386,9 +386,9 @@ fn a_refused_pin_ends_the_reconnects_at_once() {
   rig.fail(conn, refused());
   assert!(rig.logged("Reconnect failed"));
   assert_eq!(rig.last_error(), Some("SSL connection failure: Incorrect PIN"));
+  rig.runs(ScriptReason::Disconnect);
   let logout = rig.connect(FIRST);
   rig.fail(logout, refused());
-  rig.runs(ScriptReason::Disconnect);
   assert_eq!(rig.elapsed(), 0.0);
   assert_eq!(rig.ended().connect_end(), ConnectEnd::Exited(-129));
 }

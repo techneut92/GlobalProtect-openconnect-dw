@@ -321,11 +321,11 @@ fn a_handshake_has_the_time_of_its_exchange() {
   let (mut rig, conn) = Rig::up(through_a_proxy());
   rig.input(Input::Cancel);
   rig.closes(conn);
+  rig.runs(ScriptReason::Disconnect);
   let logout = rig.connect(FIRST);
   rig.input(Input::TcpConnected { conn: logout });
   rig.secs(5);
   rig.closes(logout);
-  rig.runs(ScriptReason::Disconnect);
   assert!(rig.logged(&line(5)) && rig.logged("Logout failed."));
   assert_eq!(rig.ended().connect_end(), ConnectEnd::Cancelled);
 }

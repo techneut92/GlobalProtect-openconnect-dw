@@ -1,8 +1,11 @@
 //! The contract of a tunnel towards its owner.
 
-#[cfg(unix)]
-use std::fs;
 use std::time::{Duration, Instant};
+#[cfg(unix)]
+use std::{
+  fs,
+  sync::{Arc, Mutex},
+};
 
 use gp_testgw::{
   Answer, At, ConfigTemplate, Conns, Fault, Gateway, RequestKind, Setup, Suite, certs::HOST, device::ping, icmp::Echo,
@@ -10,6 +13,8 @@ use gp_testgw::{
 use gpst::{ConnectEnd, RekeyPolicy, Transport, Tunnel};
 use log::Level;
 
+#[cfg(unix)]
+use crate::support::Script;
 use crate::support::{LONG, Run, Seen, client, idle_wrapper, limits};
 
 fn setup(suite: Option<Suite>) -> Setup {
@@ -155,6 +160,33 @@ fn a_stop_or_a_pause_reaches_every_wait_of_the_first_setup() {
       assert_eq!(ended.tunnel.statistics(), None);
     }
   }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_stop_lets_go_of_the_device_while_the_logout_goes_on() {
+  const LOGOUT: Duration = Duration::from_secs(2);
+  let script = Script::new("echo $reason >>$DIR/reasons");
+  let gateway = Gateway::start(Setup::tls_only().fault(Fault::silent_at(RequestKind::Logout)));
+  let run = Run::start(&gateway, |spec, hooks| {
+    script.beside(&mut spec.network);
+    hooks.limits = limits(|limits| limits.logout = LOGOUT);
+  });
+  run.up();
+  let gone = Arc::new(Mutex::new(None));
+  let told = Arc::clone(&gone);
+  run
+    .tunnel
+    .set_on_device_gone(move |end| *told.lock().unwrap() = Some((end, Instant::now())));
+  let start = Instant::now();
+  run.tunnel.disconnect();
+  let ended = run.ended();
+  let (end, at) = gone.lock().unwrap().expect("nobody told");
+  assert_eq!((end, ended.end), (ConnectEnd::Cancelled, ConnectEnd::Cancelled));
+  assert_eq!(script.read("reasons").lines().last(), Some("disconnect"));
+  assert!(start.elapsed() >= LOGOUT, "the logout ended early");
+  assert!(at - start < LOGOUT / 2, "the device waited for the logout");
+  assert_eq!(gateway.records().count(RequestKind::Logout), 1);
 }
 
 #[test]

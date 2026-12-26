@@ -1,13 +1,11 @@
 //! The handshake with a proxy, between TCP and TLS (design §3.19).
 
-use std::net::SocketAddr;
-
 use gpst_core::codec::proxy::{Handshake, Refusal, Step, no_connection};
 use log::debug;
 use tokio::net::TcpStream;
 use tunnel_types::Proxy;
 
-use crate::conn::{connect, read, tcp_error, write_all};
+use crate::conn::{Way, connect, read, tcp_error, write_all};
 
 /// What a proxy is asked for.
 pub struct Request<'a> {
@@ -18,14 +16,10 @@ pub struct Request<'a> {
   pub user_agent: &'a str,
 }
 
-/// Has the proxy, which took `stream` at `addr`, connect to the gateway. The
+/// Has the proxy, which took `stream` on this `way`, connect to the gateway. The
 /// connection that leads there, which can be another one, and what came on it
 /// behind the proxy's answer.
-pub async fn open(
-  mut stream: TcpStream,
-  addr: SocketAddr,
-  request: Request<'_>,
-) -> Result<(TcpStream, Vec<u8>), Refusal> {
+pub async fn open(mut stream: TcpStream, way: Way, request: Request<'_>) -> Result<(TcpStream, Vec<u8>), Refusal> {
   let Request {
     proxy,
     host,
@@ -55,7 +49,7 @@ pub async fn open(
       Step::Again => {
         drop(stream);
         debug!(target: "gpst", "Reconnecting to the proxy {}", proxy.address());
-        stream = connect(addr).await.map_err(|error| no_connection(tcp_error(&error)))?;
+        stream = connect(way).await.map_err(|error| no_connection(tcp_error(&error)))?;
         handshake.connected()
       }
       Step::Open(early) => return Ok((stream, early)),

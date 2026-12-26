@@ -169,6 +169,28 @@
 
 ### Fixed
 
+- **On Linux a program no longer hangs when the VPN goes on or off.** One that
+  still had a connection open waited for about ten seconds before its network
+  worked again, though every new connection worked at once. Now such a
+  connection ends at once, and the program can connect again. (#124)
+  - When the VPN goes on, this holds for the connections from before it that
+    would now go through the VPN. Those that stay outside the VPN go on.
+  - When the VPN goes off, it holds for the connections that went through it, as
+    on Windows. It does so for every end of a tunnel, by you, by the gateway or
+    by an error, in the service and in `gpclient connect`. While the service
+    reconnects the connections stay, and they go on if the VPN comes back with
+    the same address. Those of other networks and other VPNs are left alone.
+- **A VPN to a gateway far away, with a ping of a second or more.** A disconnect
+  now gives the network back at once. It used to wait until the gateway had
+  answered the logout: three to four seconds in which nothing worked, and five
+  when the gateway did not answer. The logout now goes on beside it, and until it
+  is done GP Client says that it disconnects, or after a failure that it connects
+  again. ESP, the fast way over UDP, now comes up as well when the check of the
+  computer (HIP) takes long. It used to give up before the gateway could answer,
+  and then the tunnel stayed on HTTPS until the next reconnect. On a line that
+  loses packets a tunnel no longer counts as dead by mistake, near or far. And
+  after a failure the service finds a gateway again that needs two seconds to
+  answer. (#126)
 - **A call to the service while it starts always gets an answer.** gpservice took
   its name on D-Bus just before it listened for calls. A call that came in
   between was lost, and the program that made it waited in vain. This was rare,

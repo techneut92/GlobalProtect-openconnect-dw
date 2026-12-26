@@ -150,7 +150,7 @@ impl Probe {
 }
 
 /// `sum` plus the 16-bit big-endian words of `data`, an even number of bytes.
-fn sum(sum: u32, data: &[u8]) -> u32 {
+pub(crate) fn sum(sum: u32, data: &[u8]) -> u32 {
   let (words, _) = data.as_chunks::<2>();
   words
     .iter()
@@ -158,14 +158,14 @@ fn sum(sum: u32, data: &[u8]) -> u32 {
 }
 
 /// The internet checksum of `data` on top of `start`.
-fn checksum(start: u32, data: &[u8]) -> u16 {
+pub(crate) fn checksum(start: u32, data: &[u8]) -> u16 {
   let sum = sum(start, data);
   let sum = (sum >> 16).wrapping_add(sum & 0xffff);
   let sum = sum.wrapping_add(sum >> 16);
   !(sum as u16)
 }
 
-fn put(packet: &mut [u8], at: usize, value: u16) {
+pub(crate) fn put(packet: &mut [u8], at: usize, value: u16) {
   if let Some(field) = packet.get_mut(at..at.saturating_add(2)) {
     field.copy_from_slice(&value.to_be_bytes());
   }

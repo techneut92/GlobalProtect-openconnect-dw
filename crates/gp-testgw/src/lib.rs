@@ -9,6 +9,7 @@ pub mod esp;
 pub mod frame;
 pub mod http;
 pub mod icmp;
+mod ip;
 pub mod matrix;
 pub mod measures;
 pub mod model;
@@ -19,6 +20,7 @@ pub mod rng;
 pub mod scenario;
 pub mod shell;
 mod sign_in;
+mod tcp;
 mod timed;
 
 pub use certs::{CertKind, Certificates};

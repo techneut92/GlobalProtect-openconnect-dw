@@ -18,6 +18,7 @@ use futures::StreamExt;
 use gp_protocol::{ServiceState, VpnState};
 use log::{info, warn};
 use tokio::sync::{Notify, broadcast, mpsc};
+use tokio_util::sync::CancellationToken;
 use tunnel_types::settings_file::Anchor;
 use zbus::message::Header;
 use zbus::names::BusName;
@@ -307,8 +308,13 @@ fn v5_json(state: &ServiceState) -> String {
 
 /// Serve both interfaces on the bus under [`BUS_NAME`], send the state to
 /// the owner's callers on every change, end the attempt of a controller
-/// that leaves the bus, and exit once idle. Runs until it closes.
-pub(crate) async fn run(machine: Machine, session: bool, shutdown: mpsc::Sender<()>) -> anyhow::Result<()> {
+/// that leaves the bus, and exit once idle or `ended`. Runs until it closes.
+pub(crate) async fn run(
+  machine: Machine,
+  session: bool,
+  ended: CancellationToken,
+  shutdown: mpsc::Sender<()>,
+) -> anyhow::Result<()> {
   let (bus, gate) = if session {
     (zbus::connection::Builder::session(), Gate::Session)
   } else {
@@ -321,7 +327,7 @@ pub(crate) async fn run(machine: Machine, session: bool, shutdown: mpsc::Sender<
     if session { "session" } else { "system" }
   );
   tokio::spawn(watch_controller(conn.clone(), Arc::clone(&core)));
-  tokio::spawn(exit_when_idle(conn.clone(), Arc::clone(&core), shutdown));
+  tokio::spawn(exit_when_idle(conn.clone(), Arc::clone(&core), ended, shutdown));
   broadcast(&conn, &core).await
 }
 
@@ -389,10 +395,10 @@ async fn broadcast(conn: &zbus::Connection, core: &Core) -> anyhow::Result<()> {
   Ok(())
 }
 
-/// Close the service once it is [`idle`], or once `StopIfIdle` closed it,
-/// and exit. The bus name goes first, so a call from then on starts a new
-/// instance (the installed binary) instead of reaching this one.
-async fn exit_when_idle(conn: zbus::Connection, core: Arc<Core>, shutdown: mpsc::Sender<()>) {
+/// Close the service once it is [`idle`], once `StopIfIdle` closed it, or once
+/// `ended`, and exit. The bus name goes first, so a call from then on starts a
+/// new instance (the installed binary) instead of reaching this one.
+async fn exit_when_idle(conn: zbus::Connection, core: Arc<Core>, ended: CancellationToken, shutdown: mpsc::Sender<()>) {
   let is_idle = |calls: &Calls| {
     let controlled = core.api.clients().watched.is_some();
     idle(
@@ -405,6 +411,7 @@ async fn exit_when_idle(conn: zbus::Connection, core: Arc<Core>, shutdown: mpsc:
   loop {
     tokio::select! {
       () = core.activity.closed.notified() => break,
+      () = ended.cancelled() => break,
       () = tokio::time::sleep(IDLE_CHECK) => {
         if core.activity.close_if(is_idle) {
           info!("Idle for {IDLE_EXIT:?}; shutting the service down");

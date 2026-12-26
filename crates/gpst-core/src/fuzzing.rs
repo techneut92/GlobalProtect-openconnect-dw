@@ -1084,8 +1084,8 @@ mod tests {
   }
 
   /// How many inputs of the corpus reach each phase.
-  fn reached(proxied: bool) -> [usize; 19] {
-    let mut reached = [0; 19];
+  fn reached(proxied: bool) -> [usize; 20] {
+    let mut reached = [0; 20];
     for input in corpus("core_inputs") {
       let run = core_inputs::run(&input, proxied);
       let flags = [
@@ -1108,6 +1108,7 @@ mod tests {
         run.nlb_failed,
         run.nlb_line,
         run.rekeyed_after_loss,
+        run.ended_earlier,
       ];
       for (count, flag) in reached.iter_mut().zip(flags) {
         *count += usize::from(flag);

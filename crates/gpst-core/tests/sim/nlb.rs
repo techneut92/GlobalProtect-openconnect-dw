@@ -45,15 +45,14 @@ fn lines_with_addresses(run: &Run) -> usize {
   run.records.connections.iter().filter(|conn| conn.nlb_line).count()
 }
 
-/// No request was answered: TLS 5 s after the configuration.
+/// No request was answered: TLS 5 s after the first one.
 #[track_caller]
 fn unanswered(run: &Run) {
   running_after(run, &[Negotiating, Tls], secs(5));
   asks(run, &[false; 3]);
   assert_eq!(run.once(UNANSWERED), run.asked_nlb()[2] + secs(1), "{run}");
-  let attempt = run.once("ESP magic selected from gw-address");
   let reason = run.once("NLB tunnel control did not complete after 3 request(s)");
-  assert_eq!(reason, attempt + secs(5), "{run}");
+  assert_eq!(reason, run.asked_nlb()[0] + secs(5), "{run}");
   assert_eq!(run.once(FALLBACK), reason, "{run}");
   assert_eq!(run.measures.requests_per_connection[0], SETUP_REQUESTS, "{run}");
   let get = &run.records.connections[0].requests[2].http.target;

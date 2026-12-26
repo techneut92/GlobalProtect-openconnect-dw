@@ -426,6 +426,15 @@ pub fn apply(
   })
 }
 
+/// Whether nothing but a network can have given `address` to an interface.
+pub fn can_be_a_tunnels(address: &IpAddr) -> bool {
+  let local = match address {
+    IpAddr::V4(address) => address.is_link_local() || address.is_broadcast(),
+    IpAddr::V6(address) => address.is_unicast_link_local(),
+  };
+  !(local || address.is_unspecified() || address.is_loopback() || address.is_multicast())
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
@@ -1037,6 +1046,33 @@ mod tests {
       let applied = applied.unwrap();
       assert!(!applied.nlb);
       assert!(applied.esp.is_some(), "the next configuration has none of them");
+    }
+  }
+
+  #[test]
+  fn only_an_address_that_a_network_gave_counts() {
+    for (address, expected) in [
+      ("10.0.0.2", true),
+      ("198.51.100.7", true),
+      ("fd00::2", true),
+      ("2001:db8::2", true),
+      ("0.0.0.0", false),
+      ("127.0.0.1", false),
+      ("127.8.0.1", false),
+      ("169.254.0.2", false),
+      ("224.0.0.1", false),
+      ("255.255.255.255", false),
+      ("::", false),
+      ("::1", false),
+      ("fe80::2", false),
+      ("ff02::1", false),
+    ] {
+      let address = address.parse().unwrap();
+      assert_eq!(can_be_a_tunnels(&address), expected, "{address}");
+      if let IpAddr::V4(address) = address {
+        let mapped = IpAddr::V6(address.to_ipv6_mapped()).to_canonical();
+        assert_eq!(can_be_a_tunnels(&mapped), expected, "{mapped}");
+      }
     }
   }
 }
