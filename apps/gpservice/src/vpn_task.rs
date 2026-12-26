@@ -251,6 +251,9 @@ pub(crate) trait Link: Send + Sync {
   fn disconnect(&self);
   fn pause(&self);
   fn configuration(&self) -> Option<Configuration>;
+  /// The addresses that its interface has, or had when it has ended.
+  #[cfg(unix)]
+  fn addresses(&self) -> Vec<IpAddr>;
   fn transport(&self) -> Option<Transport>;
   fn statistics(&self) -> Option<Statistics>;
   fn last_error_line(&self) -> Option<String>;
@@ -295,6 +298,10 @@ pub(crate) trait Host: Send + Sync {
   fn refusal(&self) -> Option<String>;
   /// Drops the DNS settings that `interface` got for the tunnel.
   fn revert_dns(&self, interface: &str);
+  /// Closes what programs still have from `addresses` of a tunnel, which are
+  /// gone. Windows does that itself.
+  #[cfg(unix)]
+  fn close_connections(&self, addresses: &[IpAddr]);
   fn token_present(&self, uri: &str) -> bool;
   #[cfg(windows)]
   fn card_present(&self, card: &CardIdentity) -> bool {
@@ -363,6 +370,11 @@ impl Host for System {
   #[cfg(windows)]
   fn revert_dns(&self, _interface: &str) {
     self.network.revert_dns();
+  }
+
+  #[cfg(unix)]
+  fn close_connections(&self, addresses: &[IpAddr]) {
+    gpst::close_connections(addresses);
   }
 
   fn token_present(&self, uri: &str) -> bool {
@@ -561,6 +573,8 @@ impl VpnTunnel {
       tunnel: Mutex::new(None),
       #[cfg(unix)]
       route: Mutex::new(None),
+      #[cfg(unix)]
+      addresses: Mutex::default(),
       ended: watch::channel(false).0,
     });
     self.hub.running.fetch_add(1, Ordering::SeqCst);
@@ -695,6 +709,11 @@ struct Run {
   tunnel: Mutex<Option<TunnelConfiguration>>,
   #[cfg(unix)]
   route: Mutex<Option<GatewayRoute>>,
+  /// Those that programs can have connections from: of the connection that is
+  /// up, or of the one before it while a reconnect builds the next, which can
+  /// have the same.
+  #[cfg(unix)]
+  addresses: Mutex<Vec<IpAddr>>,
   ended: watch::Sender<bool>,
 }
 
@@ -750,6 +769,33 @@ impl Run {
     }
   }
 
+  /// Notes the addresses of `link`, which is up, and closes the connections
+  /// from those that the tunnel had before and has no more. A `link` that
+  /// tells no address changes nothing.
+  #[cfg(unix)]
+  fn has_addresses(&self, link: &dyn Link) {
+    let addresses = link.addresses();
+    if addresses.is_empty() {
+      return;
+    }
+    let mut gone = std::mem::replace(&mut *locked(&self.addresses), addresses.clone());
+    gone.retain(|address| !addresses.contains(address));
+    if !gone.is_empty() {
+      self.host.close_connections(&gone);
+    }
+  }
+
+  /// Notes the addresses of `link`, which has ended, up or not.
+  #[cfg(unix)]
+  fn had_addresses(&self, link: &dyn Link) {
+    let mut addresses = locked(&self.addresses);
+    for address in link.addresses() {
+      if !addresses.contains(&address) {
+        addresses.push(address);
+      }
+    }
+  }
+
   fn connected(&self, link: &dyn Link, info: VpnSessionInfo) {
     if self.stopping() {
       return;
@@ -788,6 +834,8 @@ impl Run {
       advised_engine: self.advised_engine,
       session,
     })));
+    #[cfg(unix)]
+    self.has_addresses(link);
   }
 
   fn reconnected(&self, link: &dyn Link) {
@@ -820,6 +868,8 @@ impl Run {
       advised_engine: self.advised_engine,
       session: None,
     })));
+    #[cfg(unix)]
+    self.has_addresses(link);
   }
 
   /// Shows `Reconnecting`, pins the gateway route again once the network is
@@ -920,9 +970,10 @@ impl TunnelRun for Run {
   }
 }
 
-/// The thread of one tunnel. Dropping it ends the tunnel: its DNS settings
-/// go, then the next tunnel may run its engine, and this one no longer
-/// counts as running. That also happens when its thread never started.
+/// The thread of one tunnel. Dropping it ends the tunnel: its DNS settings go
+/// and the attempt hears of the end, then what programs still have over it is
+/// closed, the next tunnel may run its engine, and this one no longer counts as
+/// running. That also happens when its thread never started.
 struct Worker {
   run: Arc<Run>,
   hub: Arc<Hub>,
@@ -946,19 +997,27 @@ impl Drop for Worker {
       run.host.revert_dns(&interface);
     }
     {
-      let mut line = self.hub.line();
-      if *line == Some(run.id) {
-        *line = None;
-      }
-    }
-    {
       let mut current = self.hub.current();
       if current.as_ref().is_some_and(|current| Arc::ptr_eq(current, run)) {
         *current = None;
       }
     }
-    self.hub.running.fetch_sub(1, Ordering::SeqCst);
     run.ended.send_replace(true);
+    // The next tunnel can get the same address, so before its turn.
+    #[cfg(unix)]
+    {
+      let addresses = std::mem::take(&mut *locked(&run.addresses));
+      if !addresses.is_empty() {
+        run.host.close_connections(&addresses);
+      }
+    }
+    {
+      let mut line = self.hub.line();
+      if *line == Some(run.id) {
+        *line = None;
+      }
+    }
+    self.hub.running.fetch_sub(1, Ordering::SeqCst);
     info!("Attempt {}: the tunnel thread ended", run.attempt);
   }
 }
@@ -972,6 +1031,8 @@ impl Worker {
     let mut link = first;
     loop {
       let end = self.connect(&link);
+      #[cfg(unix)]
+      run.had_addresses(&*link);
       // Kept from here on, also when the tunnel ended as asked: the logout asks.
       let refused_pin = self.spec.refused_pin.get();
       run.up.store(false, Ordering::SeqCst);
@@ -1487,6 +1548,12 @@ pub(crate) mod fake_engine {
       locked(&self.configuration).clone()
     }
 
+    #[cfg(unix)]
+    fn addresses(&self) -> Vec<IpAddr> {
+      let configuration = self.configuration();
+      configuration.map_or_else(Vec::new, |configuration| configuration.addresses())
+    }
+
     fn transport(&self) -> Option<Transport> {
       *locked(&self.transport)
     }
@@ -1565,6 +1632,9 @@ pub(crate) mod fake_engine {
     pub(crate) pinned: AtomicBool,
     /// Waits block until this is cleared or the tunnel stops.
     pub(crate) hold: AtomicBool,
+    /// Closing connections takes until this is cleared.
+    #[cfg(unix)]
+    pub(crate) closing: AtomicBool,
     pub(crate) log: Mutex<Vec<String>>,
     pub(crate) settings: Mutex<EngineSettings>,
   }
@@ -1577,6 +1647,8 @@ pub(crate) mod fake_engine {
         token: AtomicBool::new(true),
         pinned: AtomicBool::new(true),
         hold: AtomicBool::new(false),
+        #[cfg(unix)]
+        closing: AtomicBool::new(false),
         log: Mutex::default(),
         settings: Mutex::default(),
       }
@@ -1645,6 +1717,15 @@ pub(crate) mod fake_engine {
 
     fn revert_dns(&self, interface: &str) {
       self.note(format!("revert {interface}"));
+    }
+
+    #[cfg(unix)]
+    fn close_connections(&self, addresses: &[IpAddr]) {
+      let addresses: Vec<String> = addresses.iter().map(IpAddr::to_string).collect();
+      self.note(format!("close {}", addresses.join(" ")));
+      while self.closing.load(Ordering::SeqCst) {
+        thread::sleep(Duration::from_millis(1));
+      }
     }
 
     fn token_present(&self, uri: &str) -> bool {
@@ -2258,6 +2339,138 @@ mod tests {
     });
   }
 
+  /// What the host notes when connections from both addresses of
+  /// [`configuration`] are closed.
+  #[cfg(unix)]
+  const CLOSED: &str = "close 10.0.0.2 fd00::2";
+
+  /// Every closing that the host noted.
+  #[cfg(unix)]
+  fn closings(host: &FakeHost) -> Vec<String> {
+    let log = host.log().into_iter();
+    log.filter(|entry| entry.starts_with("close")).collect()
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn every_end_of_a_tunnel_closes_the_connections_from_its_addresses_once() {
+    const IO: ConnectEnd = ConnectEnd::Exited(-libc::EIO);
+    /// How the tunnel ends, with what the host says and the ends of its links.
+    type End = (&'static str, fn(&FakeHost), &'static [ConnectEnd]);
+    let ends: [End; 5] = [
+      ("the user", |_| (), &[]),
+      ("the gateway", |_| (), &[ConnectEnd::Exited(-libc::EPERM)]),
+      ("the card", |host| host.token.store(false, Ordering::SeqCst), &[IO]),
+      (
+        "the network",
+        |host| host.reachable.store(false, Ordering::SeqCst),
+        &[IO],
+      ),
+      ("a second link", |_| (), &[IO, ConnectEnd::Exited(-libc::EPERM)]),
+    ];
+    for (what, prepare, links) in ends {
+      runtime().block_on(async {
+        let rig = rig();
+        rig.up().await;
+        prepare(&rig.host);
+        for (index, end) in links.iter().enumerate() {
+          assert!(closings(&rig.host).is_empty(), "{what}: a tunnel can still follow");
+          rig.engine.link(index).await.act(Act::End(*end));
+        }
+        if links.is_empty() {
+          rig.machine.disconnect(DisconnectReason::User).await;
+        }
+        rig.disconnected().await;
+        until("the tunnel thread still runs", || !rig.machine.busy()).await;
+        assert_eq!(closings(&rig.host), [CLOSED], "{what}");
+      });
+    }
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn a_reconnect_closes_only_connections_from_an_address_that_is_gone() {
+    let with = |ipv4: Option<&str>, ipv6: Option<&str>| {
+      let address = |address: Option<&str>, prefix_length| {
+        address.map(|address| InterfaceAddress {
+          address: address.to_string(),
+          prefix_length,
+        })
+      };
+      Configuration {
+        ipv4: address(ipv4, 32),
+        ipv6: address(ipv6, 64),
+        ..configuration("tun0")
+      }
+    };
+    let (own, own6) = (Some("10.0.0.2"), Some("fd00::2"));
+    for (next, closed, at_the_end) in [
+      (Some(with(own, own6)), None, CLOSED),
+      // Nothing says that the tunnel has other ones.
+      (None, None, CLOSED),
+      (Some(with(None, None)), None, CLOSED),
+      (Some(with(Some("(null)"), None)), None, CLOSED),
+      (
+        Some(with(Some("10.0.0.3"), own6)),
+        Some("close 10.0.0.2"),
+        "close 10.0.0.3 fd00::2",
+      ),
+      (Some(with(own, None)), Some("close fd00::2"), "close 10.0.0.2"),
+      (Some(with(Some("10.0.0.3"), None)), Some(CLOSED), "close 10.0.0.3"),
+    ] {
+      for in_place in [true, false] {
+        runtime().block_on(async {
+          let rig = rig();
+          let link = rig.up().await;
+          let shown = || {
+            rig
+              .history()
+              .iter()
+              .filter(|state| fake::kind(&state.state) == "connected")
+              .count()
+          };
+          if in_place {
+            rig.resumer.resume().await;
+            rig.reaches("reconnecting").await;
+            (*locked(&link.configuration)).clone_from(&next);
+            link.act(Act::Reconnected);
+          } else {
+            link.act(Act::End(ConnectEnd::Exited(-libc::EIO)));
+            let link = rig.engine.link(1).await;
+            (*locked(&link.configuration)).clone_from(&next);
+            link.act(Act::Up(session_from_engine("tun0")));
+          }
+          until("the tunnel did not come back", || shown() == 2).await;
+          rig.end().await;
+          let expected: Vec<&str> = closed.into_iter().chain([at_the_end]).collect();
+          assert_eq!(closings(&rig.host), expected, "in place: {in_place}, {next:?}");
+        });
+      }
+    }
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn closing_connections_holds_up_no_state_and_ends_before_the_service() {
+    runtime().block_on(async {
+      let rig = rig();
+      rig.up().await;
+      rig.host.closing.store(true, Ordering::SeqCst);
+      rig.machine.disconnect(DisconnectReason::User).await;
+      assert_eq!(rig.disconnected().await, DisconnectReason::User);
+      until("nothing was closed", || rig.host.noted(CLOSED) == 1).await;
+      let host = Arc::clone(&rig.host);
+      let ends = async {
+        assert!(rig.machine.busy());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        host.closing.store(false, Ordering::SeqCst);
+      };
+      let ((), ()) = tokio::join!(rig.machine.shutdown(), ends);
+      assert!(!rig.host.closing.load(Ordering::SeqCst), "the service did not wait");
+      assert!(!rig.machine.busy());
+    });
+  }
+
   #[test]
   fn statistics_are_the_engines_counters() {
     runtime().block_on(async {
@@ -2429,7 +2642,7 @@ mod tests {
       .await;
       assert_eq!(host.noted("revert tun0"), 2, "{:?}", host.log());
       next.stop().await;
-      assert!(!busy(&tunnel));
+      until("the next tunnel still runs", || !busy(&tunnel)).await;
     });
   }
 

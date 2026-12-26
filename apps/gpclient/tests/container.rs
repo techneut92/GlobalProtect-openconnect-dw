@@ -1,14 +1,16 @@
 //! `gpclient connect` with a real tunnel interface, against gp-testgw.
 //!
-//! That test makes an interface, an address and a route, so it runs in a
-//! network namespace of its own and nowhere else: [`refusal`] sees to it. It
-//! needs root there. CI starts it so (`.github/workflows/build.yaml`).
+//! These tests make an interface, addresses and routes and end connections, so
+//! each runs in a network namespace of its own and nowhere else: [`refusal`]
+//! sees to it. They need root there. CI starts them so
+//! (`.github/workflows/build.yaml`).
 #![cfg(target_os = "linux")]
 
 use std::{
   env,
   fs::{self, File},
-  io::Write,
+  io::{self, ErrorKind, Read, Write},
+  net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket},
   os::unix::{fs::PermissionsExt, process::CommandExt},
   path::{Path, PathBuf},
   process::{Child, Command, Stdio},
@@ -16,11 +18,12 @@ use std::{
   time::{Duration, Instant},
 };
 
-use gp_testgw::{Gateway, RequestKind, Setup};
+use gp_testgw::{ConfigTemplate, Gateway, RequestKind, Setup};
 use tempfile::TempDir;
 
 const VARIABLE: &str = "GPCLIENT_CONTAINER_TEST";
-const TEST: &str = "connect_over_a_tunnel_interface";
+const CONNECT: &str = "connect_over_a_tunnel_interface";
+const CONNECTIONS: &str = "connections_over_a_tunnel_end_with_it";
 const INTERFACE: &str = "gptest0";
 const LOCK_FILE: &str = "/var/run/gpclient.lock";
 const LONG: Duration = Duration::from_secs(60);
@@ -34,6 +37,10 @@ if [ "$reason" = connect ]; then
   ip link set dev "$TUNDEV" up mtu "$INTERNAL_IP4_MTU"
   ip addr add "$INTERNAL_IP4_ADDRESS/32" dev "$TUNDEV"
   ip route add 10.99.0.0/16 dev "$TUNDEV"
+  if [ -n "$INTERNAL_IP6_ADDRESS" ]; then
+    ip addr add "$INTERNAL_IP6_ADDRESS/128" dev "$TUNDEV"
+    ip route add fd00:98::/32 dev "$TUNDEV"
+  fi
 fi
 if [ "$reason" = disconnect ]; then
   : > "${0%/*}/disconnecting"
@@ -48,18 +55,19 @@ fn interfaces(text: &str) -> impl Iterator<Item = &str> {
   names.map(|(name, _)| name.trim())
 }
 
-/// Why the test must not run here. `asked` is the value of [`VARIABLE`],
+/// Why `test` must not run here. `asked` is the value of [`VARIABLE`],
 /// `own` and `first` are the network namespaces of this process and of the
 /// first one of the machine, and `routes` and `devices` are
 /// `/proc/self/net/route` and `/proc/self/net/dev`.
 fn refusal(
+  test: &str,
   asked: Option<&str>,
   own: Option<&Path>,
   first: Option<&Path>,
   routes: Option<&str>,
   devices: Option<&str>,
 ) -> Option<&'static str> {
-  if asked != Some(TEST) {
+  if asked != Some(test) {
     return Some("nobody asked for it by its name");
   }
   match (own, first) {
@@ -92,24 +100,29 @@ fn the_test_runs_only_when_asked_and_in_a_network_of_its_own() {
   let (none, lo, more) = (Some(devices), Some(lo.as_str()), Some(more.as_str()));
   // A new network has no text at all, and once it had a route the header.
   for routes in ["", header] {
-    assert_eq!(refusal(Some(TEST), own, first, Some(routes), lo), None, "{routes:?}");
+    assert_eq!(
+      refusal(CONNECT, Some(CONNECT), own, first, Some(routes), lo),
+      None,
+      "{routes:?}"
+    );
   }
   let header = Some(header);
   for (asked, own, first, routes, devices) in [
     (None, own, first, header, lo),
     (Some("1"), own, first, header, lo),
-    (Some(TEST), first, first, header, lo),
-    (Some(TEST), None, first, header, lo),
-    (Some(TEST), own, None, header, lo),
-    (Some(TEST), own, first, used, lo),
-    (Some(TEST), own, first, None, lo),
-    (Some(TEST), own, first, header, more),
-    (Some(TEST), own, first, Some(""), more),
-    (Some(TEST), own, first, header, none),
-    (Some(TEST), own, first, header, Some("")),
-    (Some(TEST), own, first, header, None),
+    (Some(CONNECTIONS), own, first, header, lo),
+    (Some(CONNECT), first, first, header, lo),
+    (Some(CONNECT), None, first, header, lo),
+    (Some(CONNECT), own, None, header, lo),
+    (Some(CONNECT), own, first, used, lo),
+    (Some(CONNECT), own, first, None, lo),
+    (Some(CONNECT), own, first, header, more),
+    (Some(CONNECT), own, first, Some(""), more),
+    (Some(CONNECT), own, first, header, none),
+    (Some(CONNECT), own, first, header, Some("")),
+    (Some(CONNECT), own, first, header, None),
   ] {
-    let refused = refusal(asked, own, first, routes, devices);
+    let refused = refusal(CONNECT, asked, own, first, routes, devices);
     assert!(refused.is_some(), "{asked:?} {own:?} {first:?} {routes:?} {devices:?}");
   }
   // The kernel's own text reads as the one above.
@@ -218,6 +231,14 @@ impl Client {
     assert_eq!(unsafe { libc::kill(-group, libc::SIGINT) }, 0);
   }
 
+  fn wait_until_up(&mut self) {
+    self.wait("the connect script", |client| {
+      let ended = client.child.try_wait().unwrap();
+      assert_eq!(ended, None, "{}", client.read("output"));
+      client.read("log").contains("connect\n").then_some(())
+    });
+  }
+
   fn wait<T>(&mut self, what: &str, mut found: impl FnMut(&mut Self) -> Option<T>) -> T {
     let deadline = Instant::now() + LONG;
     loop {
@@ -242,11 +263,11 @@ impl Drop for Client {
   }
 }
 
-#[test]
-#[ignore = "makes a tunnel interface: needs root and a network namespace of its own, as CI gives it"]
-fn connect_over_a_tunnel_interface() {
+/// Makes the loopback interface of a network that is there for `test` alone.
+fn take_the_network(test: &str) {
   let namespace = |process: &str| fs::read_link(PathBuf::from(format!("/proc/{process}/ns/net"))).ok();
   let refused = refusal(
+    test,
     env::var(VARIABLE).ok().as_deref(),
     namespace("self").as_deref(),
     namespace("1").as_deref(),
@@ -256,17 +277,18 @@ fn connect_over_a_tunnel_interface() {
   if let Some(why) = refused {
     panic!("This test does not run here: {why}");
   }
-
   run("ip", &["link", "set", "dev", "lo", "up"]);
+}
+
+#[test]
+#[ignore = "makes a tunnel interface: needs root and a network namespace of its own, as CI gives it"]
+fn connect_over_a_tunnel_interface() {
+  take_the_network(CONNECT);
   let without_a_tunnel = routes();
   let gateway = Gateway::start(Setup::default().sign_in());
   assert!(!has_interface());
   let mut client = Client::start(&gateway);
-  client.wait("the connect script", |client| {
-    let ended = client.child.try_wait().unwrap();
-    assert_eq!(ended, None, "{}", client.read("output"));
-    client.read("log").contains("connect\n").then_some(())
-  });
+  client.wait_until_up();
   let address = run("ip", &["-oneline", "-4", "address", "show", "dev", INTERFACE]);
   assert!(address.contains(" 10.0.0.2/32 "), "{address}");
 
@@ -297,4 +319,127 @@ fn connect_over_a_tunnel_interface() {
   assert!(!has_interface(), "the interface is still there");
   assert_eq!(routes(), without_a_tunnel, "a route is still there");
   assert!(!Path::new(LOCK_FILE).exists(), "the lock file is still there");
+}
+
+/// How long a program waits at most for the end of its connection.
+const SOON: Duration = Duration::from_secs(1);
+
+/// The other end of what is not in the tunnel: it sends back what it gets.
+fn echoes(address: &str) -> SocketAddr {
+  let listener = TcpListener::bind((address, 0)).unwrap();
+  let address = listener.local_addr().unwrap();
+  thread::spawn(move || {
+    for stream in listener.incoming() {
+      let mut stream = stream.unwrap();
+      let mut byte = [0];
+      while stream.read_exact(&mut byte).is_ok() {
+        stream.write_all(&byte).unwrap();
+      }
+    }
+  });
+  address
+}
+
+/// Whether what a program sends over `stream` comes back.
+fn works(stream: &mut TcpStream) -> bool {
+  let mut answer = [0];
+  stream
+    .write_all(b"a")
+    .and_then(|()| stream.read_exact(&mut answer))
+    .is_ok()
+}
+
+/// A connection that works, from `own` to `to`.
+fn connection(own: &str, to: SocketAddr) -> TcpStream {
+  let mut stream = TcpStream::connect(to).unwrap();
+  assert_eq!(stream.local_addr().unwrap().ip(), own.parse::<IpAddr>().unwrap());
+  stream.set_read_timeout(Some(SOON)).unwrap();
+  assert!(works(&mut stream), "{own} to {to}");
+  stream
+}
+
+/// The error that ended what `got` was read from, or None when it waited in
+/// vain.
+fn end(got: io::Result<usize>) -> Option<ErrorKind> {
+  let kind = got.expect_err("nobody sends anything").kind();
+  (!matches!(kind, ErrorKind::WouldBlock | ErrorKind::TimedOut)).then_some(kind)
+}
+
+/// Windows ends the connections of an address that goes away, and Linux leaves
+/// them to hang.
+#[test]
+#[ignore = "makes a tunnel interface: needs root and a network namespace of its own, as CI gives it"]
+fn connections_over_a_tunnel_end_with_it() {
+  const ADDRESS: &str = "10.0.0.2";
+  const ADDRESS6: &str = "fd00::2";
+  const OTHER: &str = "192.0.2.5";
+  take_the_network(CONNECTIONS);
+  run("ip", &["address", "add", &format!("{OTHER}/32"), "dev", "lo"]);
+  let setup = Setup {
+    config: ConfigTemplate::default().dual_stack(),
+    esp: None,
+    ..Setup::default()
+  };
+  let setup = setup.sign_in();
+  let host = |address: &str| SocketAddr::new(address.parse().unwrap(), 80);
+
+  // At the end of the second tunnel another interface has the IPv4 address.
+  for stays in [false, true] {
+    let gateway = Gateway::start(setup.clone());
+    let mut client = Client::start(&gateway);
+    client.wait_until_up();
+    let mut others = [
+      connection(OTHER, echoes(OTHER)),
+      connection("127.0.0.1", echoes("127.0.0.1")),
+    ];
+    let listening = TcpListener::bind((ADDRESS, 0)).unwrap();
+    let bound = [ADDRESS, ADDRESS6].map(|address| UdpSocket::bind((address, 0)).unwrap());
+    let mut sending = connection(ADDRESS, host("10.99.0.9"));
+    let mut waiting = connection(ADDRESS, host("10.99.0.9"));
+    let mut in_ipv6_socket = connection(&format!("::ffff:{ADDRESS}"), host("::ffff:10.99.0.9"));
+    let mut in_ipv6 = connection(ADDRESS6, host("fd00:98::9"));
+    let datagrams = UdpSocket::bind("[::]:0").unwrap();
+    datagrams.connect(host("fd00:98::9")).unwrap();
+    assert_eq!(
+      datagrams.local_addr().unwrap().ip(),
+      ADDRESS6.parse::<IpAddr>().unwrap()
+    );
+    datagrams.set_read_timeout(Some(SOON)).unwrap();
+    if stays {
+      run("ip", &["address", "add", &format!("{ADDRESS}/32"), "dev", "lo"]);
+    }
+
+    fs::remove_file(client.directory.path().join("hold")).unwrap();
+    client.interrupt();
+    let status = client.wait("the end", |client| client.child.try_wait().unwrap());
+    let output = client.read("output");
+    assert!(status.success() && !has_interface(), "{output}");
+
+    let aborted = Some(ErrorKind::ConnectionAborted);
+    let expected = if stays { None } else { aborted };
+    let sent = sending.write_all(b"b").and_then(|()| sending.read(&mut [0]));
+    assert_eq!(end(sent), expected, "{output}");
+    assert_eq!(end(waiting.read(&mut [0])), expected, "{output}");
+    assert_eq!(end(in_ipv6_socket.read(&mut [0])), expected, "{output}");
+    assert_eq!(end(in_ipv6.read(&mut [0])), aborted, "{output}");
+    assert_eq!(end(datagrams.recv(&mut [0])), aborted, "{output}");
+    let line = "Connections closed from an address that the tunnel no longer has: ";
+    let closed: Vec<&str> = output
+      .lines()
+      .filter_map(|text| Some(text.split_once(line)?.1))
+      .collect();
+    assert_eq!(closed, [if stays { "2" } else { "5" }], "{output}");
+
+    for stream in &mut others {
+      assert!(works(stream), "{stream:?}: {output}");
+    }
+    listening.set_nonblocking(true).unwrap();
+    let error = listening.accept().unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::WouldBlock, "it listens no more: {output}");
+    for socket in &bound {
+      socket.set_nonblocking(true).unwrap();
+      let error = socket.recv(&mut [0]).unwrap_err();
+      assert_eq!(error.kind(), ErrorKind::WouldBlock, "{socket:?}: {output}");
+    }
+  }
 }

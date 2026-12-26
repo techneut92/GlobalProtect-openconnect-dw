@@ -14,10 +14,13 @@ impl Tunnel {
   pub(crate) fn connect(&self, on_connected: impl FnOnce(VpnSessionInfo) + Send + Sync + 'static) -> ConnectEnd {
     // The engine starts a runtime of its own, which a thread of gpclient's
     // runtime must not.
-    std::thread::scope(|scope| {
+    let end = std::thread::scope(|scope| {
       let end = scope.spawn(|| self.0.connect(on_connected)).join();
       end.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-    })
+    });
+    // No tunnel follows this one.
+    gpst::close_connections(&self.0.addresses());
+    end
   }
 
   pub(crate) fn disconnect(&self) {

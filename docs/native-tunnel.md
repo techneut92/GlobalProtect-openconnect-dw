@@ -284,7 +284,7 @@ That no packet is accepted under any SPI but the current inbound one is a rule o
 
 ### 2.8 gpst modules and API
 
-The modules: `lib` (`Tunnel`), `spec`, `clock` (§3.1), `driver` (the loop, and what the actions do), `conn` (the task of one connection), `proxy` (§3.19), `tls` and `verify` (§3.16), `identity` (the client certificate from gpapi, the turns at the token, a refused PIN), `udp` (§5.2), `tun` (§5.1), `script` (§5.3), `hip` (§7.4), `programs` (§4.2), `hooks` (`TestHooks`) and `shared` (what the getters read).
+The modules: `lib` (`Tunnel`), `spec`, `clock` (§3.1), `driver` (the loop, and what the actions do), `conn` (the task of one connection), `proxy` (§3.19), `tls` and `verify` (§3.16), `identity` (the client certificate from gpapi, the turns at the token, a refused PIN), `udp` (§5.2), `tun` (§5.1), `script` (§5.3), `stale` and `netlink` (§5.5), `hip` (§7.4), `programs` (§4.2), `hooks` (`TestHooks`) and `shared` (what the getters read).
 
 **`Spec`** has the settings. `Spec::new(server, cookie, network)` gives the defaults, and `Tunnel::new` checks them all: no NUL in a text, no control character but a tab in the user agent, a pin that is a whole SHA-256, an interface name that the kernel takes, and scripts that are executable if they exist. A `SpecError` names the setting, never a value that can be a secret.
 
@@ -316,6 +316,7 @@ impl Tunnel {
     fn disconnect(&self);
     fn pause(&self);
     fn configuration(&self) -> Option<Configuration>;
+    fn addresses(&self) -> Vec<IpAddr>;                      // of the device, also after its end (§5.5)
     fn transport(&self) -> Option<Transport>;
     fn statistics(&self) -> Option<Statistics>;              // None when no attempt runs; never waits
     fn last_error_line(&self) -> Option<String>;             // §6.6
@@ -325,9 +326,11 @@ impl Tunnel {
     fn refuse_pin(&self, error: &TokenError);                // the token refused it to a login beside the tunnel
     fn esp_counters(&self) -> EspCounters;                   // tests and diagnostics
 }
+
+fn close_connections(addresses: &[IpAddr]);                  // §5.5
 ```
 
-`connect` runs one attempt until it ends. `disconnect` is latched: it ends the attempt that runs, and every later one of this `Tunnel` at its start.
+`connect` runs one attempt until it ends. `disconnect` is latched: it ends the attempt that runs, and every later one of this `Tunnel` at its start. `addresses` and `close_connections` are there on Linux only.
 
 **Test hooks.** With the feature `testing`, `Tunnel::with_test_hooks(spec, hooks)` replaces production paths. A hook that is None keeps its path:
 
@@ -910,7 +913,7 @@ A cancel during the logout of a failure makes the end `Cancelled` and changes no
 3. drops the UDP socket, stops the program in the place of the device, and drops the device;
 4. waits at most 1 s for the wrapper to end.
 
-`connect` then maps `End` to `ConnectEnd` (§3.15) and shuts the runtime down with a limit of 500 ms, so that a cancel ends within 1 s also while a signature or a lookup blocks its thread, which then ends by itself. After that the next `connect()` can start.
+`connect` then maps `End` to `ConnectEnd` (§3.15) and shuts the runtime down with a limit of 500 ms, so that a cancel ends within 1 s also while a signature or a lookup blocks its thread, which then ends by itself. After that the next `connect()` can start. What programs still have over the tunnel is closed by whoever knows that no other tunnel follows (§5.5).
 
 ### 3.15 Failures and how an attempt ends
 
@@ -1316,9 +1319,9 @@ gpservice and `gpclient connect` run every tunnel on this engine. There is no ot
 All of it is in `apps/gpservice/src/vpn_task.rs` and `native.rs`.
 
 - **`TunnelSpec`** is what one attempt asks of a tunnel (§4.3). Of the choices of §4.6 it has `requested_rekey` (what the client asked) and `rekey` (what was chosen), and `proxy`, the proxy with the place it comes from. `requested_engine` is there for the notices about openconnect only.
-- **`trait Link`** is what gpservice uses of a tunnel: `connect`, `disconnect`, `pause`, the callbacks, `configuration`, `transport`, `statistics`, `last_error_line`, `peer_cert_rejection`, `unsupported` (§4.7), `refused_pin` and `refuse_pin` (§3.12). `native.rs` implements it for `gpst::Tunnel`.
+- **`trait Link`** is what gpservice uses of a tunnel: `connect`, `disconnect`, `pause`, the callbacks, `configuration`, `addresses`, `transport`, `statistics`, `last_error_line`, `peer_cert_rejection`, `unsupported` (§4.7), `refused_pin` and `refuse_pin` (§3.12). `native.rs` implements it for `gpst::Tunnel`.
 - **`trait LinkBuilder`** builds the `Link`. `native::Builder` maps the spec (§4.3) and makes a `gpst::Tunnel`. Its test constructor, `injected`, gives each build one end of a socketpair and `gpst::TestHooks` (§2.8), so no gpservice test opens `/dev/net/tun`.
-- **`Host`** is what gpservice does to the machine besides the engine: waits, the probe of the gateway, its route, the DNS revert, the smart-card check, and reading `tunnel.conf` (`engine_settings`). Tests use a fake.
+- **`Host`** is what gpservice does to the machine besides the engine: waits, the probe of the gateway, its route, the DNS revert, the connections to close (§5.5), the smart-card check, and reading `tunnel.conf` (`engine_settings`). Tests use a fake.
 - **`VpnTunnel::launch`** chooses the rekey policy as a tunnel starts, logs it, and stores it in the spec. `Worker::reconnect` rebuilds from that spec, so a tunnel keeps its policy. Each tunnel has a thread of its own, `tunnel-{attempt}`.
 - **One tunnel at a time:** a new one waits up to 10 s for the previous one to end, and else fails with "The previous connection is still shutting down".
 
@@ -1523,7 +1526,7 @@ There is no way back within this version. A gateway that the engine cannot serve
   - Without a proxy, but with `HTTPS_PROXY` or `ALL_PROXY` set, a line says that the variable applies to the sign-in only.
 - **On macOS and Windows** gpclient has no `connect` and no `disconnect`. `hip` is there on every system, `launch-gui` on Linux and macOS.
 
-Tests: `apps/gpclient/src/connect/engine_tests.rs` and its `through_a_proxy.rs` run gpclient as a process against gp-testgw, with a program in the place of the device. `apps/gpclient/tests/container.rs` uses `/dev/net/tun`, in CI only; it runs only when `GPCLIENT_CONTAINER_TEST` has its name, in a network namespace that is not the machine's and has no routes and no interface but `lo`.
+Tests: `apps/gpclient/src/connect/engine_tests.rs` and its `through_a_proxy.rs` run gpclient as a process against gp-testgw, with a program in the place of the device. `apps/gpclient/tests/container.rs` uses `/dev/net/tun`, in CI only; each of its two tests runs only when `GPCLIENT_CONTAINER_TEST` has its name, in a network namespace that is not the machine's and has no routes and no interface but `lo`.
 
 ## 5. Network setup
 
@@ -1614,6 +1617,33 @@ ESP coming up, the fallback to TLS and a pause run no script.
 - **Routes** are all the script's, the gateway's host route through `VPNGATEWAY` included. gpservice captures that one and restores it on resume (`gateway_pin.rs`).
 - **DNS.** The packaged script sets it through `resolvectl`, scoped by `GP_DNS_DOMAINS`. gpservice reverts the interface's DNS on every stop, before the logout, which can wait for a gateway that is gone.
 
+### 5.5 Connections that programs still have
+
+A TCP connection over the tunnel has the address of the tunnel as its own. When that address goes away, Windows ends the connection. Linux does not: a program that sends or waits hears nothing until it gives up, though a new connection would work at once (#124). So on Linux `gpst::close_connections` closes them (`crates/gpst/src/stale.rs`), and the program gets ECONNABORTED.
+
+**When.** Only the caller knows whether another tunnel follows, which can have the same address again and carry the connections on. So the caller of the engine calls it:
+
+| What happens | Connections |
+|---|---|
+| `gpclient connect` ends, by a signal or by itself | closed right after `Tunnel::connect` (`apps/gpclient/src/tunnel.rs`) |
+| a tunnel of gpservice ends for good: a disconnect, a session that ended, a removed card, a spent budget, the end of the service | closed as its thread ends (`Worker`), once the attempt has heard of the end, so no state waits for it. The next tunnel waits, and so does the end of the service |
+| a reconnect in place (§3.12), a pause, a rekey | kept: the device and its address stay. A gateway that names another address ends the session (§3.5), and with NLB the interface keeps its own (§3.18) |
+| gpservice builds a new tunnel after a failure (§4.1) | kept until that is up. Then those from an address that it does not have are closed |
+| the process is killed | they stay |
+
+**What.** In this order:
+
+1. Of the addresses only those that a network can have given: never a wildcard, loopback, link-local, multicast or broadcast address. Text that is no address counts for nothing, and `--script-tun` gives the machine none.
+2. The addresses of all interfaces (`RTM_GETADDR`). One that an interface still has is left alone, since another VPN can have the same.
+3. The kernel's lists of the TCP sockets of IPv4 and IPv6, and with an IPv6 address of the UDP sockets of IPv6 (`NETLINK_SOCK_DIAG`). A socket counts when its own address is exactly one of these, also as IPv4 in IPv6, and it has another end. One that listens does not.
+4. `SOCK_DESTROY` for each, with the whole id that the list gave. In it is a number of that one socket, so the kernel never takes another one in its place.
+
+**UDP.** Once the address is gone, a send on a connected socket fails with ENETUNREACH for IPv4. For IPv6 it succeeds and nothing comes back, so only those are closed.
+
+**When it fails.** A list that is not whole, changed while the kernel wrote it (tried 5 times) or cannot be read closes nothing. So does a kernel without `CONFIG_INET_DIAG_DESTROY`, or a caller without `CAP_NET_ADMIN`. The end of the tunnel stays as it is. The answers are read without waiting, and after 500 ms no further question goes out. That limit does not cover a kernel that first loads the module for these lists.
+
+**The line,** once per call: "Connections closed from an address that the tunnel no longer has: {n}", and after an error "; others can be left: {error}" (info; debug when there was nothing to close).
+
 ## 6. Logging
 
 ### 6.1 Bridge and levels
@@ -1689,7 +1719,7 @@ Each `connect` logs its settings at info, one `KEY: value` per line, "(not set)"
   - when a lost ESP asks for new keys, and again after a rekey for it that could not be prepared, "ESP was lost; fetching new keys in {n} seconds", or after two tries in vain the line of §6.3 that says so;
   - at each rekey "Rekey {n} by policy {policy} ({reason}): {n} s after the start, {n} s after the one before", the last part from the second on. The reason is "timer", "ESP sequence numbers used up" or "ESP was lost".
 - **The rekey policy of an attempt,** and a request for openconnect: §4.1, §4.6.
-- **A proxy:** §3.19. **A script that takes long:** §5.3.
+- **A proxy:** §3.19. **A script that takes long:** §5.3. **Connections that were closed:** §5.5.
 
 ### 6.5 The watch script
 
@@ -1754,7 +1784,7 @@ Every error-level line has `cause: true`, except:
 
 ### 7.4 Privileges and processes
 
-gpservice runs as root, and the engine inside it needs that for the device (`CAP_NET_ADMIN`) and the scripts only.
+gpservice runs as root, and the engine inside it needs that for the device and the connections of §5.5 (`CAP_NET_ADMIN`) and the scripts only.
 
 **The vpnc-script** runs as root. Its path is the packaged one, or one that `guard.rs` checked.
 
@@ -1817,7 +1847,7 @@ An administrator can read the memory of this process as well as that of the serv
 Ground rules for every automated test:
 
 - Gateways and proxies listen on loopback addresses only.
-- A socketpair or a program is the device. Only the container test of gpclient (§8.10) opens `/dev/net/tun`, in a network namespace of its own.
+- A socketpair or a program is the device. Only the container tests of gpclient (§8.10) open `/dev/net/tun` and close connections, each in a network namespace of its own.
 - A recorder takes the place of the vpnc-script. It writes down its environment and never touches the host.
 - No system D-Bus, no root, no sudo. A test that needs root, SoftHSM or real time is `#[ignore]` and says so.
 - Every random choice comes from a fixed seed.
@@ -1905,7 +1935,7 @@ The harness, `crates/gpst-core/tests/sim/`, runs a `Core` against the `GatewayMo
 
 **gp-testgw,** the test gateway, serves L2 to L5.
 
-- **`GatewayModel`** has no I/O. Inputs are an accept, bytes and a close per connection, a datagram and a tick; outputs are bytes, a close, a datagram and the state of a listener. It parses HTTP and frames as streams, echoes ICMP over ESP and TLS, and records every request in full and every packet with its time, transport, SPI and sequence number. With `Setup::packets_kept` it forgets the oldest packets and only counts them. Keys and SPIs are random, and distinct per direction and per configuration.
+- **`GatewayModel`** has no I/O. Inputs are an accept, bytes and a close per connection, a datagram and a tick; outputs are bytes, a close, a datagram and the state of a listener. It parses HTTP and frames as streams, echoes ICMP over ESP and TLS and, over TLS, what comes on a TCP connection, and records every request in full and every packet with its time, transport, SPI and sequence number. With `Setup::packets_kept` it forgets the oldest packets and only counts them. Keys and SPIs are random, and distinct per direction and per configuration.
 - **Strict mode** makes these a violation: a request or a frame that does not come in a TLS record of its own, an ESP sequence number that a 64-packet window refuses, and a next header or an ethertype that does not match the packet. So an engine that started its numbers again under the same keys would fail every strict run.
 - **Its own cryptography.** ESP and the framing are its own, on OpenSSL. The engine's are on RustCrypto, so two implementations have to agree. A test can put another one in with `gp_testgw::esp::EspCodec`.
 - **The real shell** runs the model on loopback sockets, with OpenSSL for TLS, one thread per connection and one each for UDP, time and accepting. `Gateway::with_parts` takes another address, certificates issued before, or a TLS side per connection.
@@ -2204,7 +2234,7 @@ The other tests of gpservice use a fake link and know no engine. Most of those b
 The workflow `.github/workflows/build.yaml` runs:
 
 - `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings` and `cargo test --workspace --locked`, without a session bus;
-- `connect_over_a_tunnel_interface` (`apps/gpclient/tests/container.rs`), as root in a network namespace of its own: gpclient with `/dev/net/tun`. It refuses to run without its name in `GPCLIENT_CONTAINER_TEST`, in the machine's own namespace, and in one that has routes or an interface other than `lo`;
+- `connect_over_a_tunnel_interface` (`apps/gpclient/tests/container.rs`), as root in a network namespace of its own: gpclient with `/dev/net/tun`. `connections_over_a_tunnel_end_with_it` beside it does the same for §5.5: connections through the device to a host behind the gateway end with the tunnel, and those from another address, on loopback, or from an address that another interface has too go on, as do sockets that listen. Each refuses to run without its name in `GPCLIENT_CONTAINER_TEST`, in the machine's own namespace, and in one that has routes or an interface other than `lo`;
 - the scripts of `packaging/tests`, `tunnel-watch.py` for the patterns of §6.5 among them;
 - `packaging/tests/needed.sh` on the installed gpservice and gpclient of the rpm and the deb: the libraries they link to must be those of `packaging/tests/needed/`. The names have no version, as those differ between distributions. `libm` may be missing, as on musl;
 - the builds for Alpine and arm64. Nix has a workflow of its own.

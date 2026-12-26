@@ -10,12 +10,16 @@ mod hip;
 mod hooks;
 mod identity;
 #[cfg(unix)]
+mod netlink;
+#[cfg(unix)]
 mod programs;
 mod proxy;
 #[cfg_attr(windows, path = "windows/script.rs")]
 mod script;
 mod shared;
 mod spec;
+#[cfg(unix)]
+mod stale;
 mod tls;
 #[cfg_attr(windows, path = "windows/tun.rs")]
 mod tun;
@@ -25,6 +29,8 @@ mod verify;
 #[path = "windows/winsock.rs"]
 mod winsock;
 
+#[cfg(unix)]
+use std::net::IpAddr;
 use std::{fmt, sync::Arc, time::Duration, time::Instant};
 
 #[cfg(feature = "testing")]
@@ -39,6 +45,8 @@ pub use programs::{csd_wrapper, find_csd_wrapper, find_vpnc_script, vpnc_script}
 #[cfg(windows)]
 pub use script::{Env, Setup};
 pub use spec::{ClientCert, HipWrapper, Network, Spec, SpecError};
+#[cfg(unix)]
+pub use stale::close_connections;
 pub use tunnel_types::{
   Configuration, ConnectEnd, PeerCertRejection, Proxy, ProxyLogin, RekeyPolicy, Statistics, Transport, VpnSessionInfo,
 };
@@ -51,6 +59,8 @@ use log::{debug, info, warn};
 use rustls::pki_types::CertificateDer;
 use shared::{Command, Shared};
 use spec::Checked;
+#[cfg(unix)]
+use spec::Target;
 use tls::Tls;
 use tokio::{sync::mpsc::UnboundedReceiver, task::spawn_blocking};
 
@@ -230,6 +240,18 @@ impl Tunnel {
   /// The settings the vpnc-script applied. A reconnect keeps them.
   pub fn configuration(&self) -> Option<Configuration> {
     self.shared.configuration()
+  }
+
+  /// The addresses that the interface of the attempt that runs has, or those
+  /// that the interface of the last one had. A program in its place keeps them
+  /// to itself.
+  #[cfg(unix)]
+  pub fn addresses(&self) -> Vec<IpAddr> {
+    if let Target::Program(_) = self.checked.target {
+      return Vec::new();
+    }
+    let configuration = self.configuration();
+    configuration.map_or_else(Vec::new, |configuration| configuration.addresses())
   }
 
   pub fn transport(&self) -> Option<Transport> {

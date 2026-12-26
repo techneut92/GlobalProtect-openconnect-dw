@@ -1,10 +1,10 @@
 //! The native engine as a [`Link`] (design 4.1): what a [`TunnelSpec`] is for
 //! gpst, and a [`Tunnel`] behind gpservice's trait.
 
-#[cfg(unix)]
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+#[cfg(unix)]
+use std::{net::IpAddr, path::PathBuf};
 
 use gpapi::gp_params;
 use gpapi::utils::pkcs11::{Pkcs11Component, TokenError, TokenErrorKind, pkcs11_attribute_names};
@@ -43,6 +43,11 @@ impl Link for Tunnel {
 
   fn configuration(&self) -> Option<Configuration> {
     Tunnel::configuration(self)
+  }
+
+  #[cfg(unix)]
+  fn addresses(&self) -> Vec<IpAddr> {
+    Tunnel::addresses(self)
   }
 
   fn transport(&self) -> Option<Transport> {

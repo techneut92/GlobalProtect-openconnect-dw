@@ -97,18 +97,19 @@ jobs:
       working-directory: gp
       run: env -u DBUS_SESSION_BUS_ADDRESS cargo test --workspace --locked
 
-    # This test makes a tunnel interface, in a network namespace of its own; it
-    # refuses to run in the machine's.
+    # These tests make a tunnel interface, each in a network namespace of its
+    # own; they refuse to run in the machine's.
     - name: gpclient over a tunnel interface
       working-directory: gp
       run: |
         set -o pipefail
-        test=connect_over_a_tunnel_interface
         program=$(cargo test --workspace --locked --no-run --message-format=json |
           jq -r 'select(.reason == "compiler-artifact" and .target.name == "container") | .executable')
-        sudo unshare --net env GPCLIENT_CONTAINER_TEST="$test" \
-          "$program" --ignored --exact "$test" --nocapture | tee "$RUNNER_TEMP/container-test.log"
-        grep -q '1 passed' "$RUNNER_TEMP/container-test.log"
+        for test in connect_over_a_tunnel_interface connections_over_a_tunnel_end_with_it; do
+          sudo unshare --net env GPCLIENT_CONTAINER_TEST="$test" \
+            "$program" --ignored --exact "$test" --nocapture | tee "$RUNNER_TEMP/container-test.log"
+          grep -q '1 passed' "$RUNNER_TEMP/container-test.log"
+        done
 
     - name: Package scripts and the version output
       working-directory: gp
