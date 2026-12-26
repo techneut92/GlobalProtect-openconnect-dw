@@ -1666,7 +1666,7 @@ A connection from before the tunnel keeps the address of the network card as its
 - a reset, so an answer never has an answer;
 - what is cut off, a later fragment, a first one without an ACK, and IPv6 with another header before that of TCP.
 
-**A connection that is led past the tunnel,** by a route or a mark, never gets into the device, so it goes on. That is why the engine goes by the packets: a list of sockets does not say which way a connection takes.
+**A connection that is led past the tunnel,** by a route or a rule for a mark, does not get into the device, so it goes on. That is why the engine goes by the packets: a list of sockets does not say which way a connection takes. This holds as long as its route is there. Without it the kernel takes the next route that fits, after the table of a rule that of the main table, which leads into the tunnel, and the connection ends like the others. An unreachable default route with a high metric in the table of the rule keeps its packets out.
 
 **When.** Once the connect script is done, and also during a reconnect or a pause. While that script runs, one of its hooks can still lead the connection past the tunnel. So the core then drops such a packet without an answer, and TCP sends it again. A route or a rule that comes after the script is too late.
 
